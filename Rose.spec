@@ -37,6 +37,11 @@ import os
 # Base list for PyInstaller binaries (no bundled injection tools are needed).
 binaries = []
 
+# The Global.wad.client slots custom mods may borrow (scripts/build_host_slots.py)
+if not Path('injection/wadalign/host_slots.json').is_file():
+    raise RuntimeError("injection/wadalign/host_slots.json is missing: run scripts/build_host_slots.py.")
+datas += [('injection/wadalign/host_slots.json', 'injection/wadalign')]
+
 # Add mods_map.json
 if Path('injection/mods_map.json').exists():
     datas += [('injection/mods_map.json', 'injection')]
@@ -127,6 +132,7 @@ hiddenimports = [
     'injection.mods.zip_resolver',
     'injection.wadalign',
     'injection.wadalign.build',
+    'injection.wadalign.mods',
     'injection.wadalign.patch',
     'injection.wadalign.propbin',
     'injection.wadalign.wad',

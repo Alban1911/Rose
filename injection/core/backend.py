@@ -142,15 +142,16 @@ def _restore_after_exit(store: PatchStore, pids: List[int], final_dir: Optional[
         log.info("[BACKEND] The game's files are back to their own")
 
 
-def _skin_packages(mods_dir: Path, mod_names: List[str]) -> List[Path]:
-    """The prepared mods that are skin packages (archives); the others are left out."""
+def _packages(mods_dir: Path, mod_names: List[str]) -> List[Path]:
+    """The prepared mods that are archives (.fantome, .zip): skins and custom mods.
+    Folders and .modpkg archives are left out (not supported yet)."""
     packages = []
     for name in mod_names:
         path = Path(mods_dir) / name
         if path.is_file() and zipfile.is_zipfile(path):
             packages.append(path)
         else:
-            log.info(f"[BACKEND] {name} is not a skin package: not applied (not supported yet)")
+            log.info(f"[BACKEND] {name} is not a .fantome or .zip archive: not applied (not supported yet)")
     return packages
 
 
@@ -195,7 +196,7 @@ class WadAlignBackend:
         if self.final_dir is None:
             log.error("[BACKEND] The game folder is not known: nothing applied")
             return False
-        packages = _skin_packages(mods_dir, mod_names)
+        packages = _packages(mods_dir, mod_names)
         if not packages:
             return False
 
@@ -283,6 +284,35 @@ class WadAlignBackend:
         log.info(f"[BACKEND] Applied {', '.join(patch.skins)}: {patch.size:,} B in {len(patch.wads)} WAD(s) "
                  f"(build {t_apply - t_build:.2f}s, write {t_end - t_apply:.2f}s)")
         return True
+
+    # -- prepare
+
+    def prepare(self, packages: List[Path]) -> None:
+        """Build *packages* once in the background, writing nothing: the chunks
+        and the indexes it makes are kept for the session, so the injection at
+        the threshold, which builds them again, mostly only writes. Skipped
+        while a patch is applied: the build must read the game's own files."""
+        packages = [Path(p) for p in packages if Path(p).is_file() and zipfile.is_zipfile(p)]
+        if self.final_dir is None or not packages:
+            return
+
+        def run() -> None:
+            with _FILES_LOCK:
+                if self._closing or self.store.applied():
+                    return
+                t0 = time.perf_counter()
+                try:
+                    builder = PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None)
+                    for package in packages:
+                        builder.add(package)
+                    if builder.skins:
+                        builder.patch()
+                except Exception as e:  # noqa: BLE001 - only saves time later
+                    log.debug(f"[BACKEND] Preparing {len(packages)} mod(s) failed: {e}")
+                    return
+            log.info(f"[BACKEND] Prepared {', '.join(p.name for p in packages)} in {time.perf_counter() - t0:.2f}s")
+
+        threading.Thread(target=run, daemon=True, name="WadAlignPrepare").start()
 
     # -- restore
 

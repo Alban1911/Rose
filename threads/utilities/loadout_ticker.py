@@ -96,6 +96,14 @@ class LoadoutTicker(threading.Thread):
         if getattr(self.state, 'current_ticker', 0) != self.ticker_id:
             return
 
+        # The selected custom mods are built now, in the background, so the
+        # injection at the threshold mostly only writes them
+        if self.injection_manager:
+            try:
+                self.injection_manager.prepare_selected_mods()
+            except Exception as e:  # noqa: BLE001 - only saves time later
+                log.debug(f"[loadout #{self.ticker_id}] Could not prepare the selected mods: {e}")
+
         # Local variables to avoid cross-resets
         left0_ms = self.state.loadout_left0_ms
         t0 = self.state.loadout_t0

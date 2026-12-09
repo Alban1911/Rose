@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from injection.core import backend as backend_module
-from injection.core.backend import WadAlignBackend, _skin_packages
+from injection.core.backend import WadAlignBackend, _packages
 from injection.wadalign.build import GameFilesPatched
 from injection.wadalign.patch import PatchRecordLost
 
@@ -66,7 +66,7 @@ class BackendCase(unittest.TestCase):
 
 class SkinPackageTests(BackendCase):
     def test_only_archives_are_applied(self):
-        self.assertEqual(_skin_packages(self.mods, ["1001", "a folder mod", "gone"]), [self.mods / "1001"])
+        self.assertEqual(_packages(self.mods, ["1001", "a folder mod", "gone"]), [self.mods / "1001"])
 
 
 class ApplyTests(BackendCase):
@@ -268,3 +268,36 @@ class StartupTests(BackendCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PrepareTests(BackendCase):
+    """The countdown builds the selected mods ahead, writing nothing."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "Game" / "DATA" / "FINAL").mkdir(parents=True)
+        p = patch.object(backend_module.threading, "Thread",
+                         side_effect=lambda target, **_kw: MagicMock(start=target))  # run it now
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_it_builds_the_archives_and_writes_nothing(self):
+        builder = placed()
+        self.builder(builder)
+        self.backend.prepare([self.mods / "1001", self.mods / "a folder mod", self.mods / "missing"])
+        builder.add.assert_called_once_with(self.mods / "1001")
+        builder.patch.assert_called_once()
+        self.backend.store.apply.assert_not_called()
+
+    def test_it_does_nothing_while_a_patch_is_applied(self):
+        self.backend.store.applied.return_value = True
+        mock = self.builder(placed())
+        self.backend.prepare([self.mods / "1001"])
+        mock.assert_not_called()
+
+    def test_a_failure_only_costs_the_time_it_would_have_saved(self):
+        builder = placed()
+        builder.add.side_effect = OSError("gone")
+        self.builder(builder)
+        self.backend.prepare([self.mods / "1001"])  # no raise
+        self.backend.store.apply.assert_not_called()

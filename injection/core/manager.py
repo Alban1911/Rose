@@ -12,7 +12,7 @@ import threading
 import time
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from config import (
     INJECTION_LOCK_TIMEOUT_S,
@@ -28,6 +28,23 @@ log = get_logger()
 
 # What a party-skins-only injection is called in the logs and issue reports
 PARTY_SKINS_LABEL = "party skins"
+
+
+def selected_mod_paths(state) -> List[Path]:
+    """The files of the custom mods selected for the next game: the custom
+    skin, the map, font and announcer, and the other mods."""
+    if state is None:
+        return []
+    selected = [getattr(state, name, None) for name in
+                ("selected_custom_mod", "selected_map_mod", "selected_font_mod", "selected_announcer_mod")]
+    selected += list(getattr(state, "selected_other_mods", None) or [])
+    paths = []
+    for mod in selected:
+        source = mod.get("source") if isinstance(mod, dict) else None
+        path = getattr(source, "path", None)
+        if path is not None and Path(path).is_file() and Path(path) not in paths:
+            paths.append(Path(path))
+    return paths
 
 
 class InjectionManager:
@@ -85,6 +102,15 @@ class InjectionManager:
                             hint="Start League Client, or set the game path in Settings.",
                         )
                         self._initialized = False
+
+    def prepare_selected_mods(self):
+        """The loadout countdown began: build the selected custom mods once in
+        the background, so the injection at the threshold mostly writes."""
+        if not self._initialized or self.injector is None:
+            return
+        paths = selected_mod_paths(self.shared_state)
+        if paths:
+            self.injector.backend.prepare(paths)
 
     def on_champion_locked(self, champion_name: str, champion_id: int = None, owned_skin_ids: set = None):
         """Called when a champion is locked"""

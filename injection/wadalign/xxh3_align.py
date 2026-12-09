@@ -23,6 +23,8 @@ untouched. The prefix must end before the solved window.
 import argparse
 import os
 import struct
+
+import numpy as np
 import xxhash
 
 M64 = 0xFFFFFFFFFFFFFFFF
@@ -62,6 +64,39 @@ def _acc_512(acc: list[int], data: bytes | bytearray, sec: bytes, start_lane: in
         dk = dv ^ sk
         acc[i ^ 1] = (acc[i ^ 1] + dv) & M64
         acc[i] = (acc[i] + (dk & 0xFFFFFFFF) * (dk >> 32)) & M64
+
+
+# The keys of the 16 stripes of a block, lane by lane: stripe s uses the secret from byte 8*s
+_STRIPE_KEYS = np.array([struct.unpack_from("<8Q", XXH3_K_SECRET, s * 8) for s in range(16)], dtype=np.uint64)
+_LOW32 = np.uint64(0xFFFFFFFF)
+_SHIFT32 = np.uint64(32)
+_SWAP = [1, 0, 3, 2, 5, 4, 7, 6]
+
+
+def _block_sums(buf: bytes | bytearray, first: int, last: int) -> list[list[int]]:
+    """What the 16 stripes of each full block in [first, last) add to the 8 lanes.
+
+    Within a block the stripes only add to the accumulator (the scramble comes
+    at the block's end), so all of them are summed at once, with numpy's
+    wrapping 64-bit arithmetic: what _acc_512 does, stripe by stripe.
+    """
+    if last <= first:
+        return []
+    data = np.frombuffer(memoryview(buf)[first * 1024:last * 1024], dtype="<u8").reshape(last - first, 16, 8)
+    dk = data ^ _STRIPE_KEYS
+    products = ((dk & _LOW32) * (dk >> _SHIFT32)).sum(axis=1, dtype=np.uint64)
+    plain = data.sum(axis=1, dtype=np.uint64)[:, _SWAP]
+    return (products + plain).tolist()
+
+
+def _accumulate_blocks(acc: list[int], buf: bytes | bytearray, first: int, last: int) -> None:
+    """Run the full blocks [first, last) through *acc*: their stripes, then the scramble."""
+    keys = struct.unpack_from("<8Q", XXH3_K_SECRET, 128)
+    for sums in _block_sums(buf, first, last):
+        for i in range(8):
+            x = (acc[i] + sums[i]) & M64
+            x ^= x >> 47
+            acc[i] = ((x ^ keys[i]) * PRIME32_1) & M64
 
 
 def _scramble(acc: list[int], sec: bytes) -> None:
@@ -159,11 +194,7 @@ def _solve_tail(
     plan: tuple[int, int],
 ) -> None:
     s0, s1 = plan
-    for b in range(nb_blocks):
-        base = b * 1024
-        for s in range(16):
-            _acc_512(acc, buf[base + s * 64: base + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
-        _scramble(acc, XXH3_K_SECRET[128:192])
+    _accumulate_blocks(acc, buf, 0, nb_blocks)
 
     nb_stripes = ((total_len - 1) - last_start) // 64
     for s in range(nb_stripes):
@@ -217,20 +248,17 @@ def _solve_block(
         raise ValueError("prefix reaches too far into the last full block to solve")
     s1 = s0 + 1
 
-    pre: list[int] | None = None
-    for b in range(nb_blocks):
-        bb = b * 1024
-        for s in range(16):
-            skip = b == nb_blocks - 1 and s in (s0, s1)
-            _acc_512(
-                acc,
-                buf[bb + s * 64: bb + (s + 1) * 64],
-                XXH3_K_SECRET[s * 8: s * 8 + 64],
-                start_lane=2 if skip else 0,
-            )
-        if b == nb_blocks - 1:
-            pre = acc[:]
-        _scramble(acc, XXH3_K_SECRET[128:192])
+    _accumulate_blocks(acc, buf, 0, nb_blocks - 1)
+    bb = (nb_blocks - 1) * 1024
+    for s in range(16):
+        _acc_512(
+            acc,
+            buf[bb + s * 64: bb + (s + 1) * 64],
+            XXH3_K_SECRET[s * 8: s * 8 + 64],
+            start_lane=2 if s in (s0, s1) else 0,
+        )
+    pre: list[int] | None = acc[:]
+    _scramble(acc, XXH3_K_SECRET[128:192])
 
     nb_stripes = ((total_len - 1) - last_start) // 64
     for s in range(nb_stripes):
@@ -294,11 +322,7 @@ def _solve_last32(
     last_start: int,
 ) -> None:
     """Solve the final 32 bytes (lanes 4..7 of the overlapping end stripe)."""
-    for b in range(nb_blocks):
-        base = b * 1024
-        for s in range(16):
-            _acc_512(acc, buf[base + s * 64: base + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
-        _scramble(acc, XXH3_K_SECRET[128:192])
+    _accumulate_blocks(acc, buf, 0, nb_blocks)
 
     nb_stripes = ((total_len - 1) - last_start) // 64
     for s in range(nb_stripes):
@@ -378,11 +402,7 @@ def solve_xxh3_64_at_block(
         raise ValueError(f"solve_block {solve_block} out of range (nb_blocks={nb_blocks})")
 
     acc = _acc_init()
-    for b in range(solve_block):
-        base = b * 1024
-        for s in range(16):
-            _acc_512(acc, out[base + s * 64: base + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
-        _scramble(acc, XXH3_K_SECRET[128:192])
+    _accumulate_blocks(acc, out, 0, solve_block)
 
     base = solve_block * 1024
     for s in range(16):
@@ -396,11 +416,7 @@ def solve_xxh3_64_at_block(
     _scramble(acc, XXH3_K_SECRET[128:192])
 
     block_deltas: list[tuple[int, int]] = []
-    for b in range(solve_block + 1, nb_blocks):
-        bb = b * 1024
-        d = [0] * 8
-        for s in range(16):
-            _acc_512(d, out[bb + s * 64: bb + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
+    for d in _block_sums(out, solve_block + 1, nb_blocks):
         for i in range(8):
             acc[i] = (acc[i] + d[i]) & M64
         block_deltas.append((d[0], d[1]))

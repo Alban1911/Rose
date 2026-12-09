@@ -34,7 +34,9 @@ import hashlib
 import os
 import re
 import struct
+import threading
 import zipfile
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -125,6 +127,10 @@ CHUNK_CACHE_VERSION = b"1"
 
 class PackageError(ValueError):
     """A package that cannot be placed in the game's WADs."""
+
+
+class NotASkin(PackageError):
+    """A package holding no champion's skin0.bin: a custom mod (see mods.py)."""
 
 
 class GameFilesPatched(ValueError):
@@ -437,8 +443,46 @@ def retarget_play_actions(bnk: bytearray, start: int, old_id: int, new_id: int) 
 
 # ------------------------------------------------------------ aligned chunks
 
+# Aligned chunks made in this session, kept in memory (a chunk only depends on
+# its payload, its slot and its key): a build that comes back to the same file,
+# such as the injection after the countdown prepared it, reuses them.
+_MEMORY_CACHE: "OrderedDict[bytes, Tuple[Optional[bytes], int, str]]" = OrderedDict()
+_MEMORY_CACHE_BYTES = 0
+_MEMORY_CACHE_LIMIT = 256 * 1024 * 1024
+_MEMORY_CACHE_LOCK = threading.Lock()
+
+
+def _memory_key(payload: bytes, slot: dict, key: str, min_level: int, zero_filler: bool) -> bytes:
+    h = hashlib.sha256()
+    for part in (key.encode(), str(min_level).encode(), b"z" if zero_filler else b"d",
+                 f"{slot['csz']}:{slot['usz']}:{slot['ck']:x}".encode(), hashlib.sha256(payload).digest()):
+        h.update(len(part).to_bytes(4, "little") + part)
+    return h.digest()
+
+
+def _memory_get(k: bytes):
+    with _MEMORY_CACHE_LOCK:
+        hit = _MEMORY_CACHE.get(k)
+        if hit is not None:
+            _MEMORY_CACHE.move_to_end(k)
+        return hit
+
+
+def _memory_put(k: bytes, value: Tuple[Optional[bytes], int, str]) -> None:
+    global _MEMORY_CACHE_BYTES
+    with _MEMORY_CACHE_LOCK:
+        if k in _MEMORY_CACHE:
+            return
+        _MEMORY_CACHE[k] = value
+        _MEMORY_CACHE_BYTES += len(value[0] or b"")
+        while _MEMORY_CACHE_BYTES > _MEMORY_CACHE_LIMIT and _MEMORY_CACHE:
+            _old, (aligned, _lv, _text) = _MEMORY_CACHE.popitem(last=False)
+            _MEMORY_CACHE_BYTES -= len(aligned or b"")
+
+
 class ChunkMaker:
-    """Aligned zstd chunks, with WadAlign's on-disk cache when given a folder."""
+    """Aligned zstd chunks, kept in memory for the session, and on disk too
+    when given a folder (WadAlign's cache)."""
 
     def __init__(self, cache_dir: Optional[Path] = None):
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -462,8 +506,33 @@ class ChunkMaker:
         except OSError as e:  # the cache only saves time
             log.debug(f"[WADALIGN] Could not cache a chunk: {e}")
 
-    def aligned(self, payload: bytes, slot: dict, key: str, min_level: int = 3) -> Tuple[bytes, int, str]:
-        cache_path = self._cache_path(payload, slot, key, min_level)
+    def aligned(self, payload: bytes, slot: dict, key: str, min_level: int = 3,
+                zero_filler: bool = False) -> Tuple[bytes, int, str]:
+        """*payload* as a chunk of exactly the slot's size and checksum.
+
+        The bytes after the zstd frame are a filler only the checksum reads:
+        WadAlign's (a SHA-256 stream of *key*, so a skin gives its exact bytes)
+        or zeros (*zero_filler*: much faster for big slots). Raises ValueError
+        when the payload's compressed bytes do not fit the slot.
+        """
+        mkey = _memory_key(payload, slot, key, min_level, zero_filler)
+        hit = _memory_get(mkey)
+        if hit is not None:
+            aligned, lv, text = hit
+            if aligned is None:
+                raise ValueError(text)
+            return aligned, lv, f"{text}, in memory"
+        try:
+            result = self._aligned(payload, slot, key, min_level, zero_filler)
+        except ValueError as e:
+            _memory_put(mkey, (None, 0, str(e)))
+            raise
+        _memory_put(mkey, result)
+        return result
+
+    def _aligned(self, payload: bytes, slot: dict, key: str, min_level: int,
+                 zero_filler: bool) -> Tuple[bytes, int, str]:
+        cache_path = self._cache_path(payload, slot, key, min_level) if not zero_filler else None
         if cache_path is not None and cache_path.exists():
             try:
                 blob = cache_path.read_bytes()
@@ -499,7 +568,8 @@ class ChunkMaker:
         if mode is None:
             raise ValueError(f"{key}: no closed-form window for csz {slot['csz']}")
         need = slot["csz"] - len(prefix)
-        aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], filler=det_filler(key, need))
+        filler = bytes(need) if zero_filler else det_filler(key, need)
+        aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], filler=filler)
         if xx3(aligned) != slot["ck"]:
             raise AssertionError(f"{key}: aligned digest mismatch")
         if decompress(aligned) != payload:
@@ -590,29 +660,39 @@ class _Package:
 
 
 def read_package(path: Path) -> _Package:
-    """The files of a skin package, and the champion whose skin 0 it is."""
-    mod_files: Dict[int, Tuple[str, bytes]] = {}
-    wad_names: List[str] = []
+    """The files of a skin package, and the champion whose skin 0 it is.
+
+    Raises NotASkin before decompressing anything when no WAD in it holds a
+    champion's skin0.bin (a custom mod: read by mods.read_mod_files).
+    """
+    wads: List[Tuple[str, bytes, dict]] = []
     try:
         with zipfile.ZipFile(path) as zf:
             for zi in zf.infolist():
-                if not zi.filename.lower().endswith(".wad.client"):
-                    continue
-                wname = os.path.basename(zi.filename)
-                wad_names.append(wname)
-                raw = zf.read(zi.filename)
-                toc = wad_toc_data(raw)
-                for ph, e in toc.items():
-                    ch = raw[e["off"]:e["off"] + e["csz"]]
-                    dec = decompress(ch) if e["type"] == 3 else ch
-                    mod_files[ph] = (wname, dec)
+                if zi.filename.lower().endswith(".wad.client"):
+                    raw = zf.read(zi.filename)
+                    wads.append((os.path.basename(zi.filename), raw, wad_toc_data(raw)))
     except (zipfile.BadZipFile, ValueError, struct.error) as e:
         raise PackageError(f"{path.name}: not a readable skin package ({e})") from e
-    for wname in wad_names:
-        champion = wname.split(".", 1)[0]
-        if path_hash(f"data/characters/{champion}/skins/skin0.bin") in mod_files:
-            return _Package(champion, mod_files)
-    raise PackageError(f"{path.name}: no champion's skin0.bin in it ({', '.join(wad_names) or 'no WAD'})")
+    hashes = set().union(*(toc.keys() for _w, _r, toc in wads)) if wads else set()
+    champion = next((wname.split(".", 1)[0] for wname, _r, _t in wads
+                     if path_hash(f"data/characters/{wname.split('.', 1)[0]}/skins/skin0.bin") in hashes), None)
+    if champion is None:
+        raise NotASkin(f"{path.name}: no champion's skin0.bin in it ({', '.join(w for w, _r, _t in wads) or 'no WAD'})")
+    mod_files: Dict[int, Tuple[str, bytes]] = {}
+    try:
+        for wname, raw, toc in wads:
+            for ph, e in toc.items():
+                mod_files[ph] = (wname, read_entry(raw, e))
+    except (ValueError, struct.error) as e:
+        raise PackageError(f"{path.name}: not a readable skin package ({e})") from e
+    return _Package(champion, mod_files)
+
+
+def read_entry(raw: bytes, e: dict) -> bytes:
+    """The bytes of TOC entry *e* of the WAD *raw* (decompressed when zstd)."""
+    chunk = raw[e["off"]:e["off"] + e["csz"]]
+    return decompress(chunk) if e["type"] == 3 else chunk
 
 
 class PatchBuilder:
@@ -644,6 +724,50 @@ class PatchBuilder:
         self.map_bin: Optional[Tuple[str, dict, bytes, bytes]] = None  # (map WAD, slot, game's BIN, current BIN)
         self.skins: List[str] = []
         self._wad_slots: Dict[str, Tuple[dict, Set[int]]] = {}
+        self._game_wads: Optional[Dict[str, str]] = None
+        self._host_pool = None
+
+    # -- the game's archives
+
+    def game_wad(self, name: str) -> Optional[str]:
+        """The game WAD a mod's WAD named *name* replaces files of. A language's
+        WAD the client does not have (Map11.ja_JP) is the client's own language's
+        (Map11.fr_FR): the paths in both are the same."""
+        from .mods import _LOCALE
+
+        if self._game_wads is None:
+            self._game_wads = {}
+            for folder, _dirs, files in os.walk(self.final_dir):
+                for f in files:
+                    if f.lower().endswith(".wad.client"):
+                        self._game_wads.setdefault(f.lower(), os.path.abspath(os.path.join(folder, f)))
+        found = self._game_wads.get(name.lower())
+        if found is None:
+            m = _LOCALE.match(name)
+            if m:
+                same_base = [p for n, p in self._game_wads.items()
+                             if (lm := _LOCALE.match(n)) and lm.group("base").lower() == m.group("base").lower()]
+                if len(same_base) == 1:
+                    found = same_base[0]
+        return found
+
+    def base_wad(self, wad: str) -> Optional[str]:
+        """A language's WAD's base WAD (Map11.wad.client for Map11.fr_FR.wad.client)."""
+        from .mods import _LOCALE
+
+        m = _LOCALE.match(os.path.basename(wad))
+        if not m:
+            return None
+        base = os.path.join(os.path.dirname(wad), m.group("base") + ".wad.client")
+        return base if os.path.exists(base) else None
+
+    def host_pool(self):
+        """Global.wad.client's slots a custom mod's files may borrow."""
+        from .mods import HostPool
+
+        if self._host_pool is None:
+            self._host_pool = HostPool(*self._slots(self.global_wad))
+        return self._host_pool
 
     # -- slots
 
@@ -664,7 +788,14 @@ class PatchBuilder:
     def add(self, package_path: Path) -> bool:
         """Place one package; False (and the patch unchanged) when it cannot be placed."""
         try:
-            placed = self._place(read_package(Path(package_path)), Path(package_path).name)
+            try:
+                skin = read_package(Path(package_path))
+            except NotASkin:
+                skin = None
+            if skin is not None:
+                placed = self._place(skin, Path(package_path).name)
+            else:
+                placed = self._place_mod(Path(package_path))
         except Exception as e:  # noqa: BLE001 - a broken package (zstd, zip, PROP...) leaves only itself out
             log.warning(f"[WADALIGN] Left out {Path(package_path).name}: {type(e).__name__}: {e}")
             return False
@@ -676,6 +807,14 @@ class PatchBuilder:
         self.map_bin = map_bin
         self.skins.append(Path(package_path).name)
         return True
+
+    def _place_mod(self, path: Path):
+        """A custom mod (a map, a font...): see mods.py."""
+        from .mods import ModPlacer, read_mod_files
+
+        placer = ModPlacer(self, set(self.used_pool), set(self.used_slots), path.name)
+        placer.place(read_mod_files(path))
+        return placer.chunks, placer.used_pool, placer.used_slots, self.map_bin
 
     def _place(self, pkg: _Package, label: str):
         champion = pkg.champion
@@ -1026,7 +1165,10 @@ class PatchBuilder:
                 log.warning(f"[WADALIGN] Left out the map BIN's bank paths: {e}")
 
         champions = _wkey(str(self.champions_dir)) + os.sep
-        ordered = sorted(chunks_by_wad.values(), key=lambda pc: (_wkey(pc[0]).startswith(champions), _wkey(pc[0])))
+        # Global first (it hosts borrowed files), then the other hosts, champions last
+        global_key = _wkey(self.global_wad)
+        ordered = sorted(chunks_by_wad.values(), key=lambda pc: (
+            0 if _wkey(pc[0]) == global_key else 2 if _wkey(pc[0]).startswith(champions) else 1, _wkey(pc[0])))
         wads: List[WadPatch] = []
         for src, chunks in ordered:
             head, toc = read_head_and_toc(src)
@@ -1062,6 +1204,6 @@ def build_patch(packages: List[Path], final_dir: Path, map_id: Optional[int],
 
 __all__ = [
     "GLOBAL_BORROW_SLOTS", "MAP_EVENTS_DONORS", "SHARED_BANK_DONORS",
-    "GameFilesPatched", "PackageError", "Patch", "PatchBuilder", "SlotPatch", "WadPatch",
+    "GameFilesPatched", "NotASkin", "PackageError", "Patch", "PatchBuilder", "SlotPatch", "WadPatch",
     "build_patch", "read_package", "HEADER_SIZE", "ENTRY_SIZE",
 ]
