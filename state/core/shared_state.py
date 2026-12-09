@@ -7,7 +7,7 @@ Shared state for the application
 # Standard library imports
 import threading
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional, TypedDict
+from typing import TYPE_CHECKING, Callable, List, Optional, TypedDict
 
 if TYPE_CHECKING:
     from injection.mods.mod_source import ModSource
@@ -26,9 +26,30 @@ class SelectedCustomMod(TypedDict, total=False):
     source: "ModSource"
 
 
+# The selection the injection applies: a change wakes SharedState.selection_listener
+_SELECTION_FIELDS = frozenset({
+    "last_hovered_skin_id", "locked_champ_id", "selected_custom_mod", "selected_map_mod",
+    "selected_font_mod", "selected_announcer_mod", "selected_other_mods",
+})
+
+
 @dataclass
 class SharedState:
     """Shared state between threads"""
+
+    def __setattr__(self, name, value):
+        changed = name in _SELECTION_FIELDS and self.__dict__.get(name, None) != value
+        object.__setattr__(self, name, value)
+        if changed:
+            listener = self.__dict__.get("selection_listener")
+            if listener is not None:
+                try:
+                    listener(name)
+                except Exception:  # noqa: BLE001 - a selection is never refused for this
+                    pass
+
+    # Called with a field's name when the selection the injection applies changes
+    selection_listener: Optional[Callable[[str], None]] = field(default=None, repr=False, compare=False)
     phase: Optional[str] = None
     hovered_champ_id: Optional[int] = None
     locked_champ_id: Optional[int] = None

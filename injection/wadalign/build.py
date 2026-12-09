@@ -638,6 +638,7 @@ class Patch:
     wads: List[WadPatch]
     skins: List[str]  # the packages it holds
     final_dir: str = ""  # the game's DATA/FINAL the WADs are in
+    prepared: bool = False  # built ahead, before the threshold
 
     @property
     def size(self) -> int:

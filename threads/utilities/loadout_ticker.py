@@ -100,7 +100,7 @@ class LoadoutTicker(threading.Thread):
         # injection at the threshold mostly only writes them
         if self.injection_manager:
             try:
-                self.injection_manager.prepare_selected_mods()
+                self.injection_manager.prepare_selection()
             except Exception as e:  # noqa: BLE001 - only saves time later
                 log.debug(f"[loadout #{self.ticker_id}] Could not prepare the selected mods: {e}")
 

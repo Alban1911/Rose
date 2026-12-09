@@ -91,6 +91,9 @@ def read_mod_files(path: Path) -> List[ModFile]:
                 else:
                     data = seen[key] = decompress(chunk)
                 files.append(ModFile(parts[-1], ph, data))
+    if path.name in _noted:  # built ahead several times: said once
+        return files
+    _noted.add(path.name)
     if skipped:
         log.info(f"[WADALIGN] {path.name}: optional layers not applied: {', '.join(sorted(skipped))}")
     edits = 0
@@ -152,6 +155,9 @@ def _starts_with(chunk: bytes) -> bytes:
     except zstandard.ZstdError:
         return b""
 
+
+# The mods whose left-out parts were logged this session
+_noted: Set[str] = set()
 
 _bin_index_cache: Dict[Tuple[str, bytes], Dict[int, List[Tuple[int, str]]]] = {}
 _bin_index_lock = threading.Lock()

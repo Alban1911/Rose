@@ -23,20 +23,22 @@ One lock (_FILES_LOCK) serializes everything that writes the game's files.
 from __future__ import annotations
 
 import ctypes
+import os
 import shutil
 import threading
 import time
 import zipfile
 from ctypes import wintypes
 from pathlib import Path
-from typing import Callable, List, Optional
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
 
 from config import GAME_EXECUTABLE_NAMES
 from utils.core.issue_reporter import report_issue
 from utils.core.logging import get_logger
 from utils.core.paths import get_user_data_dir
 
-from ..wadalign.build import GameFilesPatched, PatchBuilder
+from ..wadalign.build import GameFilesPatched, Patch, PatchBuilder
 from ..wadalign.patch import PatchError, PatchRecordLost, PatchStore, WadLocked
 from ..wadalign.wad import cached_toc
 
@@ -67,6 +69,27 @@ def _game_pids() -> Optional[List[int]]:
     except OSError as e:
         log.warning(f"[BACKEND] Cannot list the running processes: {e}")
         return None
+
+
+@dataclass
+class _Prepared:
+    """A patch built ahead, before the threshold, for these packages."""
+    key: Tuple
+    patch: Patch
+    placed: List[int]  # the indexes of the packages it holds
+
+
+def _packages_key(packages: List[Path], map_id: Optional[int]) -> Optional[Tuple]:
+    """What tells the same packages apart from others: each file's size, time
+    and file ID (the injection's links to a stored file share all three)."""
+    ids = []
+    for package in packages:
+        try:
+            st = os.stat(package)
+        except OSError:
+            return None
+        ids.append((st.st_size, st.st_mtime_ns, st.st_ino))
+    return map_id, tuple(ids)
 
 
 def _game_may_run() -> bool:
@@ -166,6 +189,11 @@ class WadAlignBackend:
         self.last_injection_timing: Optional[dict] = None
         self._closing = False
         self._exit_watch: Optional[threading.Thread] = None
+        # Building ahead: one worker, woken for the latest selection only
+        self._prepared: Optional[_Prepared] = None
+        self._prepare_wanted: Optional[Callable[[], List[Path]]] = None
+        self._prepare_wake = threading.Condition()
+        self._prepare_worker: Optional[threading.Thread] = None
         if self.final_dir is not None:
             # Parsing Global.wad.client's table is most of a first build: do it now
             threading.Thread(target=self._warm_up, daemon=True, name="WadAlignWarmUp").start()
@@ -236,29 +264,28 @@ class WadAlignBackend:
                 return False
 
             t_build = time.perf_counter()
-            try:
-                builder = PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None)
-                for package in packages:
-                    builder.add(package)
-                if not builder.skins:
-                    log.error("[BACKEND] None of the skins can be applied to this game")
+            patch = self._take_prepared(packages)
+            if patch is None:
+                patch = self._build(packages)
+                if patch is None:
                     return False
-                patch = builder.patch()
-            except GameFilesPatched as e:
-                log.error(f"[BACKEND] {e}: nothing applied, the game's files need a repair")
-                _report_repair(e)
-                return False
-            except Exception as e:  # noqa: BLE001 - the injection fails, Rose does not
-                log.error(f"[BACKEND] Could not build the patch: {e}", exc_info=True)
-                return False
-
             t_apply = time.perf_counter()
             if cancelled():
                 log.warning("[BACKEND] The game started (or the injection was stopped) during the build: "
                             "nothing applied")
                 return False
             try:
-                self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
+                try:
+                    self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
+                except PatchError as e:
+                    if not patch.prepared or cancelled():
+                        raise
+                    # Built before something changed the game's files: nothing was written
+                    log.info(f"[BACKEND] The patch built ahead no longer fits ({e}): building it again")
+                    patch = self._build(packages)
+                    if patch is None:
+                        return False
+                    self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
             except WadLocked as e:
                 log.error(f"[BACKEND] {e}: nothing applied")
                 report_issue(
@@ -281,38 +308,88 @@ class WadAlignBackend:
             "apply_duration": t_end - t_apply,
             "total_duration": t_end - t0,
         }
+        built = "built ahead" if patch.prepared else f"build {t_apply - t_build:.2f}s"
         log.info(f"[BACKEND] Applied {', '.join(patch.skins)}: {patch.size:,} B in {len(patch.wads)} WAD(s) "
-                 f"(build {t_apply - t_build:.2f}s, write {t_end - t_apply:.2f}s)")
+                 f"({built}, write {t_end - t_apply:.2f}s)")
         return True
+
+    def _build(self, packages: List[Path]) -> Optional[Patch]:
+        """The patch for *packages*, or None (logged) when none can be applied."""
+        try:
+            builder = PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None)
+            for package in packages:
+                builder.add(package)
+            if not builder.skins:
+                log.error("[BACKEND] None of the skins can be applied to this game")
+                return None
+            return builder.patch()
+        except GameFilesPatched as e:
+            log.error(f"[BACKEND] {e}: nothing applied, the game's files need a repair")
+            _report_repair(e)
+        except Exception as e:  # noqa: BLE001 - the injection fails, Rose does not
+            log.error(f"[BACKEND] Could not build the patch: {e}", exc_info=True)
+        return None
 
     # -- prepare
 
-    def prepare(self, packages: List[Path]) -> None:
-        """Build *packages* once in the background, writing nothing: the chunks
-        and the indexes it makes are kept for the session, so the injection at
-        the threshold, which builds them again, mostly only writes. Skipped
-        while a patch is applied: the build must read the game's own files."""
+    def prepare(self, packages: Callable[[], List[Path]]) -> None:
+        """Build ahead, in the background, the patch for the packages the
+        callable gives (the current selection), writing nothing: when the
+        injection at the threshold gets the same packages, it only writes it.
+
+        Only the latest call is built: a newer selection replaces one that waits.
+        """
+        with self._prepare_wake:
+            self._prepare_wanted = packages
+            self._prepare_wake.notify()
+            if self._prepare_worker is None:
+                self._prepare_worker = threading.Thread(target=self._prepare_loop, daemon=True,
+                                                        name="WadAlignPrepare")
+                self._prepare_worker.start()
+
+    def _prepare_loop(self) -> None:
+        while True:
+            with self._prepare_wake:
+                while self._prepare_wanted is None and not self._closing:
+                    self._prepare_wake.wait()
+                if self._closing:
+                    return
+                wanted, self._prepare_wanted = self._prepare_wanted, None
+            try:
+                self._prepare_now(list(wanted()))
+            except Exception as e:  # noqa: BLE001 - only saves time later
+                log.debug(f"[BACKEND] Building ahead failed: {e}")
+
+    def _prepare_now(self, packages: List[Path]) -> None:
         packages = [Path(p) for p in packages if Path(p).is_file() and zipfile.is_zipfile(p)]
         if self.final_dir is None or not packages:
             return
+        key = _packages_key(packages, self.map_id_source())
+        if key is None or (self._prepared is not None and self._prepared.key == key):
+            return
+        t0 = time.perf_counter()
+        with _FILES_LOCK:
+            # The build must read the game's own files
+            if self._closing or self.store.applied():
+                return
+            builder = PatchBuilder(self.final_dir, key[0], cache_dir=None)
+            placed = [i for i, package in enumerate(packages) if builder.add(package)]
+            if not placed:
+                return
+            self._prepared = _Prepared(key, builder.patch(), placed)
+        log.info(f"[BACKEND] Built ahead: {', '.join(packages[i].name for i in placed)} "
+                 f"in {time.perf_counter() - t0:.2f}s")
 
-        def run() -> None:
-            with _FILES_LOCK:
-                if self._closing or self.store.applied():
-                    return
-                t0 = time.perf_counter()
-                try:
-                    builder = PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None)
-                    for package in packages:
-                        builder.add(package)
-                    if builder.skins:
-                        builder.patch()
-                except Exception as e:  # noqa: BLE001 - only saves time later
-                    log.debug(f"[BACKEND] Preparing {len(packages)} mod(s) failed: {e}")
-                    return
-            log.info(f"[BACKEND] Prepared {', '.join(p.name for p in packages)} in {time.perf_counter() - t0:.2f}s")
-
-        threading.Thread(target=run, daemon=True, name="WadAlignPrepare").start()
+    def _take_prepared(self, packages: List[Path]) -> Optional[Patch]:
+        """The patch built ahead for exactly *packages*, or None. Taken either way:
+        a patch is written once."""
+        prepared, self._prepared = self._prepared, None
+        if prepared is None or prepared.key != _packages_key(packages, self.map_id_source()):
+            return None
+        patch = prepared.patch
+        patch.skins = [packages[i].name for i in prepared.placed]  # the injection's names
+        patch.prepared = True
+        return patch
 
     # -- restore
 
@@ -342,6 +419,8 @@ class WadAlignBackend:
         """Rose is closing: nothing more is applied, and what is applied goes back
         now unless the game holds the files (the next start does it then)."""
         self._closing = True
+        with self._prepare_wake:
+            self._prepare_wake.notify_all()
         with _FILES_LOCK:
             if self.store.applied() and not _game_may_run():
                 if _restore(self.store, self.final_dir):

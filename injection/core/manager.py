@@ -18,6 +18,7 @@ from config import (
     INJECTION_LOCK_TIMEOUT_S,
 )
 from utils.core.logging import get_logger, log_action, log_success
+from utils.core.utilities import is_default_skin
 from utils.core.issue_reporter import report_issue
 
 from .injector import SkinInjector
@@ -28,6 +29,10 @@ log = get_logger()
 
 # What a party-skins-only injection is called in the logs and issue reports
 PARTY_SKINS_LABEL = "party skins"
+
+
+# Where the selection is the next game's: before it, no skin is known yet
+_CHAMP_SELECT_PHASES = ("ChampSelect", "FINALIZATION")
 
 
 def selected_mod_paths(state) -> List[Path]:
@@ -55,6 +60,8 @@ class InjectionManager:
         self.zips_dir = zips_dir
         self.game_dir = game_dir
         self.shared_state = shared_state  # Reference to shared state for accessing UISkinThread
+        if shared_state is not None and hasattr(shared_state, "selection_listener"):
+            shared_state.selection_listener = self.prepare_selection
         self.injector = None  # Will be initialized lazily
         self.last_skin_name = None
         self.last_injection_time = 0.0
@@ -103,14 +110,31 @@ class InjectionManager:
                         )
                         self._initialized = False
 
-    def prepare_selected_mods(self):
-        """The loadout countdown began: build the selected custom mods once in
-        the background, so the injection at the threshold mostly writes."""
+    def prepare_selection(self, *_changed):
+        """The selection changed (a skin, a chroma, a mod picked) or the loadout
+        countdown began: build its patch ahead in the background, so the
+        injection at the threshold only writes it."""
         if not self._initialized or self.injector is None:
             return
-        paths = selected_mod_paths(self.shared_state)
-        if paths:
-            self.injector.backend.prepare(paths)
+        self.injector.backend.prepare(self._selection_packages)
+
+    def _selection_packages(self) -> List[Path]:
+        """The packages the threshold applies in the usual case: the selected
+        skin (unless owned or the default), then the selected custom mods.
+        A different case only misses the patch built ahead."""
+        state = self.shared_state
+        if getattr(state, "phase", None) not in _CHAMP_SELECT_PHASES:
+            return []  # no champion, no skin yet: the champ select builds it
+        paths: List[Path] = []
+        skin_id = getattr(state, "last_hovered_skin_id", None)
+        champion_id = getattr(state, "locked_champ_id", None) or getattr(state, "hovered_champ_id", None)
+        if (skin_id and champion_id and not is_default_skin(skin_id)
+                and skin_id not in (getattr(state, "owned_skin_ids", None) or set())
+                and not is_classic_game_mode(getattr(state, "current_game_mode", None))):
+            skin = self.injector._resolve_zip(f"skin_{skin_id}", champion_id=champion_id)
+            if skin is not None:
+                paths.append(Path(skin))
+        return paths + [p for p in selected_mod_paths(state) if p not in paths]
 
     def on_champion_locked(self, champion_name: str, champion_id: int = None, owned_skin_ids: set = None):
         """Called when a champion is locked"""

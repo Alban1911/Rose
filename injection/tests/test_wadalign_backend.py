@@ -18,7 +18,7 @@ from injection.wadalign.patch import PatchRecordLost
 def placed(skins=("1001",)):
     """A PatchBuilder stand-in that placed *skins*."""
     builder = MagicMock(skins=list(skins))
-    builder.patch.return_value = MagicMock(size=96, wads=[MagicMock()], skins=list(skins))
+    builder.patch.return_value = MagicMock(size=96, wads=[MagicMock()], skins=list(skins), prepared=False)
     return builder
 
 
@@ -266,38 +266,110 @@ class StartupTests(BackendCase):
             WadAlignBackend.recover_at_startup()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PrepareTests(BackendCase):
-    """The countdown builds the selected mods ahead, writing nothing."""
+    """The selection is built ahead; the threshold then only writes it."""
 
     def setUp(self):
         super().setUp()
         (self.root / "Game" / "DATA" / "FINAL").mkdir(parents=True)
-        p = patch.object(backend_module.threading, "Thread",
-                         side_effect=lambda target, **_kw: MagicMock(start=target))  # run it now
-        p.start()
-        self.addCleanup(p.stop)
+        self.game_running([])
 
-    def test_it_builds_the_archives_and_writes_nothing(self):
-        builder = placed()
-        self.builder(builder)
-        self.backend.prepare([self.mods / "1001", self.mods / "a folder mod", self.mods / "missing"])
-        builder.add.assert_called_once_with(self.mods / "1001")
-        builder.patch.assert_called_once()
-        self.backend.store.apply.assert_not_called()
+    def test_the_threshold_writes_the_patch_built_ahead(self):
+        builder = self.builder(placed())
+        self.backend._prepare_now([self.mods / "1001", self.mods / "a folder mod", self.mods / "missing"])
+        self.assertEqual(builder.call_count, 1)
+        self.backend.store.apply.assert_not_called()  # nothing written ahead
 
-    def test_it_does_nothing_while_a_patch_is_applied(self):
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertEqual(builder.call_count, 1)  # not built again
+        written = self.backend.store.apply.call_args.args[0]
+        self.assertIs(written, builder.return_value.patch.return_value)
+        self.assertTrue(written.prepared)
+        self.assertEqual(written.skins, ["1001"])
+
+    def test_a_patch_built_ahead_is_written_once(self):
+        builder = self.builder(placed())
+        self.backend._prepare_now([self.mods / "1001"])
+        self.backend.apply_mods(self.mods, ["1001"])
+        self.backend.apply_mods(self.mods, ["1001"])
+        self.assertEqual(builder.call_count, 2)
+
+    def test_other_packages_are_built_at_the_threshold(self):
+        with zipfile.ZipFile(self.mods / "1002", "w") as z:
+            z.writestr("WAD/Annie.wad.client", b"RW2")
+        builder = self.builder(placed())
+        self.backend._prepare_now([self.mods / "1001"])
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1002"]))
+        self.assertEqual(builder.call_count, 2)
+
+    def test_a_patch_that_no_longer_fits_is_built_again(self):
+        builder = self.builder(placed())
+        self.backend._prepare_now([self.mods / "1001"])
+        self.backend.store.apply.side_effect = [backend_module.PatchError("did the game update?"), None]
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertEqual(builder.call_count, 2)
+        self.assertEqual(self.backend.store.apply.call_count, 2)
+
+    def test_nothing_is_built_ahead_while_a_patch_is_applied(self):
         self.backend.store.applied.return_value = True
-        mock = self.builder(placed())
-        self.backend.prepare([self.mods / "1001"])
-        mock.assert_not_called()
+        builder = self.builder(placed())
+        self.backend._prepare_now([self.mods / "1001"])
+        builder.assert_not_called()
 
-    def test_a_failure_only_costs_the_time_it_would_have_saved(self):
-        builder = placed()
-        builder.add.side_effect = OSError("gone")
-        self.builder(builder)
-        self.backend.prepare([self.mods / "1001"])  # no raise
-        self.backend.store.apply.assert_not_called()
+    def test_the_same_selection_is_built_once(self):
+        builder = self.builder(placed())
+        self.backend._prepare_now([self.mods / "1001"])
+        self.backend._prepare_now([self.mods / "1001"])
+        self.assertEqual(builder.call_count, 1)
+
+    def test_the_worker_builds_the_latest_selection_and_stops_with_rose(self):
+        built = threading.Event()
+        self.backend._prepare_now = lambda packages: (self.assertEqual(packages, [self.mods / "1001"]), built.set())
+        self.backend.prepare(lambda: [self.mods / "1001"])
+        self.assertTrue(built.wait(5))
+        worker = self.backend._prepare_worker
+        self.backend._closing = True
+        with self.backend._prepare_wake:
+            self.backend._prepare_wake.notify_all()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class SelectionTests(unittest.TestCase):
+    """What the manager builds ahead: the selected skin, then the selected mods."""
+
+    def manager(self, **state):
+        from injection.core.manager import InjectionManager
+        from state.core.shared_state import SharedState
+        shared = SharedState(**state)
+        with patch("injection.core.manager.ThresholdManager"):
+            manager = InjectionManager(shared_state=shared)
+        manager._initialized = True
+        manager.injector = MagicMock()
+        manager.injector._resolve_zip.return_value = Path("skins/1/1001/1001.fantome")
+        return manager, shared
+
+    def test_in_champ_select_the_skin_comes_first(self):
+        manager, _ = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1001)
+        self.assertEqual(manager._selection_packages(), [Path("skins/1/1001/1001.fantome")])
+
+    def test_nothing_is_built_before_champ_select(self):
+        manager, _ = self.manager(phase="Lobby", locked_champ_id=1, last_hovered_skin_id=1001)
+        self.assertEqual(manager._selection_packages(), [])
+
+    def test_owned_and_default_skins_are_not_injected(self):
+        manager, shared = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1000)
+        self.assertEqual(manager._selection_packages(), [])
+        shared.last_hovered_skin_id, shared.owned_skin_ids = 1001, {1001}
+        self.assertEqual(manager._selection_packages(), [])
+
+    def test_a_new_selection_wakes_the_build(self):
+        manager, shared = self.manager(phase="ChampSelect")
+        shared.last_hovered_skin_id = 1001
+        shared.last_hovered_skin_id = 1001  # unchanged: no new build
+        shared.phase = "InProgress"  # not a selection
+        manager.injector.backend.prepare.assert_called_once()

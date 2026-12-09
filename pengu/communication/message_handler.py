@@ -1622,7 +1622,6 @@ class MessageHandler:
                 selected_mod.skin_id,
             )
             log.info(f"[SkinMonitor] Mod ready for injection on threshold trigger")
-            self._prepare_selected_mods()
 
             # Broadcast custom mod state to JavaScript to show mod name
             try:
@@ -2276,16 +2275,15 @@ class MessageHandler:
             return
         if selection is not None:
             setattr(self.shared_state, pick.state_attr, selection)
-            self._prepare_selected_mods()
 
     def _prepare_selected_mods(self) -> None:
-        """A mod was picked: build the selected mods ahead in the background, so
-        the injection at the threshold mostly only writes them."""
+        """An other mod was picked (the list changes in place, which the shared
+        state does not see): build the selection ahead."""
         try:
             if self.injection_manager:
-                self.injection_manager.prepare_selected_mods()
+                self.injection_manager.prepare_selection()
         except Exception as e:  # noqa: BLE001 - only saves time later
-            log.debug(f"[SkinMonitor] Could not prepare the selected mods: {e}")
+            log.debug(f"[SkinMonitor] Could not build the selection ahead: {e}")
 
     def _handle_select_other(self, payload: dict) -> None:
         """Handle other mod selection for injection (supports multiple selections)"""
