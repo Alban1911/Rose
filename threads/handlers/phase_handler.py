@@ -51,6 +51,11 @@ class PhaseHandler:
         note_phase_for_reset(self.state, phase)
         log.info(f"[phase] Phase transition: {previous_phase} → {phase} (swiftplay={self.state.is_swiftplay_mode}, extracted={len(self.state.swiftplay_extracted_mods)}, queue={self.state.current_queue_id})")
         if phase == "Matchmaking":
+            # A queue starts: a patch left by a game that never happened (a
+            # dodge straight back into the queue) goes back now. Nothing is
+            # applied before champion select, Swiftplay included
+            if self.injection_manager:
+                self.injection_manager.kill_all_runoverlay_processes()
             if self.state.is_swiftplay_mode:
                 log.info("[phase] Matchmaking phase detected in Swiftplay mode - triggering injection")
                 if self.swiftplay_handler:

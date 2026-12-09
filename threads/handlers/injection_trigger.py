@@ -26,15 +26,12 @@ from injection.config.base_skin_tracker import (
 from injection.core.stage_plan import (
     PARTY_SKINS_LABEL,
     CarrierStep,
-    LoadingNameStep,
     ModStep,
     PartyStep,
     StagePlan,
-    loading_name_mods,
     skin_plan,
 )
 from injection.game.game_monitor import make_game_ended_callback
-from injection.loadingname.loading_name import build as build_loading_name
 from injection.mods.manifest import find_saved_mod
 from injection.mods.mod_source import ModSource
 
@@ -511,12 +508,6 @@ class InjectionTrigger:
         if custom_mod.get("source") is not None:
             steps.append(ModStep(custom_mod["source"], required=True))
         steps.extend(ModStep(mod["source"]) for mod in other_mods if mod.get("source") is not None)
-        try:
-            skin_id = int(custom_mod.get("skin_id"))
-        except (TypeError, ValueError):
-            skin_id = None
-        if skin_id:
-            steps.append(LoadingNameStep(skin_id))
         steps.extend(party)
         return StagePlan(label, tuple(steps)) if steps else None
 
@@ -746,7 +737,7 @@ class InjectionTrigger:
                                         continue
 
                                     if not selected_mod["source"].available:
-                                        log.info(f"[HISTORIC] Historic other mod not available (deleted, or missing from LTK Manager), ignoring: {selected_mod['relative_path']}")
+                                        log.info(f"[HISTORIC] Historic other mod not available (deleted), ignoring: {selected_mod['relative_path']}")
                                         continue
 
                                     mod_dest = selected_mod["source"].put(injector.mods_dir)
@@ -801,7 +792,7 @@ class InjectionTrigger:
                                 return
 
                             if not selected_mod["source"].available:
-                                log.info(f"[HISTORIC] Historic {mod_type} mod not available (deleted, or missing from LTK Manager), ignoring: {selected_mod['relative_path']}")
+                                log.info(f"[HISTORIC] Historic {mod_type} mod not available (deleted), ignoring: {selected_mod['relative_path']}")
                                 # Clear the historic mod entry since the mod no longer exists
                                 try:
                                     from utils.core.mod_historic import clear_historic_mod
@@ -1424,25 +1415,6 @@ class InjectionTrigger:
             import traceback
             log.error(f"[INJECT] Traceback: {traceback.format_exc()}")
     
-    @staticmethod
-    def _add_loading_screen_name(injector, skin_folder: str, skin_id, injected_sources: list,
-                                 mod_folder_names: list, mod_names_list: list) -> None:
-        """Add the loading screen name mod: a custom skin runs as the default
-        one, so the loading screen gets the skin's name here as it does for a
-        regular skin (SkinInjector.inject_skin). *skin_id* is the skin the mod
-        targets; a chroma's mod targets its base skin, which is the name the
-        game has. It never fails the injection."""
-        try:
-            skin, others = loading_name_mods(injector.mods_dir, skin_folder, mod_folder_names, injected_sources)
-            loading_name_mod = build_loading_name(
-                injector.game_dir, injector.mods_dir, skin, int(skin_id), other_mods=others,
-            )
-            if loading_name_mod:
-                mod_folder_names.append(loading_name_mod)
-                mod_names_list.append("Loading screen name")
-        except (TypeError, ValueError) as e:
-            log.debug(f"[LOADNAME] skipped for custom mod: {e}")
-
     def _inject_custom_mod(self, custom_mod: dict, base_skin_name: Optional[str] = None, champion_name: str = ""):
         """Inject the custom skin mod *custom_mod* with the other mods picked."""
         self._inject_mods(
@@ -1590,7 +1562,7 @@ class InjectionTrigger:
                 try:
                     folder = mod.put(injector.mods_dir)
                     if folder is None:
-                        log.info(f"[INJECT] {mod_type_name} mod not available (deleted, or missing from LTK Manager), ignoring: {mod_dict.get('relative_path')}")
+                        log.info(f"[INJECT] {mod_type_name} mod not available (deleted), ignoring: {mod_dict.get('relative_path')}")
                         return None
                     injected_sources.append(mod)
                     log.info(f"[INJECT] {mod_type_name} mod ready: {folder}")
@@ -1686,12 +1658,6 @@ class InjectionTrigger:
                         if hasattr(self.state, 'selected_other_mod'):
                             self.state.selected_other_mod = None
             
-            skin_folder = custom_folder or carrier_mod_folder_name
-            if skin_folder and skin_id:
-                self._add_loading_screen_name(
-                    injector, skin_folder, skin_id, injected_sources, mod_folder_names, mod_names_list
-                )
-
             # Add party member skins if party mode is active
             party_manager = getattr(self.state, "party_manager", None)
             if party_manager and getattr(party_manager, "enabled", False):

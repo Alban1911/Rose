@@ -69,7 +69,10 @@ class InjectionManager:
             with self.injection_lock:
                 if not self._initialized:  # Double-check inside lock
                     log_action(log, "Initializing injection system...", "")
-                    self.injector = SkinInjector(None, self.mods_dir, self.zips_dir, self.game_dir)
+                    self.injector = SkinInjector(
+                        None, self.mods_dir, self.zips_dir, self.game_dir,
+                        map_id_source=lambda: getattr(self.shared_state, "current_map_id", None),
+                    )
                     # Only mark as initialized if we have a valid game directory
                     if self.injector.game_dir is not None:
                         self._initialized = True

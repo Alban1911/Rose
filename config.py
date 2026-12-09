@@ -226,10 +226,11 @@ FALLBACK_LOADOUT_MS_DEFAULT = 0             # Fallback countdown duration (ms)
 # Skin injection timing
 SKIN_THRESHOLD_MS_DEFAULT = 300             # Time before loadout ends to write skin (ms)
 # The injection threshold: how long before the countdown ends the selected skin
-# is taken for the injection. A skin changed after it is ignored, so the one
-# picked before it (already staged in LTK Manager) is the one applied: with
-# less than a second, a late change could not be installed before the game.
-INJECTION_THRESHOLD_MIN_S = 1.0
+# is taken for the injection. A skin changed after it is ignored. Writing the
+# skin into the game's files takes ~0.1 s; the threshold must also leave the
+# client time to confirm the base skin Rose forces (about a second in a
+# matchmade game, see injection.config.base_skin_tracker).
+INJECTION_THRESHOLD_MIN_S = 0.35
 INJECTION_THRESHOLD_MAX_S = 2.0
 INJECTION_THRESHOLD_DEFAULT_S = 1.0
 

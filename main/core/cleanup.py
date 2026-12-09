@@ -42,11 +42,11 @@ def perform_cleanup(state: SharedState, thread_manager: ThreadManager, tray_mana
     # Kill every LTK Manager before shutting down
     if injection_manager:
         try:
-            log.info("Killing LTK Manager processes...")
+            log.info("Restoring the game's files...")
             injection_manager.kill_all_modtools_processes()
             log_success(log, "LTK Manager processes killed", "")
         except Exception as e:
-            log.warning(f"Error killing LTK Manager processes: {e}")
+            log.warning(f"Error restoring the game's files: {e}")
     
     # Stop system tray
     if tray_manager:

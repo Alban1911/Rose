@@ -24,7 +24,6 @@ from ..config.config_manager import ConfigManager
 from ..game.game_detector import GameDetector
 from ..mods.zip_resolver import ZipResolver
 from ..mods.mod_manager import ModManager
-from ..loadingname.loading_name import build as build_loading_name, parent_skin_id, parse_skin_id
 from .backend import WadAlignBackend
 
 log = get_logger()
@@ -33,7 +32,8 @@ log = get_logger()
 class SkinInjector:
     """Prepares a skin and applies it through the injection backend."""
 
-    def __init__(self, tools_dir: Path = None, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None):
+    def __init__(self, tools_dir: Path = None, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None,
+                 map_id_source: Optional[Callable[[], Optional[int]]] = None):
         # tools_dir is accepted for backward compatibility and ignored: the
         # WadAlign backend needs no external tools directory.
         del tools_dir
@@ -66,7 +66,7 @@ class SkinInjector:
         self.mod_manager = ModManager(self.mods_dir)
 
         # The backend that applies prepared mods to the game
-        self.backend = WadAlignBackend(self.game_dir)
+        self.backend = WadAlignBackend(self.game_dir, map_id_source)
 
         # Store last injection timing data
         self.last_injection_timing = None
@@ -109,7 +109,7 @@ class SkinInjector:
         classic: bool = False,
         report: bool = True,
     ) -> Optional[List[str]]:
-        """Put the skin (and its loading screen name mod) into *target_dir*.
+        """Put the skin into *target_dir*.
 
         Returns the mod folder names, or None when the skin is not on this PC
         (report=False keeps that out of Troubleshooting: the staging during the
@@ -150,19 +150,7 @@ class SkinInjector:
         log.debug(f"[INJECT] Using skin file: {zp}")
         mod_manager = self.mod_manager if Path(target_dir) == self.mods_dir else ModManager(Path(target_dir))
         mod_folder = mod_manager.link_archive(zp)
-        mod_names = [mod_folder.name]
-
-        # An injected skin runs as the champion's default one, so the loading screen prints the champion's name. This
-        # adds a mod that puts the skin's name there instead, built from the player's own game files (their language,
-        # their patch). It never fails the injection: without it the screen simply reads as it did before.
-        # A chroma shows its skin's name ("Arcana Aurora", not "Arcana Aurora (Rose Quartz)").
-        loading_name_mod = build_loading_name(
-            self.game_dir, Path(target_dir), mod_folder,
-            parent_skin_id(zp, parse_skin_id(skin_name, champion_id)),
-        )
-        if loading_name_mod:
-            mod_names.append(loading_name_mod)
-        return mod_names
+        return [mod_folder.name]
 
     def inject_skin(
         self,

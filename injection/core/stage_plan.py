@@ -5,15 +5,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import List, NamedTuple, Optional, Tuple
 
 from utils.core.junction import is_junction
 from utils.core.logging import get_logger
 
-from ..loadingname.loading_name import build as build_loading_name
-from ..mods.mod_facts import ModFacts
 from ..mods.mod_manager import ModManager
-from ..mods.mod_source import LtkEntry, ModSource
+from ..mods.mod_source import ModSource
 
 log = get_logger()
 
@@ -24,7 +22,7 @@ PARTY_SKINS_LABEL = "party skins"
 
 @dataclass(frozen=True)
 class SkinStep:
-    """A skin and its loading screen name mod (SkinInjector.prepare_skin_mods)."""
+    """A skin (SkinInjector.prepare_skin_mods)."""
     skin_name: str
     champion_name: Optional[str]
     champion_id: Optional[int]
@@ -45,12 +43,6 @@ class ModStep:
     source: ModSource
     # The custom skin mod: without it the injection installs nothing
     required: bool = False
-
-
-@dataclass(frozen=True)
-class LoadingNameStep:
-    """The loading screen name of the custom mod's skin (else the carrier's)."""
-    skin_id: int
 
 
 @dataclass(frozen=True)
@@ -103,8 +95,6 @@ def prepare_plan(injector, plan: StagePlan, target_dir: Path) -> Optional[List[s
     """
     target_dir = Path(target_dir)
     names: List[str] = []
-    custom_folder: Optional[str] = None
-    carrier_folder: Optional[str] = None
     for step in plan.steps:
         if isinstance(step, SkinStep):
             prepared = injector.prepare_skin_mods(
@@ -118,7 +108,6 @@ def prepare_plan(injector, plan: StagePlan, target_dir: Path) -> Optional[List[s
             folder = _prepare_carrier(injector, step, target_dir)
             if folder is None:
                 return None
-            carrier_folder = folder
             names.append(folder)
         elif isinstance(step, ModStep):
             folder = step.source.put(target_dir)
@@ -127,37 +116,12 @@ def prepare_plan(injector, plan: StagePlan, target_dir: Path) -> Optional[List[s
                 if step.required:
                     return None
                 continue
-            if step.required:
-                custom_folder = folder
             names.append(folder)
-        elif isinstance(step, LoadingNameStep):
-            skin_folder = custom_folder or carrier_folder
-            if skin_folder:
-                mods = [mod.source for mod in plan.steps if isinstance(mod, ModStep)]
-                skin, others = loading_name_mods(target_dir, skin_folder, names, mods)
-                loading_name = build_loading_name(injector.game_dir, target_dir, skin, step.skin_id, other_mods=others)
-                if loading_name:
-                    names.append(loading_name)
         elif isinstance(step, PartyStep):
             folder = _prepare_party_skin(injector, step, target_dir)
             if folder:
                 names.append(folder)
     return names or None
-
-
-def loading_name_mods(
-    mods_dir: Path, skin: str, names: Sequence[str], sources: Iterable[ModSource]
-) -> Tuple[Path, List[Union[Path, ModFacts]]]:
-    """What the loading screen name (loading_name.build) reads of an
-    injection's skin and of its other mods, by their names in its list: the
-    files Rose put into *mods_dir* (the skin's always), and for a saved mod
-    LTK Manager holds (among *sources*), the facts its manifest keeps."""
-    entries = {source.name: source for source in sources if isinstance(source, LtkEntry)}
-    others = [
-        (entries[name].facts or ModFacts.unknown()) if name in entries else Path(mods_dir) / name
-        for name in names if name != skin
-    ]
-    return Path(mods_dir) / skin, others
 
 
 def _prepare_carrier(injector, step: CarrierStep, target_dir: Path) -> Optional[str]:

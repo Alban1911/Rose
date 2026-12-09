@@ -132,7 +132,7 @@ class WebSocketEventHandler:
                     try:
                         self.injection_manager.discard_early_patcher()
                     except Exception as e:
-                        log.debug(f"[WS] Could not stop the early LTK patcher: {e}")
+                        log.debug(f"[WS] Could not end the staging: {e}")
             
             if ph == "ChampSelect":
                 # Detect game mode FIRST to get accurate is_swiftplay_mode flag
@@ -182,7 +182,7 @@ class WebSocketEventHandler:
         try:
             self.injection_manager.start_patcher_in_background()
         except Exception as e:
-            log.debug(f"[WS] Could not bring LTK Manager up for champion select: {e}")
+            log.debug(f"[WS] Could not prepare the injection for champion select: {e}")
 
     def _handle_champ_select_entry(self):
         """Handle entering ChampSelect phase"""

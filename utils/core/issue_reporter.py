@@ -33,6 +33,9 @@ _ALLOWED_CODES = {
     'AUTO_RESUME_TRIGGERED',  # Suggest increasing Monitor Auto-Resume Timeout
     'BASE_SKIN_FORCE_SLOW',   # Suggest increasing Injection Threshold
     'BASE_SKIN_VERIFY_FAILED',  # Base skin verification mismatch (often causes skin not to show)
+    'GAME_FILES_NEED_REPAIR',  # The game's files could not be restored after a game: repair League
+    'INJECTION_FILES_LOCKED',  # A game file was held by another program (antivirus) when the skin was written
+    'INJECTION_GAME_RUNNING',  # The game had started before the skin was written
     'CUSTOM_SKIN_OUTDATED',   # A custom skin LTK Manager holds was fixed by an older Rose: add it again
     'LEAGUE_ELEVATED',        # The League client runs as administrator: LTK Manager's patcher can't reach it
     'LAUNCHER_ELEVATED',      # Rose's ltk_launcher.exe is set to run as administrator and Rose could not undo it

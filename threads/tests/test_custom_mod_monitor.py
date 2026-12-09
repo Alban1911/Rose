@@ -163,7 +163,6 @@ class SavedModInjectionTests(CustomModInjectionCase):
             dest.mkdir(parents=True)
 
         with patch("injection.mods.mod_source.link_or_extract", side_effect=link), \
-                patch("threads.handlers.injection_trigger.build_loading_name", return_value=None) as loading_name, \
                 patch("utils.core.mod_historic.write_historic_mod"), \
                 patch("utils.core.historic.write_historic_entry"), \
                 patch("utils.core.historic.write_historic_target"):
@@ -172,8 +171,6 @@ class SavedModInjectionTests(CustomModInjectionCase):
         names = self.injector._apply.call_args.args[0]
         self.assertEqual(names, ["Mod", ltk_ref(FONT_ID)])
         self.assertEqual(linked, ["Mod"])
-        self.assertEqual(loading_name.call_args.args[2], self.injector.mods_dir / "Mod")
-        self.assertEqual(loading_name.call_args.kwargs["other_mods"], [font_facts])
 
     def saved_custom_mod(self, historic="skins/103000/Mod.fantome", copy="Mod.fantome"):
         """The custom skin the last game saved for Ahri (*historic*), as the

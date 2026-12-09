@@ -382,8 +382,14 @@ class SwiftplayHandler:
         except Exception as e:
             log.warning(f"[phase] Error forcing base skins: {e}")
 
+    def _take_skins_out(self) -> None:
+        """The Swiftplay game is over or canceled: the game's files get their own bytes back."""
+        if self.injection_manager:
+            self.injection_manager.kill_all_runoverlay_processes()
+
     def discard_swiftplay_preparation(self) -> None:
         """Forget a canceled queue's prepared files while keeping the user's picks."""
+        self._take_skins_out()
         with self.state.swiftplay_lock:
             self.state.swiftplay_extracted_mods.clear()
             self._injection_triggered = False
@@ -391,6 +397,7 @@ class SwiftplayHandler:
 
     def cleanup_swiftplay_exit(self):
         """Clear Swiftplay-specific state when leaving the lobby."""
+        self._take_skins_out()
         with self.state.swiftplay_lock:
             try:
                 log.info("[phase] Clearing Swiftplay skin tracking - leaving Swiftplay mode")

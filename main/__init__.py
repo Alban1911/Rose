@@ -259,6 +259,16 @@ def _schedule_restart() -> bool:
         log.error(f"Failed to schedule restart: {e}")
         return False
 
+def _restore_game_files_left_patched() -> None:
+    """Rose runs alone now: put back the game's own bytes a Rose that was killed
+    or crashed left patched (WadAlignBackend.recover_at_startup)."""
+    try:
+        from injection.core.backend import WadAlignBackend
+        WadAlignBackend.recover_at_startup()
+    except Exception as e:  # noqa: BLE001 - never stops Rose from starting
+        log.error(f"[BACKEND] Startup restore failed: {e}")
+
+
 def _remove_unpacked_mods_while_alone() -> None:
     """Remove the .modpkg copies earlier reads left unpacked: Rose runs alone
     now and nothing has read a mod yet, so none is being unpacked."""
@@ -285,6 +295,9 @@ def run_league_unlock(args: Optional[argparse.Namespace] = None,
     
     # Setup logging and cleanup
     setup_logging_and_cleanup(args)
+
+    # Still alone (no thread started yet), and now logged
+    _restore_game_files_left_patched()
 
     # Initialize system tray manager immediately to hide console
     tray_manager = initialize_tray_manager(args)

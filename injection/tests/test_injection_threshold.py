@@ -13,11 +13,12 @@ from threads.handlers.injection_trigger import InjectionTrigger
 
 
 class InjectionThresholdRangeTests(unittest.TestCase):
-    """The injection threshold is at least a second: a skin changed after it
-    is ignored, and under a second a late change missed the game (base skin)"""
+    """The injection threshold stays between 0.35 and 2 seconds: writing the
+    skin takes ~0.1 s, and the client must confirm the forced base skin"""
 
-    def test_values_are_kept_within_one_to_two_seconds(self):
-        self.assertEqual(config.clamp_injection_threshold(0.42), 1.0)
+    def test_values_are_kept_within_the_range(self):
+        self.assertEqual(config.clamp_injection_threshold(0.1), 0.35)
+        self.assertEqual(config.clamp_injection_threshold(0.42), 0.42)
         self.assertEqual(config.clamp_injection_threshold("1.5"), 1.5)
         self.assertEqual(config.clamp_injection_threshold(3), 2.0)
 
@@ -25,12 +26,12 @@ class InjectionThresholdRangeTests(unittest.TestCase):
         for value in (None, "soon", float("nan")):
             self.assertEqual(config.clamp_injection_threshold(value), config.INJECTION_THRESHOLD_DEFAULT_S)
 
-    def test_an_older_config_below_the_minimum_is_raised(self):
-        state = SimpleNamespace(skin_write_ms=420)
-        with patch.object(threshold_manager, "get_config_float", return_value=0.42):
+    def test_a_config_below_the_minimum_is_raised(self):
+        state = SimpleNamespace(skin_write_ms=200)
+        with patch.object(threshold_manager, "get_config_float", return_value=0.2):
             manager = ThresholdManager(state)
-            self.assertEqual(manager.injection_threshold, 1.0)
-            self.assertEqual(manager.refresh(), 1.0)
+            self.assertEqual(manager.injection_threshold, 0.35)
+            self.assertEqual(manager.refresh(), 0.35)
 
     def test_a_new_value_reaches_the_countdown(self):
         state = SimpleNamespace(skin_write_ms=1000)
@@ -46,7 +47,7 @@ class InjectionThresholdRangeTests(unittest.TestCase):
         with patch.object(base_skin_tracker, "_load_samples", return_value=samples):
             stats = base_skin_tracker.get_stats()
 
-        self.assertEqual(stats["recommended_threshold_ms"], 1000)
+        self.assertEqual(stats["recommended_threshold_ms"], round(config.INJECTION_THRESHOLD_MIN_S * 1000))
 
     def test_a_lower_threshold_is_only_recommended_from_enough_confirmations(self):
         confirmed = {"confirmed": True, "elapsed_ms": 120}

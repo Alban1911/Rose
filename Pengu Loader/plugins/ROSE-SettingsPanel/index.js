@@ -62,9 +62,9 @@
   }
 
   // Injection threshold range (seconds), as Rose enforces it (config.py): a
-  // skin changed after the threshold is ignored, so the one staged before it
-  // is applied. Under a second, a late change could not make the game.
-  const THRESHOLD_MIN_S = 1.0;
+  // skin changed after the threshold is ignored. The threshold leaves the
+  // client time to confirm the base skin Rose forces before the game starts.
+  const THRESHOLD_MIN_S = 0.35;
   const THRESHOLD_MAX_S = 2.0;
   const THRESHOLD_DEFAULT_S = 1.0;
 
