@@ -67,10 +67,10 @@ def setup_logging_and_cleanup(args: argparse.Namespace) -> None:
 
 
 def convert_stored_mods(tray_manager: Optional[TrayManager]) -> None:
-    """Pack the mods an earlier Rose stored as folders into the archives LTK
-    Manager installs (injection.mods.conversion), before anything else runs:
-    no injection may read a folder while it is converted. Rose starts anyway
-    when it fails: a folder left as it is still works."""
+    """Pack the mods an earlier Rose stored as folders into archives
+    (injection.mods.conversion), before anything else runs: no injection may
+    read a folder while it is converted, and the injection applies skin
+    packages, which are archives. Rose starts anyway when it fails."""
     from injection.mods.conversion import convert_folder_mods
 
     def progress(index: int, total: int, name: str) -> None:

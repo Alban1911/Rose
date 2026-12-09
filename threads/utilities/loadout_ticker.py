@@ -19,10 +19,6 @@ from .skin_name_resolver import SkinNameResolver
 
 log = get_logger()
 
-# How often the countdown looks at friends' skins: they reach Rose over the
-# relay while it runs, and a change stages them again
-PARTY_POLL_S = 0.25
-
 
 class LoadoutTicker(threading.Thread):
     """High-frequency loadout countdown ticker"""
@@ -51,10 +47,6 @@ class LoadoutTicker(threading.Thread):
         # Initialize handlers
         self.injection_trigger = InjectionTrigger(lcu, state, injection_manager, skin_scraper)
         self.skin_name_resolver = SkinNameResolver(state, skin_scraper)
-        # Friends' skins as last looked at (_party_key)
-        self._party_skins = ()
-        self._party_polled_at = None
-
     def run(self):
         """Main ticker loop"""
         try:
@@ -86,7 +78,7 @@ class LoadoutTicker(threading.Thread):
         return ""
 
     def _selection(self) -> tuple:
-        """What the injection's choice depends on: staging runs when it changes."""
+        """What the injection's choice depends on (a change after the threshold is logged as ignored)."""
         state = self.state
         return (
             getattr(state, 'last_hovered_skin_id', None),
@@ -99,65 +91,10 @@ class LoadoutTicker(threading.Thread):
             bool(getattr(state, 'selected_custom_mod', None)),
         )
 
-    @staticmethod
-    def _mod_key(mod):
-        """What identifies a selected mod (a dict from the Custom Mods UI or
-        the saved ones), or None."""
-        if not isinstance(mod, dict):
-            return None
-        return (mod.get("source"), mod.get("skin_id"))
-
-    def _party_key(self) -> tuple:
-        """Friends' skins, looked at every PARTY_POLL_S."""
-        now = time.monotonic()
-        if self._party_polled_at is None or now - self._party_polled_at >= PARTY_POLL_S:
-            self._party_polled_at = now
-            try:
-                self._party_skins = tuple(self.injection_trigger.planned_party_skins())
-            except Exception as e:
-                log.debug(f"[loadout] Could not look at friends' skins: {e}")
-        return self._party_skins
-
-    def _staging_key(self) -> tuple:
-        """What the staged mods depend on: the selection, the custom and other
-        mods selected, friends' skins. Staging runs when it changes."""
-        state = self.state
-        other_mods = getattr(state, 'selected_other_mods', None) or []
-        return (
-            self._selection(),
-            self._mod_key(getattr(state, 'selected_custom_mod', None)),
-            self._mod_key(getattr(state, 'selected_map_mod', None)),
-            self._mod_key(getattr(state, 'selected_font_mod', None)),
-            self._mod_key(getattr(state, 'selected_announcer_mod', None)),
-            tuple(self._mod_key(mod) for mod in other_mods),
-            self._mod_key(getattr(state, 'selected_other_mod', None)),
-            self._party_key(),
-        )
-
-    def _stage_selection(self, threshold_in_s: float) -> None:
-        """Stage what the injection will install for the selection: the skin,
-        the custom and saved mods, friends' skins (InjectionTrigger.staging_plan).
-
-        *threshold_in_s* is the time left before the injection threshold.
-        """
-        name = self.skin_name_resolver.resolve_injection_name()
-        if not name:
-            return
-        plan = self.injection_trigger.staging_plan(name, self._champion_name())
-        if plan:
-            self.injection_manager.stage_plan(plan, threshold_in_s=threshold_in_s)
-
     def _countdown(self):
         # Exit immediately if another ticker has taken control
         if getattr(self.state, 'current_ticker', 0) != self.ticker_id:
             return
-
-        # LTK Manager's patcher only overlays a game the client creates after
-        # its scan started: bring LTK Manager up now, and stage the selected
-        # skin while the countdown runs (see InjectionManager.stage_plan)
-        if self.injection_manager:
-            self.injection_manager.begin_staging()
-            self.injection_manager.start_patcher_in_background()
 
         # Local variables to avoid cross-resets
         left0_ms = self.state.loadout_left0_ms
@@ -169,8 +106,6 @@ class LoadoutTicker(threading.Thread):
         last_bucket = None
         last_logged_name = object()
         error_logged = None
-        injection_triggered = False
-        staged_selection = object()
         # The selection the injection took at the threshold, and whether a
         # later change was already reported as ignored
         taken_selection, taken_name = None, None
@@ -230,23 +165,6 @@ class LoadoutTicker(threading.Thread):
             # Write last hovered skin at T<=threshold
             thresh = int(getattr(self.state, 'skin_write_ms', SKIN_THRESHOLD_MS_DEFAULT) or SKIN_THRESHOLD_MS_DEFAULT)
 
-            # Before it, stage the selection in LTK Manager each time it changes.
-            # Compared on every tick (a tuple of the state's fields): a pick
-            # reaches the stager within a tick, and only a change stages
-            # (friends' skins are looked at every PARTY_POLL_S)
-            if (
-                self.injection_manager
-                and remain_ms > thresh
-                and not self.state.last_hover_written
-            ):
-                selection = self._staging_key()
-                if selection != staged_selection:
-                    staged_selection = selection
-                    try:
-                        self._stage_selection((remain_ms - thresh) / 1000.0)
-                    except Exception as e:
-                        error_logged = self._log_error_once("Staging failed", e, error_logged)
-
             if remain_ms <= thresh and not self.state.last_hover_written:
                 try:
                     # Build skin label
@@ -265,8 +183,6 @@ class LoadoutTicker(threading.Thread):
                         # Trigger injection
                         selection = self._selection()
                         self.injection_trigger.trigger_injection(name, self.ticker_id, cname)
-                        # Past validation, the trigger injects or stops the patcher itself
-                        injection_triggered = injection_triggered or self.state.last_hover_written
                         if self.state.last_hover_written:
                             taken_selection, taken_name = selection, name
                 except Exception as e:
@@ -277,7 +193,7 @@ class LoadoutTicker(threading.Thread):
                 and self._selection() != taken_selection
             ):
                 # Too late to install before the game: the skin taken at the
-                # threshold (staged during the countdown) is the one applied
+                # threshold is the one applied
                 late_change_logged = True
                 log.info(
                     f"[loadout #{self.ticker_id}] Skin changed after the injection threshold - "
@@ -287,11 +203,3 @@ class LoadoutTicker(threading.Thread):
             if remain_ms <= 0:
                 break
             time.sleep(1.0 / float(self.hz))
-
-        # No injection was triggered (no skin, refused, dodge): stop the patcher
-        if (
-            self.injection_manager
-            and not injection_triggered
-            and getattr(self.state, 'current_ticker', 0) == self.ticker_id
-        ):
-            self.injection_manager.discard_early_patcher()

@@ -46,21 +46,21 @@ class IssueFileTests(unittest.TestCase):
         return [parse_stamp(line.split(" | ", 1)[0]) for line in read_issues_tail() if " | " in line]
 
     def test_a_report_holds_its_year_code_and_session(self):
-        report_issue("LTF_FAILED", "error", "Injection failed: boom", hint="Retry.", dedupe_window_s=0)
+        report_issue("INJECTION_GAME_RUNNING", "error", "Injection failed: boom", hint="Retry.", dedupe_window_s=0)
 
         line, fix = read_issues_tail()
         written = parse_stamp(line.split(" | ", 1)[0])
-        self.assertEqual((written.code, written.session), ("LTF_FAILED", issue_reporter.SESSION_ID))
+        self.assertEqual((written.code, written.session), ("INJECTION_GAME_RUNNING", issue_reporter.SESSION_ID))
         self.assertAlmostEqual(written.when, time.time(), delta=5)
         self.assertTrue(line.endswith(" | Injection failed: boom"))
         self.assertEqual(fix, "Fix: Retry.")
 
     def test_a_new_session_drops_old_setup_and_stale_reports(self):
-        two_days_ago = stamp(2 * DAY, "LTF_FAILED")
+        two_days_ago = stamp(2 * DAY, "INJECTION_GAME_RUNNING")
         self.write(
-            f"{stamp(3600, 'WINDOWS_ADMIN_SHELL')} | LTK Manager can't apply skins: UAC is off.",
-            "Fix: Turn UAC back on.",
-            f"{stamp(8 * DAY, 'LTF_FAILED')} | Injection failed: a week ago",
+            f"{stamp(3600, 'PENGU_ACTIVATION_FAILED')} | Pengu Loader could not be activated.",
+            "Fix: Restart Rose.",
+            f"{stamp(8 * DAY, 'INJECTION_GAME_RUNNING')} | Injection failed: a week ago",
             f"{two_days_ago} | Injection failed: two days ago",
             "Fix: Retry.",
         )
@@ -72,52 +72,47 @@ class IssueFileTests(unittest.TestCase):
     def test_a_report_is_this_sessions_whatever_the_clock_did(self):
         """A daylight saving change, or a clock set right after a boot, put
         reports in the wrong session while sessions were told by the time"""
-        report_issue("LTF_FAILED", "error", "the last session's", dedupe_window_s=0)
+        report_issue("INJECTION_GAME_RUNNING", "error", "the last session's", dedupe_window_s=0)
         clock_set_back = time.time() - 2 * 3600
         with patch.object(issue_reporter.time, "time", return_value=clock_set_back):
             start_session()
-            report_issue("LTF_FAILED", "error", "this session's", dedupe_window_s=0)
+            report_issue("INJECTION_GAME_RUNNING", "error", "this session's", dedupe_window_s=0)
 
         earlier, current = self.stamps()
         self.assertGreater(earlier.when, current.when, "the clock went back")
         self.assertEqual((in_this_session(earlier), in_this_session(current)), (False, True))
 
-    def test_a_setup_problem_ltk_manager_checks_again_stays_current_until_then(self):
-        """LTK Manager set to run as administrator: Rose checks it again only as
-        LTK Manager starts. Dropped at Rose's start, Troubleshooting said
-        "No recent errors" until a game's injection failed"""
-        reported = f"{stamp(9 * DAY, 'LTK_ELEVATED')} | LTK Manager is set to run as administrator"
+    def test_a_report_of_a_removed_check_is_an_earlier_sessions_and_kept(self):
+        """Rose 1.5.10 and older reported LTK Manager problems: their reports
+        still read, as an earlier session's, and go once they are stale"""
+        reported = f"{stamp(DAY, 'LTK_ELEVATED')} | LTK Manager is set to run as administrator"
         self.write(reported, "Fix: Turn it off.")
 
         start_session()
 
         (kept,) = self.stamps()
         self.assertEqual(read_issues_tail(), [reported, "Fix: Turn it off."])
-        self.assertTrue(in_this_session(kept))
+        self.assertFalse(in_this_session(kept))
 
-    def test_a_setup_problem_reported_again_replaces_its_earlier_copy(self):
-        self.write(f"{stamp(DAY, 'LTF_MISSING')} | Injection failed: Rose's LTF bridge files are missing.")
+    def test_a_removed_code_is_not_reported(self):
+        report_issue("LTF_FAILED", "error", "Injection failed: boom", dedupe_window_s=0)
 
-        report_issue("LTF_MISSING", "error", "Injection failed: Rose's LTF bridge files are missing.",
-                     dedupe_window_s=0)
-
-        (current,) = self.stamps()
-        self.assertEqual(current.session, issue_reporter.SESSION_ID)
+        self.assertEqual(read_issues_tail(), [])
 
     def test_a_problem_gone_has_its_reports_removed_older_ones_too(self):
         self.write(
-            f"{stamp(DAY, 'LTK_MANAGER_MISSING')} | Injection failed: LTK Manager is not installed.",
-            "Nov 08 14:02 | Injection failed: LTK Manager is not installed.",
-            f"{stamp(60, 'LTF_FAILED')} | Injection failed: boom",
+            f"{stamp(DAY, 'GAME_FILES_NEED_REPAIR')} | League's files could not be restored: repair the game.",
+            "Nov 08 14:02 | League's files could not be restored: repair the game.",
+            f"{stamp(60, 'INJECTION_GAME_RUNNING')} | Injection failed: boom",
         )
 
-        resolve_issue("LTK_MANAGER_MISSING", "LTK Manager is not installed")
+        resolve_issue("GAME_FILES_NEED_REPAIR", "League's files could not be restored")
 
-        self.assertEqual([found.code for found in self.stamps()], ["LTF_FAILED"])
+        self.assertEqual([found.code for found in self.stamps()], ["INJECTION_GAME_RUNNING"])
 
     def test_nothing_is_written_when_no_report_goes(self):
         """Rose's start rewrote the whole file (up to 1.5 MB) for nothing"""
-        self.write(f"{stamp(60, 'LTF_FAILED')} | Injection failed: boom")
+        self.write(f"{stamp(60, 'INJECTION_GAME_RUNNING')} | Injection failed: boom")
 
         with patch.object(Path, "write_text", side_effect=AssertionError("written")):
             self.assertTrue(remove_issues(lambda line, fix: False))

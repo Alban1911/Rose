@@ -3,14 +3,15 @@
 """Pack the mods an earlier Rose stored as folders into archives, once.
 
 Rose used to unpack a mod when it was added, then pack the folder into a
-.fantome again for LTK Manager at every injection: a minute for a voiceover
-pack, every game. It now stores the archive LTK Manager installs as it is
-(injection.mods.storage), and converts the folders an earlier Rose stored
-when it starts, before anything else runs (main.run_league_unlock): an
-injection never reads a folder in the middle of its conversion.
+.fantome again at every injection: a minute for a voiceover pack, every game.
+It now stores the mod's archive as it is (injection.mods.storage), and
+converts the folders an earlier Rose stored when it starts, before anything
+else runs (main.run_league_unlock): an injection never reads a folder in the
+middle of its conversion. The injection applies skin packages, which are
+archives (injection.core.backend).
 
-A folder that cannot be converted (a full disk...) stays a folder: the
-injection still packs it, and the next start tries again.
+A folder that cannot be converted (a full disk...) stays a folder, and the
+next start tries again.
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ def convert_folder_mods(
     folders = storage.folder_mods()
     renamed: Dict[str, str] = {}
     if folders:
-        log.info(f"[MODS] Packing {len(folders)} mod(s) stored as folders into the archives LTK Manager installs")
+        log.info(f"[MODS] Packing {len(folders)} mod(s) stored as folders into archives")
     for index, folder in enumerate(folders, 1):
         if progress is not None:
             progress(index, len(folders), folder.name)
@@ -72,8 +73,7 @@ def convert_folder_mods(
 def rename_saved_paths(renamed: Dict[str, str]) -> bool:
     """Point the saved selections (historic.json, mod_historic.json) at the
     new identities of saved mods ({old relative path: new}): the archive that
-    replaced a folder, or <dir>/<name>.fantome once LTK Manager holds a mod
-    stored under another name. False when one of them could not be updated."""
+    replaced a folder. False when one of them could not be updated."""
     from utils.core import historic, mod_historic
 
     updated = True

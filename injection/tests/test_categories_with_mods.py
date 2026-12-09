@@ -43,7 +43,8 @@ class CategoriesWithModsTests(unittest.TestCase):
 
         self.assertEqual(self.service.categories_with_mods(), [])
 
-    def test_a_category_mod_ltk_manager_holds_counts_with_no_file_in_rose(self):
+    def test_a_mod_only_ltk_manager_held_does_not_count(self):
+        """Rose 1.5.10 and older kept no file of it: the user adds it again"""
         ezreal = self.service.get_champion_dir(81)
         ezreal.mkdir(parents=True)
         for manifest, mod in (
@@ -53,7 +54,7 @@ class CategoriesWithModsTests(unittest.TestCase):
             mod['ltkId'] = '5e9b2219-f49f-4cf1-bc7e-774fb43e1349'
             manifest.write_text(json.dumps({'version': 1, 'mods': {mod['name']: mod}}), encoding='utf-8')
 
-        self.assertEqual(self.service.categories_with_mods(), ['vfx'], 'a custom skin is its file')
+        self.assertEqual(self.service.categories_with_mods(), [])
 
 
 if __name__ == '__main__':

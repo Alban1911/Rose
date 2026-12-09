@@ -309,9 +309,9 @@ def run_league_unlock(args: Optional[argparse.Namespace] = None,
     # Check initial status (will show locked until all components are ready)
     app_status.update_status(force=True)
 
-    # Mods an earlier Rose stored as folders become the archives LTK Manager
-    # installs as they are. Before anything else starts: no injection, import
-    # or mod list may touch a folder while it is converted
+    # Mods an earlier Rose stored as folders become archives, as Rose stores
+    # them now. Before anything else starts: no injection, import or mod list
+    # may touch a folder while it is converted
     convert_stored_mods(tray_manager)
 
     # Initialize core components

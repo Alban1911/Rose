@@ -54,9 +54,9 @@ class ClassicInjectionTests(unittest.TestCase):
         self.injector.game_dir, self.injector.mods_dir = root / 'game', root / 'mods'
         self.injector.last_injection_timing = None
 
-        run_overlay = patch.object(SkinInjector, '_apply', return_value=0)
-        self.run_overlay = run_overlay.start()
-        self.addCleanup(run_overlay.stop)
+        apply = patch.object(SkinInjector, '_apply', return_value=0)
+        self.apply = apply.start()
+        self.addCleanup(apply.stop)
         reporter = patch.object(injector_module, 'report_issue')
         self.report_issue = reporter.start()
         self.addCleanup(reporter.stop)
@@ -69,7 +69,7 @@ class ClassicInjectionTests(unittest.TestCase):
             archive.writestr('META/info.json', json.dumps({'Library': library}))
 
     def _injected(self):
-        mods = self.run_overlay.call_args.args[0]
+        mods = self.apply.call_args.args[0]
         # The skin archive is linked into the mods folder as it is, not extracted
         return mods, read_info(self.injector.mod_manager.mods_dir / mods[0])['Library']
 
@@ -108,7 +108,7 @@ class ClassicInjectionTests(unittest.TestCase):
 
     def test_skin_without_a_classic_version_is_reported(self):
         self.assertFalse(self.injector.inject_skin('skin_60001005', champion_id=60001, classic=True))
-        self.run_overlay.assert_not_called()
+        self.apply.assert_not_called()
         self.assertIn('Rift Classic', self.report_issue.call_args.args[2])
 
 

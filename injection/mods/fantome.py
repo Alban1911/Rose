@@ -2,18 +2,17 @@
 # -*- coding: utf-8 -*-
 """Build a .fantome archive from a mod folder.
 
-Rose hands mods to LTK Manager's library as ``.fantome`` archives (see
-injection/tools/bridge.py). Most are archives already and go as they are
-(injection.mods.mod_files); a folder (``META/info.json`` + ``WAD/...`` +
-``RAW/...``) is packed into one: the mods Rose writes itself, and the mods
-stored before Rose kept archives, packed once when Rose starts
+Rose stores mods as ``.fantome`` archives. Most are archives already and are
+kept as they are (injection.mods.mod_files); a folder (``META/info.json`` +
+``WAD/...`` + ``RAW/...``) is packed into one: a mod added as an archive
+without ``META/info.json`` or as a custom skin's .modpkg, and the mods stored
+before Rose kept archives, packed once when Rose starts
 (injection.mods.storage).
 
 The archive is the folder itself: ``WAD/`` and ``RAW/`` paths carry over
 untouched, ``META/info.json`` keeps the name/author/version, and a
 ``metadata.json`` is added for consumers that read the LeagueToolkit header
-instead. Both carry the same values, so it does not matter which one LTK
-Manager prefers.
+instead. Both carry the same values.
 """
 
 from __future__ import annotations
@@ -34,13 +33,12 @@ _INFO_PATH = Path("META") / "info.json"
 _METADATA_PATH = Path("metadata.json")
 # Compression used by the .fantome files Rose ships and reads
 _COMPRESSION = zipfile.ZIP_DEFLATED
-# The archive only travels to LTK Manager's library on this PC, while the
-# loading screen name's 24 MB text table took 0.46s to pack at the default
-# level (0.20s at 1, for 4.1 MB instead of 3.3 MB): packing is on the way
-# from a skin pick to the patcher's scan
+# The archive stays on this PC: packing fast matters more than its size
+# (a 24 MB text table took 0.46s to pack at the default level, 0.20s at 1,
+# for 4.1 MB instead of 3.3 MB)
 _COMPRESS_LEVEL = 1
 # A packed WAD (a .wad.client directly under WAD/ or WAD_<layer>/) is stored,
-# not deflated: LTK Manager's own fantome writer does the same, since a reader
+# not deflated, as LeagueToolkit's own fantome writer does, since a reader
 # seeks into a stored entry and has to inflate a deflated one whole. Its chunks
 # are already compressed, so deflating saved 4% for 12x the time (a 3 GB
 # voiceover pack took minutes to pack, every game: #425)
@@ -125,7 +123,3 @@ def write_fantome_zip(mod_folder: Path, dest: Path, metadata: bool = True, name:
     log.debug(f"[FANTOME] Packed {mod_folder.name} -> {dest.name}")
     return dest
 
-
-def fantome_display_name(mod: Path) -> Optional[str]:
-    """The name a mod folder or archive shows up under in LTK Manager's library."""
-    return str(read_info(mod).get("Name") or "").strip() or mod.name

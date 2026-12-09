@@ -23,7 +23,7 @@ from typing import NamedTuple, Optional, Sequence, TypedDict
 from urllib.parse import quote
 
 from config import get_config_float, get_config_option, set_config_option
-from injection.mods.mod_source import LtkEntry, ModSource
+from injection.mods.mod_source import ModSource
 from injection.mods.storage import ModStorageService
 from utils.core.paths import get_user_data_dir, get_asset_path, open_folder_in_explorer
 from utils.core import issue_reporter
@@ -110,8 +110,6 @@ def _unavailable(source: ModSource) -> Optional[str]:
     is told; None when it can."""
     if source.available:
         return None
-    if isinstance(source, LtkEntry):
-        return "This mod is missing from LTK Manager - add it again"
     return "The mod files are missing"
 
 
@@ -142,25 +140,6 @@ _ONE_MOD_CATEGORIES = {
     "font": _OneModCategory("fontId", "fontData", "fonts", "selected_font_mod"),
     "announcer": _OneModCategory("announcerId", "announcerData", "announcers", "selected_announcer_mod"),
 }
-
-
-# LTK Manager's rule for a base skin that uses another skin's model or name:
-# its patcher turns the whole champion WAD off in game (a "skinhack")
-SKINHACK_RULE = "bin/skinhack"
-
-
-def _rejected_import(item: dict, result: dict) -> dict:
-    """The import error for a mod LTK Manager will turn off in game. "code"
-    picks the panel's (translated) text; "error" is for the log."""
-    problems = result.get("problems") or []
-    reason = " ".join(p.get("description") or p.get("title") or "" for p in problems).strip()
-    if any(p.get("rule") == SKINHACK_RULE for p in problems):
-        code, error = "ltk_skinhack", "LTK Manager considers this mod a skinhack, so it can't be played"
-    else:
-        code = "ltk_rejected"
-        error = "LTK Manager found problems it can't repair in this mod" + (f" ({reason})" if reason else "") + \
-            ", so it can't be played"
-    return {"fileName": item.get("fileName", ""), "error": error, "code": code, "reason": reason}
 
 
 def _choose_mod_files() -> list[Path]:
@@ -613,7 +592,6 @@ class MessageHandler:
             threshold = clamp_injection_threshold(
                 get_config_float("General", "injection_threshold", INJECTION_THRESHOLD_DEFAULT_S)
             )
-            monitor_auto_resume_timeout = get_config_float("General", "monitor_auto_resume_timeout", 60.0)
             autostart = is_registered_for_autostart()
             hide_empty_categories = (get_config_option("General", "hide_empty_categories", "false") or "false").lower() == "true"
             game_path = get_config_option("General", "leaguePath") or ""
@@ -628,7 +606,6 @@ class MessageHandler:
             response_payload = {
                 "type": "settings-data",
                 "threshold": threshold,
-                "monitorAutoResumeTimeout": int(monitor_auto_resume_timeout),
                 "autostart": autostart,
                 "hideEmptyCategories": hide_empty_categories,
                 "gamePath": game_path,
@@ -639,7 +616,7 @@ class MessageHandler:
             }
             self._send_response(json.dumps(response_payload))
             
-            log.info(f"[SkinMonitor] Settings data sent: threshold={threshold}, monitor_auto_resume_timeout={monitor_auto_resume_timeout}, autostart={autostart}, hide_empty_categories={hide_empty_categories}, gamePath={game_path}, valid={path_valid}")
+            log.info(f"[SkinMonitor] Settings data sent: threshold={threshold}, autostart={autostart}, hide_empty_categories={hide_empty_categories}, gamePath={game_path}, valid={path_valid}")
         except Exception as e:
             log.error(f"[SkinMonitor] Failed to handle settings request: {e}")
 
@@ -682,8 +659,6 @@ class MessageHandler:
         Clear only a diagnostics category from rose_diagnostics.txt.
         Categories:
           - injection_threshold
-          - monitor_timeout
-          - disk_space
         """
         try:
             cats = payload.get("categories") or []
@@ -697,13 +672,8 @@ class MessageHandler:
                 cl = str(c or "").strip().lower()
                 if not cl:
                     continue
-                if cl in ('disk_space', 'low_disk_space'):
-                    norm.add('disk_space')
-                    continue
                 if cl in ("injection_threshold", "threshold", "injection"):
                     norm.add("injection_threshold")
-                elif cl in ("monitor_timeout", "monitor", "monitor_auto_resume_timeout", "auto_resume"):
-                    norm.add("monitor_timeout")
 
             ok = self._clear_issues_categories(norm) if norm else False
             self._send_response(
@@ -775,13 +745,10 @@ class MessageHandler:
         """Remove the diagnostics entries Troubleshooting shows under these categories (best-effort)."""
         try:
             # The summaries _compute_diagnostics_errors gives each category's
-            # reports: matching the message text again would also take reports
-            # Troubleshooting shows apart (an LTK patcher refusal names a
-            # "verification failed" too)
+            # reports: matching the message text again could also take reports
+            # Troubleshooting shows apart
             summaries = {
                 "injection_threshold": "Injection Threshold → increase",
-                "monitor_timeout": "Monitor Auto-Resume Timeout → increase",
-                "disk_space": "Low Disk Space -> free up space",
             }
             keys = {summaries[c] for c in categories if c in summaries}
             if not keys:
@@ -855,43 +822,12 @@ class MessageHandler:
                 if "injection skipped" in ml and "base skin selected" in ml:
                     return None
 
-                # Category: a custom skin an older Rose fixed (CUSTOM_SKIN_OUTDATED)
-                if "was added with an older rose" in ml:
-                    m = re.search(r"Custom skin (.+) was added with an older Rose", msg or "")
-                    return {
-                        "code": "CUSTOM_SKIN_OUTDATED",
-                        "text": "Custom skin added with an older Rose → reinstall it",
-                        "detail": m.group(1) if m else "",
-                    }
-
                 # Parse helper(s)
-                def _extract_first_seconds(text: str) -> Optional[float]:
-                    try:
-                        m = re.search(r"after\s+(\d+(?:\.\d+)?)\s*s", text, flags=re.IGNORECASE)
-                        if not m:
-                            return None
-                        return float(m.group(1))
-                    except Exception:
-                        return None
-
                 def _clamp(v: float, lo: float, hi: float) -> float:
                     try:
                         return max(lo, min(hi, float(v)))
                     except Exception:
                         return float(lo)
-
-                # Category: Monitor Auto-Resume Timeout (AUTO_RESUME_TRIGGERED)
-                if "monitor auto-resume timeout" in fl or "auto-resume safety" in ml:
-                    observed = _extract_first_seconds(msg or "")  # from "after 60s"
-                    recommended = None
-                    if isinstance(observed, (int, float)):
-                        recommended = int(_clamp(max(float(observed) + 30.0, 60.0), 1.0, 180.0))
-                    return {
-                        "code": "AUTO_RESUME_TRIGGERED",
-                        "text": "Monitor Auto-Resume Timeout → increase",
-                        "observedTimeoutS": observed,
-                        "recommendedMonitorTimeoutS": recommended,
-                    }
 
                 # Category: Injection Threshold (BASE_SKIN_FORCE_SLOW / BASE_SKIN_VERIFY_FAILED)
                 if "injection threshold" in ml or "injection threshold" in fl or "base skin force time" in fl or "base skin confirmation" in fl:
@@ -948,86 +884,6 @@ class MessageHandler:
                     if tracker_samples is not None:
                         result["trackerSamples"] = tracker_samples
                     return result
-
-                # Category: LTK Manager's built-in mods hold every champion's
-                # archive (before the LTF category: it names LTK Manager too)
-                if "built-in mods put every champion" in ml:
-                    builtins = msg.split('(', 1)[1].rsplit(')', 1)[0].strip() if '(' in msg else ''
-                    return {
-                        'code': 'LTK_HEAVY_BUILTINS',
-                        'text': 'LTK Manager built-in mods slow every game -> turn them off',
-                        'detail': builtins,
-                    }
-
-                # Category: LTK Manager's own programs set to run as
-                # administrator (before the LTF category: it names LTK Manager)
-                if "ltk manager is set to run as administrator" in ml:
-                    programs = msg.split('(', 1)[1].rsplit(')', 1)[0].strip() if '(' in msg else ''
-                    return {
-                        'code': 'LTK_ELEVATED',
-                        'text': 'LTK Manager set to run as administrator -> turn it off',
-                        'detail': programs,
-                    }
-
-                # Category: Rose's own launcher set to run as administrator,
-                # which Rose could not take off itself (before the Windows
-                # account category, whose markers it also names)
-                if "can't apply skins" in ml and "ltk_launcher.exe is set to run as administrator" in ml:
-                    programs = msg.split('(', 1)[1].rsplit(')', 1)[0].strip() if '(' in msg else ''
-                    return {
-                        'code': 'LAUNCHER_ELEVATED',
-                        'text': "Rose's launcher set to run as administrator -> turn it off",
-                        'detail': programs,
-                    }
-
-                # Category: LTK Manager's automatic mod check took minutes while
-                # the game loaded (before the LTF category: it names LTK Manager)
-                if "automatic mod check took" in ml:
-                    took = re.search(r"took (\d+)s", msg)
-                    return {
-                        'code': 'LTK_SLOW_MOD_CHECK',
-                        'text': 'LTK Manager mod check slows loading -> turn it off',
-                        'detail': took.group(1) if took else '',
-                    }
-
-                # Category: the League client runs as administrator (checked on
-                # each client connection; before the Windows account category)
-                if "can't apply skins" in ml and 'league client runs as administrator' in ml:
-                    return {
-                        'code': 'LEAGUE_ELEVATED',
-                        'text': 'League runs as administrator -> start it normally',
-                        'cause': 'running',
-                    }
-                if "can't apply skins" in ml and 'league is set to run as administrator' in ml:
-                    programs = msg.split('(', 1)[1].rsplit(')', 1)[0].strip() if '(' in msg else ''
-                    return {
-                        'code': 'LEAGUE_ELEVATED',
-                        'text': 'League set to run as administrator -> turn it off',
-                        'cause': 'setting',
-                        'detail': programs,
-                    }
-
-                # Category: Windows runs every program as administrator (startup
-                # check; before the LTF category, whose markers it also names)
-                if "can't apply skins" in ml and 'as administrator' in ml:
-                    if 'built-in administrator' in ml:
-                        cause = 'builtin'
-                    elif 'user account control is turned off' in ml:
-                        cause = 'uac'
-                    else:
-                        cause = 'other'
-                    return {
-                        'code': 'WINDOWS_ADMIN_SHELL',
-                        'text': 'Windows runs programs as administrator -> use a regular account',
-                        'cause': cause,
-                    }
-
-                # Category: Low disk space during overlay creation
-                if 'not enough disk space' in ml or ('disk space' in ml and 'injection failed' in ml):
-                    return {
-                        'code': 'LOW_DISK_SPACE',
-                        'text': 'Low Disk Space -> free up space',
-                    }
 
                 # Fallback: keep it short
                 short = msg.strip()
@@ -1340,10 +1196,6 @@ class MessageHandler:
         relative_value = self._normalize_mod_identifier(str(relative_path))
         name_value = self._normalize_mod_identifier(entry.mod_name)
         return requested in {relative_value, name_value}
-
-    def _warn_if_outdated(self, selected_mod) -> None:
-        """No-op: there is no base-skin rewrite to go stale anymore, so a
-        picked custom skin never needs re-adding on that account."""
 
     def _send_custom_mod_selection_result(
         self,
@@ -1735,8 +1587,6 @@ class MessageHandler:
                 )
                 return
 
-            self._warn_if_outdated(selected_mod)
-
             # Nothing goes into the mods folder on a pick: the injection cleans it
             # and links the mods picked itself, and a pick made while it runs (past
             # the threshold) would empty its folder under it
@@ -1994,7 +1844,7 @@ class MessageHandler:
             return
         target = f"{category}/{mod_name}".replace("\\", "/")
         # An archive mod is selected by its path, extension included. A mod
-        # LTK Manager has not taken yet keeps its own (e.g. .modpkg) identity.
+        # stored as a folder or another archive keeps its own (e.g. .modpkg) identity.
         targets = {target, f"{target}.fantome"}
         if identity:
             targets.add(identity.replace("\\", "/"))
@@ -2367,8 +2217,7 @@ class MessageHandler:
 
     def _prepare_saved_mod(self, identifier: object, categories: Sequence[str], label: str) -> Optional[dict]:
         """Ready the saved mod a plugin picked in one of *categories* for the
-        injection (its source's put: an entry LTK Manager holds needs nothing,
-        Rose's copy is linked in) and return its selection: mod_name,
+        injection (its source's put: Rose's copy is linked in) and return its selection: mod_name,
         relative_path and source. None, logged, when it cannot be injected.
         *identifier* is the mod's identity or, in a single category, its name."""
         relative_path = str(identifier or "").replace("\\", "/").strip("/")
@@ -2593,7 +2442,6 @@ class MessageHandler:
         try:
             from config import INJECTION_THRESHOLD_DEFAULT_S, clamp_injection_threshold
             threshold = clamp_injection_threshold(payload.get("threshold", INJECTION_THRESHOLD_DEFAULT_S))
-            monitor_auto_resume_timeout = max(1, min(180, int(payload.get("monitorAutoResumeTimeout", 60))))
             autostart = payload.get("autostart", False)
             hide_empty_categories = bool(payload.get("hideEmptyCategories", False))
             game_path = payload.get("gamePath", "")
@@ -2607,9 +2455,6 @@ class MessageHandler:
                     self.injection_manager.refresh_injection_threshold()
             except Exception as e:
                 log.warning('[SkinMonitor] Threshold saved but not applied to the running injector: %s', e)
-
-            set_config_option("General", "monitor_auto_resume_timeout", str(monitor_auto_resume_timeout))
-            log.info(f"[SkinMonitor] Monitor auto-resume timeout updated to {monitor_auto_resume_timeout}s")
 
             set_config_option("General", "hide_empty_categories", "true" if hide_empty_categories else "false")
             log.info(f"[SkinMonitor] Hide empty mod categories updated to {hide_empty_categories}")
@@ -2717,7 +2562,7 @@ class MessageHandler:
     
     def _select_as_the_plugin_would(self, mod_type: str, listed: ListedMod) -> None:
         """Select a listed mod through the plugin's own selection messages: a
-        mod that cannot be injected (missing from LTK Manager) is refused there."""
+        mod that cannot be injected (its file is gone) is refused there."""
         mod_id = listed.get("id") or listed.get("name")
         pick = _ONE_MOD_CATEGORIES.get(mod_type)
         if pick is not None:

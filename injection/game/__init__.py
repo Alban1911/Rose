@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Game management package
-Handles game detection, the game's end and its restart for the patcher
+Handles game detection and the game's end
 """
 
 from .game_detector import GameDetector

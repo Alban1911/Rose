@@ -2,10 +2,9 @@
 # -*- coding: utf-8 -*-
 """The files of a mod, whether Rose holds it as a folder or as an archive.
 
-Rose keeps a mod as the .fantome it came in (a ZIP file) and LTK Manager
-installs that archive as it is: unpacking it to pack it again took a minute
-for a voiceover pack, every game. Only the mods Rose writes itself (the
-loading screen name...) are folders, packed when they are installed.
+Rose keeps a mod as the .fantome it came in (a ZIP file) and links that
+archive into an injection as it is: unpacking it to pack it again took a
+minute for a voiceover pack, every game.
 
 In the injection's mods folder an archive is a hard link named as the mod's
 folder would be, without an extension (utils.core.junction.link_or_extract),
@@ -13,8 +12,7 @@ so what reads a mod's files goes through ModFiles instead of walking a folder.
 Paths compare as Windows compares a folder's: case-insensitively.
 
 A .modpkg reads as the folder it unpacks to (utils.core.modpkg), from its
-table of contents, with no file unpacked until it is read: LTK Manager
-installs a package as it is.
+table of contents, with no file unpacked until it is read.
 """
 
 from __future__ import annotations

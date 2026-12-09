@@ -3,10 +3,9 @@
 """
 Skin injector.
 
-Resolves the chosen skin from the stored library, prepares it (and its
-loading-screen name mod), and hands it to the injection backend
-(injection.core.backend) to apply. The backend used to be LTK Manager's
-overlay patcher; it is now WadAlign, which patches the game's WADs on disk.
+Resolves the chosen skin from the stored library, prepares it, and hands it
+to the injection backend (injection.core.backend, WadAlign), which patches
+the game's WADs on disk.
 """
 
 import time
@@ -32,12 +31,8 @@ log = get_logger()
 class SkinInjector:
     """Prepares a skin and applies it through the injection backend."""
 
-    def __init__(self, tools_dir: Path = None, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None,
+    def __init__(self, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None,
                  map_id_source: Optional[Callable[[], Optional[int]]] = None):
-        # tools_dir is accepted for backward compatibility and ignored: the
-        # WadAlign backend needs no external tools directory.
-        del tools_dir
-
         # Use user data directory for mods and skins to avoid permission issues
         self.mods_dir = mods_dir or get_injection_dir() / "mods"
         self.zips_dir = zips_dir or get_skins_dir()
@@ -107,13 +102,10 @@ class SkinInjector:
         champion_name: str = None,
         champion_id: int = None,
         classic: bool = False,
-        report: bool = True,
     ) -> Optional[List[str]]:
         """Put the skin into *target_dir*.
 
-        Returns the mod folder names, or None when the skin is not on this PC
-        (report=False keeps that out of Troubleshooting: the staging during the
-        countdown leaves the reporting to the injection).
+        Returns the mod folder names, or None when the skin is not on this PC.
         """
         resolver, skins_dir = self.zip_resolver, self.zips_dir
         if classic:
@@ -129,22 +121,21 @@ class SkinInjector:
         zp = resolver.resolve_zip(skin_name, chroma_id, base_skin_name, champion_name, champion_id)
         if not zp:
             log.error(f"[INJECT] Skin '{skin_name}' not found in {skins_dir}")
-            if report:
-                report_issue(
-                    "SKIN_ZIP_NOT_FOUND",
-                    "error",
-                    "Injection failed: skin file not found on your PC."
-                    if not classic else "Injection failed: this skin has no Rift Classic version on your PC.",
-                    details={"skin": skin_name},
-                    hint="Download the skin first, or check your skins folder.",
-                )
-                avail_zip = list(skins_dir.rglob('*.zip'))
-                avail_fantome = list(skins_dir.rglob('*.fantome'))
-                avail = avail_zip + avail_fantome
-                if avail:
-                    log.info("[INJECT] Available skins (first 10):")
-                    for a in avail[:10]:
-                        log.info(f"  - {a.name}")
+            report_issue(
+                "SKIN_ZIP_NOT_FOUND",
+                "error",
+                "Injection failed: skin file not found on your PC."
+                if not classic else "Injection failed: this skin has no Rift Classic version on your PC.",
+                details={"skin": skin_name},
+                hint="Download the skin first, or check your skins folder.",
+            )
+            avail_zip = list(skins_dir.rglob('*.zip'))
+            avail_fantome = list(skins_dir.rglob('*.fantome'))
+            avail = avail_zip + avail_fantome
+            if avail:
+                log.info("[INJECT] Available skins (first 10):")
+                for a in avail[:10]:
+                    log.info(f"  - {a.name}")
             return None
 
         log.debug(f"[INJECT] Using skin file: {zp}")
@@ -237,11 +228,6 @@ class SkinInjector:
             log.warning(f"[INJECT] Party/extra mods injection failed with code {result}")
         return result == 0
 
-    def inject_mods_only(self, timeout: int = 60, stop_callback=None) -> bool:
-        """Disabled: installed mods folder removed"""
-        log.warning("[INJECT] Mods-only injection is disabled (installed mods folder removed)")
-        return False
-
     def inject_skin_for_testing(self, skin_name: str) -> bool:
         """Inject a skin for testing - prepares and applies it through the backend"""
         try:
@@ -296,18 +282,14 @@ class SkinInjector:
             log.error(f"[INJECT] Failed to clean system: {e}")
             return False
 
-    def stop_overlay_process(self):
-        """Stop the current apply"""
+    def stop_injection(self):
+        """The injection is over (the game ended, the user stopped it): take the skin out"""
         self.backend.stop()
 
-    def kill_all_runoverlay_processes(self):
-        """Tear down any applied patch (for ChampSelect cleanup)"""
+    def restore_game_files(self):
+        """Take any applied skin back out of the game's files (for ChampSelect cleanup)"""
         self.backend.restore()
 
-    def kill_all_modtools_processes(self):
+    def shutdown(self):
         """Release the backend (for application shutdown)"""
         self.backend.shutdown()
-
-    def stop_injection_by_user(self):
-        """Stop the running injection at the user's request"""
-        self.backend.stop()

@@ -17,19 +17,10 @@ from utils.core.issue_reporter import report_issue
 from utils.core.logging import get_logger, log_action
 from utils.core.junction import is_junction
 from utils.core.utilities import is_default_skin, is_selectable_owned
-from injection.classic import is_classic_game_mode
 from injection.config.base_skin_tracker import (
     cancel_tracking as _cancel_skin_tracking,
     on_skin_confirmed as _on_skin_confirmed,
     start_tracking as _start_skin_tracking,
-)
-from injection.core.stage_plan import (
-    PARTY_SKINS_LABEL,
-    CarrierStep,
-    ModStep,
-    PartyStep,
-    StagePlan,
-    skin_plan,
 )
 from injection.game.game_monitor import make_game_ended_callback
 from injection.mods.manifest import find_saved_mod
@@ -128,8 +119,8 @@ class InjectionTrigger:
     ) -> Optional[str]:
         """Return the skin archive used as a carrier for a custom mod.
 
-        Custom mods targeting a non-base skin need that skin's archive in the
-        overlay as well. If a chroma is selected, its own archive is the
+        Custom mods targeting a non-base skin need that skin's archive
+        injected as well. If a chroma is selected, its own archive is the
         carrier because chroma archives contain color-specific assets. The
         archive is then forced onto skin0 by the injection path, allowing the
         custom mod to replace the target skin's assets even when the account
@@ -181,7 +172,7 @@ class InjectionTrigger:
         except (TypeError, ValueError):
             return False
 
-    def _effective_skin(self, name: str, log_chroma: bool = True):
+    def _effective_skin(self, name: str):
         """(effective skin id, UI skin id, historic active, random active) for *name*.
 
         The effective skin/chroma, by priority:
@@ -217,8 +208,7 @@ class InjectionTrigger:
             if selected_chroma_id and ui_skin_id:
                 if selected_chroma_id > ui_skin_id and selected_chroma_id < ui_skin_id + 100:
                     effective_skin_id = selected_chroma_id
-                    if log_chroma:
-                        log.debug(f"[INJECT] Using selected chroma ID {selected_chroma_id} instead of base skin {ui_skin_id}")
+                    log.debug(f"[INJECT] Using selected chroma ID {selected_chroma_id} instead of base skin {ui_skin_id}")
 
         if effective_skin_id is None and name:
             try:
@@ -231,16 +221,13 @@ class InjectionTrigger:
             ui_skin_id = effective_skin_id
         return effective_skin_id, ui_skin_id, historic_active, random_active
 
-    def _saved_custom_mod(self, effective_skin_id, ui_skin_id, quiet: bool = False) -> Optional[dict]:
+    def _saved_custom_mod(self, effective_skin_id, ui_skin_id) -> Optional[dict]:
         """The custom mod saved for this champion, as trigger_injection
         auto-selects it when none is selected (its selected_custom_mod), or None.
 
         Only one that affects the current skin (any while historic mode is
-        on). *quiet* keeps the lookup out of the logs: the countdown's staging
-        asks on each selection change.
+        on).
         """
-        info = log.debug if quiet else log.info
-        warning = log.debug if quiet else log.warning
         historic_custom_mod_path = None
         saved = None
         try:
@@ -273,14 +260,14 @@ class InjectionTrigger:
                     not historic_mode_active
                     and not self._targets_injected_skin(saved, current_skin_id)
                 ):
-                    info(
+                    log.info(
                         "[HISTORIC] Saved custom mod does not affect "
                         "current skin %s; historic auto-selection skipped",
                         current_skin_id,
                     )
                     historic_custom_mod_path = None
         except Exception as e:
-            warning(f"[HISTORIC] Could not look up the saved custom mod: {e}")
+            log.warning(f"[HISTORIC] Could not look up the saved custom mod: {e}")
             historic_custom_mod_path = None
 
         if not historic_custom_mod_path:
@@ -289,7 +276,7 @@ class InjectionTrigger:
             from utils.core.historic import get_historic_target_for_champion
 
             if saved is None:
-                warning(f"[HISTORIC] Saved custom mod not found in storage: {historic_custom_mod_path}")
+                log.warning(f"[HISTORIC] Saved custom mod not found in storage: {historic_custom_mod_path}")
                 return None
             champion_id = get_champion_id_from_skin_id(saved.storage_id)
 
@@ -308,7 +295,7 @@ class InjectionTrigger:
                 target_skin_id = next(iter(sorted(target_skin_ids)), int(champion_id) * 1000)
             source = saved.source
             if not source.available:
-                warning(f"[HISTORIC] Saved custom mod file not found (mod may have been deleted): {historic_custom_mod_path}")
+                log.warning(f"[HISTORIC] Saved custom mod file not found (mod may have been deleted): {historic_custom_mod_path}")
                 return None
             return {
                 "skin_id": int(target_skin_id),
@@ -321,7 +308,7 @@ class InjectionTrigger:
                 "source": source,
             }
         except Exception as e:
-            warning(f"[HISTORIC] Failed to auto-select saved custom mod: {e}")
+            log.warning(f"[HISTORIC] Failed to auto-select saved custom mod: {e}")
             import traceback
             log.debug(f"[HISTORIC] Traceback: {traceback.format_exc()}")
             return None
@@ -334,14 +321,6 @@ class InjectionTrigger:
             and skin_id is not None
             and self._get_entry_target_skin_ids(saved) & self._get_compatible_skin_ids(skin_id)
         )
-
-    def _other_mods_ride_on_skin_archive(self, skin_id, owned_skin_ids) -> bool:
-        """Whether the mods picked without a custom skin mod are injected on
-        the skin's archive, as trigger_injection does: unless the player owns
-        the skin, or it is the default one."""
-        is_default = skin_id is not None and is_default_skin(skin_id)
-        is_skin_owned = skin_id is not None and (is_default or self._is_selectable_owned(skin_id, owned_skin_ids))
-        return not is_skin_owned and skin_id != 0 and not is_default
 
     @staticmethod
     def _find_saved_mod(mod_storage, category: str, historic_path) -> Optional[dict]:
@@ -372,8 +351,8 @@ class InjectionTrigger:
     def _current_source(picked: dict, mod_storage: Callable[[], "ModStorageService"]) -> Optional[ModSource]:
         """Where the injection takes a picked map, font, announcer or other
         mod from now. A pick keeps the source its mod had when it was picked,
-        and a sync since may have found that LTK Manager lost its entry: the
-        mod is looked up again by the pick's path (*mod_storage()*). The
+        and the mod may have been replaced or deleted since: the mod is looked
+        up again by the pick's path (*mod_storage()*). The
         pick's own source when that names no saved mod (a pick without a
         path, a manifest that cannot be read)."""
         source = picked.get("source")
@@ -386,17 +365,6 @@ class InjectionTrigger:
             log.debug(f"[INJECT] Could not look up {relative_path} again, its pick's source is used: {e}")
             return source
         return saved.source if saved is not None else source
-
-    @classmethod
-    def _available_now(cls, picked: Optional[dict], mod_storage: Callable[[], "ModStorageService"]) -> Optional[dict]:
-        """*picked* with its current source (_current_source), or None when
-        that is not available: the injection leaves it out."""
-        if not picked:
-            return None
-        source = cls._current_source(picked, mod_storage)
-        if source is None or not source.available:
-            return None
-        return {**picked, "source": source}
 
     @staticmethod
     def _other_mod_paths_per_category(historic_mods: dict) -> list:
@@ -428,170 +396,6 @@ class InjectionTrigger:
             mod_storage.CATEGORY_OTHERS,
         }
         return category_id if category_id in allowed_categories else mod_storage.CATEGORY_OTHERS
-
-    # -- staging during the loadout countdown ---------------------------------
-    def staging_plan(self, name: str, cname: str = "") -> Optional[StagePlan]:
-        """What the injection for *name* will install, for the loadout
-        countdown to stage beforehand (injection.core.stage_plan), or None
-        when it installs nothing.
-
-        Mirrors the paths of trigger_injection without their side effects (no
-        state change, no skin forced, nothing extracted): the skin alone, a
-        custom mod or the map/font/announcer/other mods (selected or saved)
-        with their carrier skin, and friends' skins. *cname* is the champion
-        name the injection gets.
-        """
-        if not name or not self.injection_manager:
-            return None
-        try:
-            return self._staging_plan(name, cname)
-        except Exception as e:
-            log.debug(f"[STAGE] Could not tell what the injection of {name} installs: {e}")
-            return None
-
-    def _staging_plan(self, name: str, cname: str) -> Optional[StagePlan]:
-        effective_skin_id, ui_skin_id, historic_active, random_active = self._effective_skin(name, log_chroma=False)
-        champion_id = self.state.locked_champ_id or self.state.hovered_champ_id
-        skin_to_validate = effective_skin_id if (historic_active or random_active) else ui_skin_id
-        if effective_skin_id is None or not self._skin_matches_champion(skin_to_validate, champion_id):
-            return None
-        owned_skin_ids = getattr(self.state, 'owned_skin_ids', None) or set()
-        party = self.planned_party_skins()
-
-        custom_mod = getattr(self.state, 'selected_custom_mod', None)
-        if not custom_mod:
-            custom_mod = self._saved_custom_mod(effective_skin_id, ui_skin_id, quiet=True)
-        other_mods = self._planned_other_mods()
-
-        if custom_mod:
-            # trigger_injection: a custom mod rides on its skin's archive
-            # unless the player owns that skin
-            target_is_owned = (
-                self._is_selectable_owned(effective_skin_id, owned_skin_ids)
-                or ui_skin_id in owned_skin_ids
-            )
-            carrier = None
-            if not target_is_owned:
-                carrier = self._get_custom_skin_carrier_name(
-                    custom_mod,
-                    fallback_champion_id=custom_mod.get("champion_id") or champion_id,
-                    selected_chroma_id=getattr(self.state, 'selected_chroma_id', None),
-                )
-            return self._custom_mod_plan(name, custom_mod, carrier, cname, other_mods, party)
-
-        if other_mods:
-            target_skin_id = effective_skin_id or ui_skin_id
-            carrier = name if self._other_mods_ride_on_skin_archive(target_skin_id, owned_skin_ids) else None
-            only_other_mods = {"skin_id": target_skin_id, "champion_id": champion_id}
-            return self._custom_mod_plan(name, only_other_mods, carrier, cname, other_mods, party)
-
-        if is_default_skin(effective_skin_id) and not historic_active and not random_active:
-            # Our champion keeps its default skin: friends' skins alone
-            return StagePlan(PARTY_SKINS_LABEL, party) if party else None
-        if self._is_base_skin_name(name, champion_id):
-            return None  # inject_skin_immediately skips it
-        classic = is_classic_game_mode(getattr(self.state, "current_game_mode", None))
-        return skin_plan(name, cname or None, champion_id, classic, party)
-
-    def _custom_mod_plan(self, label: str, custom_mod: dict, carrier: Optional[str], cname: str,
-                         other_mods: list, party: tuple) -> Optional[StagePlan]:
-        """The plan of _run_mod_injection: the carrier skin, the custom
-        mod, the other mods, the loading screen name, then friends' skins."""
-        champion_id = (
-            custom_mod.get("champion_id")
-            or self.state.locked_champ_id
-            or self.state.hovered_champ_id
-        )
-        steps = []
-        if carrier:
-            steps.append(CarrierStep(carrier, cname, champion_id))
-        if custom_mod.get("source") is not None:
-            steps.append(ModStep(custom_mod["source"], required=True))
-        steps.extend(ModStep(mod["source"]) for mod in other_mods if mod.get("source") is not None)
-        steps.extend(party)
-        return StagePlan(label, tuple(steps)) if steps else None
-
-    def _planned_other_mods(self) -> list:
-        """The map, font, announcer and other mods the injection installs, in
-        its order: the selected ones that are still available
-        (_available_now: the injection drops the others), else the saved ones
-        trigger_injection auto-selects (without linking anything)."""
-        from utils.core.mod_historic import load_mod_historic
-
-        historic_mods = load_mod_historic()
-        mod_storage = self._lazy_mod_storage()
-
-        mods = []
-        for mod_type, category_attr in (
-            ("map", "CATEGORY_MAPS"),
-            ("font", "CATEGORY_FONTS"),
-            ("announcer", "CATEGORY_ANNOUNCERS"),
-        ):
-            selected = getattr(self.state, f"selected_{mod_type}_mod", None)
-            historic_path = historic_mods.get(mod_type)
-            if selected:
-                selected = self._available_now(selected, mod_storage)
-            elif historic_path:
-                saved = self._find_saved_mod(mod_storage(), getattr(mod_storage(), category_attr), historic_path)
-                if saved and saved["source"].available:
-                    selected = saved
-            if selected:
-                mods.append(selected)
-
-        picked_others = list(getattr(self.state, 'selected_other_mods', None) or [])
-        other_mods = []
-        if not picked_others:
-            for historic_path in self._other_mod_paths_per_category(historic_mods):
-                saved = self._find_saved_mod(
-                    mod_storage(), self._other_mod_category(mod_storage(), historic_path), historic_path
-                )
-                if saved and saved["source"].available:
-                    other_mods.append(saved)
-            if not other_mods:
-                # Fallback to legacy single mod
-                selected_other_mod = getattr(self.state, 'selected_other_mod', None)
-                if selected_other_mod:
-                    picked_others = [selected_other_mod]
-        for picked in picked_others:
-            picked = self._available_now(picked, mod_storage)
-            if picked:
-                other_mods.append(picked)
-        return mods + other_mods
-
-    def planned_party_skins(self) -> tuple:
-        """Friends' skins the injection adds (PartyInjectionHook.prepare_party_mods),
-        as stage_plan steps: () without party mode or friends."""
-        party_manager = getattr(self.state, "party_manager", None)
-        if not party_manager or not getattr(party_manager, "enabled", False):
-            return ()
-        from party.integration.injection_hook import PartyInjectionHook
-        if not PartyInjectionHook(party_manager, self.state, self.injection_manager).is_enabled():
-            return ()
-        classic = is_classic_game_mode(getattr(self.state, "current_game_mode", None))
-        return tuple(
-            PartyStep(
-                summoner_id=skin.summoner_id,
-                summoner_name=skin.summoner_name,
-                champion_id=skin.champion_id,
-                skin_id=skin.skin_id,
-                chroma_id=skin.chroma_id,
-                custom_mod_path=skin.custom_mod_path,
-                classic=classic,
-            )
-            for skin in party_manager.get_party_skins()
-            if not skin.is_local
-        )
-
-    @staticmethod
-    def _is_base_skin_name(name: str, champion_id: Optional[int]) -> bool:
-        """Whether inject_skin_immediately skips *name* as the base skin."""
-        if not name or not name.startswith("skin_"):
-            return False
-        try:
-            skin_id = int(name.split("_")[1])
-        except (IndexError, ValueError):
-            return False
-        return skin_id == 0 or bool(champion_id and skin_id == champion_id * 1000)
 
     def trigger_injection(self, name: str, ticker_id: int, cname: str = ""):
         """Trigger injection for a skin/chroma
@@ -841,13 +645,7 @@ class InjectionTrigger:
             has_custom_skin_mod = bool(selected_custom_mod)
             target_skin_id = selected_custom_mod.get("skin_id", effective_skin_id or ui_skin_id) if selected_custom_mod else (effective_skin_id or ui_skin_id)
             has_other_mods = selected_map_mod or selected_font_mod or selected_announcer_mod or (selected_other_mods and len(selected_other_mods) > 0)
-            has_any_mods = has_custom_skin_mod or has_other_mods
             
-            if has_any_mods and self.injection_manager:
-                # The countdown staged this injection's mods (staging_plan): let
-                # it finish them, or stop it when it staged another selection
-                self.injection_manager.cancel_staging(keep=name)
-
             # If custom skin mod is selected, inject it
             if has_custom_skin_mod:
                 custom_mod_champion_id = (
@@ -857,7 +655,7 @@ class InjectionTrigger:
                 )
                 # Keep an owned target as the real client-selected skin. The
                 # downloaded Rose carrier is only needed for unowned skins;
-                # using it for an owned skin can move the overlay onto the
+                # using it for an owned skin can move the injection onto the
                 # carrier's skin0 paths and prevent a mod targeting the actual
                 # owned skin (for example Spirit Blossom Sett) from applying.
                 target_is_owned = (
@@ -962,13 +760,11 @@ class InjectionTrigger:
             is_default = effective_skin_id is not None and is_default_skin(effective_skin_id)
             if is_default and not historic_active and not random_active:
                 if self.injection_manager and self._has_party_skins():
-                    # Our champion keeps its default skin, but friends' skins still need an overlay
+                    # Our champion keeps its default skin, but friends' skins still need an injection
                     log.info(f"[INJECT] default skin (skinId={effective_skin_id}) - injecting party members' skins only")
                     self._inject_party_skins_only()
                 else:
                     log.info(f"[INJECT] skipping injection for default skin (skinId={effective_skin_id}) - no mods selected")
-                    if self.injection_manager:
-                        self.injection_manager.discard_early_patcher()
                 champ_id = self.state.locked_champ_id or self.state.hovered_champ_id
                 if champ_id:
                     from utils.core.historic import clear_historic_entry
@@ -980,7 +776,7 @@ class InjectionTrigger:
             # (a chroma owned without its skin can't be picked, so it is injected)
             elif self._is_selectable_owned(effective_skin_id, owned_skin_ids) and not is_default:
                 self._force_owned_skin(effective_skin_id)
-                # Still run injection so overlay is built with our skin + friends' party skins
+                # Still run injection so our skin + friends' party skins are applied
                 if self.injection_manager:
                     self.injection_manager.inject_skin_immediately(
                         name,
@@ -998,7 +794,7 @@ class InjectionTrigger:
             ):
                 # Base skin owned, chroma selected - force the chroma
                 self._force_owned_skin(effective_skin_id)
-                # Still run injection so overlay is built with our skin + friends' party skins
+                # Still run injection so our skin + friends' party skins are applied
                 if self.injection_manager:
                     self.injection_manager.inject_skin_immediately(
                         name,
@@ -1013,8 +809,6 @@ class InjectionTrigger:
         
         except Exception as e:
             log.warning(f"[loadout #{ticker_id}] injection setup failed: {e}")
-            if self.injection_manager:
-                self.injection_manager.discard_early_patcher()
 
     def _force_owned_skin(self, skin_id: int):
         """Force owned skin/chroma selection via LCU"""
@@ -1161,9 +955,8 @@ class InjectionTrigger:
                             mods_root = mod_storage.mods_root
                             
                             def mod_file_exists(relative_path: str) -> bool:
-                                """Whether the saved mod is still there: one LTK Manager holds
-                                has no file in Rose, and a file nobody registered no manifest
-                                entry."""
+                                """Whether the saved mod is still there: in the manifest, or
+                                a file nobody registered."""
                                 try:
                                     full_path = mods_root / relative_path.replace("/", "\\")
                                     return find_saved_mod(mods_root, relative_path) is not None or full_path.exists()
@@ -1427,15 +1220,8 @@ class InjectionTrigger:
 
     def _inject_mods(self, custom_mod: Optional[dict], skin_id, champion_id, base_skin_name: Optional[str],
                      champion_name: str):
-        """Inject the mods picked, then end the countdown's staging however the
-        injection ends: one that gives up early (missing carrier archive or
-        mod source, nothing to inject, an error) included.
-        """
-        try:
-            self._run_mod_injection(custom_mod, skin_id, champion_id, base_skin_name, champion_name)
-        finally:
-            if self.injection_manager:
-                self.injection_manager.discard_early_patcher()
+        """Inject the mods picked (_run_mod_injection)."""
+        self._run_mod_injection(custom_mod, skin_id, champion_id, base_skin_name, champion_name)
 
     def _run_mod_injection(self, custom_mod: Optional[dict], skin_id, champion_id,
                            base_skin_name: Optional[str] = None, champion_name: str = ""):
@@ -1463,11 +1249,6 @@ class InjectionTrigger:
             # Clean mods directory first (before extracting base skin and custom mod)
             injector._clean_mods_dir()
 
-            # LTK Manager takes seconds to start: bring it up now, while the
-            # mods are extracted/linked (large mods can take seconds)
-            if self.injection_manager:
-                self.injection_manager.start_patcher_in_background()
-
             mod_folder_names = []
             mod_names_list = []
             injected_sources = []
@@ -1480,7 +1261,7 @@ class InjectionTrigger:
             
             # Extract and add the carrier skin archive if provided. A non-base
             # custom skin requires both this archive and the custom mod; do
-            # not build a partial overlay if the carrier is missing.
+            # not apply a partial injection if the carrier is missing.
             if base_skin_name:
                 log.info(f"[INJECT] Extracting skin carrier archive: {base_skin_name}")
                 try:
@@ -1692,7 +1473,7 @@ class InjectionTrigger:
                 stop_callback=game_ended_callback,
             )
             
-            # Clean up missing mods from historic after overlay starts
+            # Clean up missing mods from historic after the injection
             try:
                 from utils.core.mod_historic import get_historic_mod, write_historic_mod, clear_historic_mod
                 

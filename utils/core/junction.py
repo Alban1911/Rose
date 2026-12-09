@@ -72,7 +72,7 @@ def link_file(source: Path, link: Path) -> bool:
     """Make *link* a hard link to the file *source*, or a copy of it.
 
     A hard link takes no time and no space, whatever the file's size: an
-    archive goes to LTK Manager as it is stored. Rose's data folder is on one
+    archive goes into an injection as it is stored. Rose's data folder is on one
     drive, so a copy only happens on a file system without hard links.
     Returns True for a link. Nothing may write into *link*: it is *source*.
     """
@@ -129,7 +129,7 @@ def link_or_extract(source: Path, dest: Path) -> None:
     * **Directory source**: create a junction from *dest* -> *source* (zero
       copy).  Falls back to ``shutil.copytree``.
     * **ZIP / fantome / modpkg source**: *dest* becomes a hard link to the
-      archive, which LTK Manager installs as it is (see
+      archive, which the injection reads as it is (see
       injection.mods.mod_files).
     * **Other file**: plain ``shutil.copy2`` into *dest*.
     """

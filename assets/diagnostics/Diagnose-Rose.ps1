@@ -1,9 +1,9 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Collect local support diagnostics for Rose's client UI and game patcher.
+    Collect local support diagnostics for Rose's client UI and game skins.
 .DESCRIPTION
-    Does not activate Pengu, run the patcher, inject, restart processes, change
+    Does not activate Pengu, write or restore game files, inject, restart processes, change
     registry/security settings, download files, or upload anything. Writes only
     report.txt and report.json to a new report directory. Supports Windows
     PowerShell 5.1, including machines without Python or PowerShell 7.
@@ -316,12 +316,12 @@ function Test-EnvironmentPath([AllowNull()][string]$ProcessValue,
 }
 
 function Test-RuntimeInstances([object[]]$ProcessList) {
-    foreach ($name in @('Rose.exe', 'LeagueClientUx.exe', 'ltk_patcher_host.exe')) {
+    foreach ($name in @('Rose.exe', 'LeagueClientUx.exe')) {
         $instances = @($ProcessList | Where-Object { $_.name -ieq $name })
         if ($instances.Count -gt 1) {
             $paths = @($instances | ForEach-Object { "pid=$($_.pid); path=$($_.path)" }) -join '; '
             Add-Finding "instances.$name" 'Environment' 'WARN' 'Multiple instances of a relevant app are running in this Windows session.' "$name; $paths" `
-                'Check whether an old/portable copy or another patcher is running. Multiple instances are a clue, not proof of a conflict; close duplicate apps outside a match.'
+                'Check whether an old/portable copy or another skin tool is running. Multiple instances are a clue, not proof of a conflict; close duplicate apps outside a match.'
         }
     }
 }
@@ -542,7 +542,7 @@ function Test-Binary([string]$Path, [string]$Stage, [string]$Id, [switch]$Requir
     $script:KnownPaths.Add($Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         Add-Finding $Id $Stage 'FAIL' 'Required file is missing.' $Path `
-            'Check this exact folder and Windows Security Protection history. Repair Rose files; for files of LTK Manager, reinstall LTK Manager.'
+            'Check this exact folder and Windows Security Protection history. Repair Rose files.'
         return
     }
     try { $pe = Get-PeInfo $Path }
@@ -692,7 +692,7 @@ function Resolve-RoseRoot {
 }
 
 function Test-RelevantText([string]$Text) {
-    if ($Text -match '(?i)(\bRose\.exe\b|\bPengu Loader\b|\bltk_patcher_host\.exe\b|\bltk-manager\.exe\b|\bltk_launcher\.exe\b|\bLeagueToolFlop\.dll\b|\bDiagnose-Rose\.(?:ps1|cmd)\b)') { return $true }
+    if ($Text -match '(?i)(\bRose\.exe\b|\bPengu Loader\b|\bDiagnose-Rose\.(?:ps1|cmd)\b)') { return $true }
     foreach ($path in $script:KnownPaths) {
         if ($path -and $Text.IndexOf($path, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
     }
@@ -766,9 +766,9 @@ function Write-Reports([switch]$Incomplete, [switch]$Quiet) {
     }
     [void][IO.Directory]::CreateDirectory($folder)
     $report = [ordered]@{
-        schemaVersion = 1; toolVersion = '1.4.0'; collectedAt = $script:Started.ToString('o')
+        schemaVersion = 1; toolVersion = '1.5.0'; collectedAt = $script:Started.ToString('o')
         roseVersion = Protect-Text $RoseVersion; complete = -not [bool]$Incomplete
-        scope = 'Client UI (Pengu) and game skins (LTK) are separate stages.'
+        scope = 'Client UI (Pengu) and game skins (written into the game files) are separate stages.'
         limitations = 'Snapshot only; cannot prove successful injection. UNKNOWN means unavailable, not healthy. Recent events can be historical. No raw command lines, lockfiles, full configs, logs, usernames or machine identifiers are intentionally collected; review excerpts before sharing.'
         findings = @($script:Findings.ToArray()); files = @($script:Files.ToArray())
     }
@@ -778,7 +778,7 @@ function Write-Reports([switch]$Incomplete, [switch]$Quiet) {
     $lines.Add('Rose startup diagnostics - ' + $script:Started.ToString('o'))
     if ($RoseVersion) { $lines.Add('Rose version: ' + (Protect-Text $RoseVersion)) }
     if ($Incomplete) { $lines.Add('INCOMPLETE: collection is still running or was interrupted. Missing checks are not healthy results.') }
-    $lines.Add('Missing client icon: check Client UI findings first. LTK findings concern game skins.')
+    $lines.Add('Missing client icon: check Client UI findings first. Game skins findings concern the skin in game.')
     $lines.Add('FAIL = observed blocker/error; WARN = possible cause; UNKNOWN = not checked; INFO/PASS = evidence only.')
     $lines.Add($report.limitations)
     $lines.Add('')
@@ -832,7 +832,7 @@ Invoke-Check 'windows' 'Environment' {
 
 Invoke-Check 'native-query-support' 'Environment' { Initialize-NativeQueries }
 Invoke-Check 'processes' 'Environment' {
-    $names = @('Rose', 'LeagueClient', 'LeagueClientUx', 'LeagueClientUxRender', 'League of Legends', 'League of Legends (TM) Client', 'ltk_patcher_host', 'ltk-manager', 'ltk_launcher', 'Pengu Loader', 'RiotClientServices', 'explorer')
+    $names = @('Rose', 'LeagueClient', 'LeagueClientUx', 'LeagueClientUxRender', 'League of Legends', 'League of Legends (TM) Client', 'Pengu Loader', 'RiotClientServices', 'explorer')
     # Never read the memory of the main client or the game (MainModule does)
     $noMemoryRead = @('LeagueClient', 'League of Legends', 'League of Legends (TM) Client')
     $session = (Get-Process -Id $PID).SessionId
@@ -863,7 +863,7 @@ Invoke-Check 'processes' 'Environment' {
 }
 
 $script:Root = $null; $script:UserData = $null; $script:PenguDir = $null
-$script:ToolsDir = $null; $script:ClientDir = $null; $script:Config = @{}; $script:LoaderConfig = @{}
+$script:ClientDir = $null; $script:Config = @{}; $script:LoaderConfig = @{}
 Invoke-Check 'paths' 'Environment' {
     $script:Root = Resolve-RoseRoot
     if (-not $script:Root -or -not (Test-Path -LiteralPath $script:Root -PathType Container)) {
@@ -899,13 +899,6 @@ Invoke-Check 'paths' 'Environment' {
     if ($script:PenguDir) {
         $script:LoaderConfig = Get-IniValues (Join-Path $script:PenguDir 'config')
         Add-Finding 'pengu.path' 'Client UI' 'INFO' 'Selected Pengu runtime (loaderpath first).' $script:PenguDir
-    }
-    if ($script:Root) {
-        # Match SkinInjector's direct-injection-before-_internal precedence.
-        $injection = Join-Path $script:Root 'injection'
-        if (-not (Test-Path -LiteralPath $injection)) { $injection = Join-Path $script:Root '_internal\injection' }
-        $script:ToolsDir = Join-Path $injection 'tools'
-        Add-Finding 'tools.path' 'Game skins' 'INFO' 'Tools folder selected using Rose injection directory precedence.' $script:ToolsDir
     }
     $script:ClientDir = $LeaguePath
     if (-not $script:ClientDir) {
@@ -1091,7 +1084,7 @@ Invoke-Check 'league-paths' 'Environment' {
 }
 
 Invoke-Check 'ifeo-other-settings' 'Environment' {
-    foreach ($name in @('LeagueClient.exe', 'LeagueClientUx.exe', 'LeagueClientUxRender.exe', 'League of Legends.exe', 'League of Legends (TM) Client.exe', 'ltk_patcher_host.exe', 'Rose.exe')) {
+    foreach ($name in @('LeagueClient.exe', 'LeagueClientUx.exe', 'LeagueClientUxRender.exe', 'League of Legends.exe', 'League of Legends (TM) Client.exe', 'Rose.exe')) {
         $values = Get-RegValues "$script:IfeoBase\$name"
         if (-not $values) { continue }
         if ($name -ne 'LeagueClientUx.exe' -and $values['Debugger']) {
@@ -1106,40 +1099,24 @@ Invoke-Check 'ifeo-other-settings' 'Environment' {
     }
 }
 
-Invoke-Check 'ltk-files' 'Game skins' {
-    # Rose starts LTK Manager through its own launcher and bridge DLL; LTK Manager
-    # brings its patcher (ltk_patcher_host.exe, and the DLL it downloads itself)
-    if (-not $script:ToolsDir) { throw 'Tools directory unavailable; specify -RosePath.' }
-    foreach ($name in @('ltk_launcher.exe', 'LeagueToolFlop.dll')) {
-        Test-Binary (Join-Path $script:ToolsDir $name) 'Game skins' "tools.$name" -RequireX64
-    }
-    # Where Rose looks for LTK Manager (injection/tools/tools_manager.py): config.ini, then its install folders
-    $manager = $null
-    $configured = ([string]$script:Config['general/ltkmanagerpath']).Trim().Trim('"')
-    if ($configured) {
-        if (Test-Path -LiteralPath $configured -PathType Leaf) { $manager = $configured }
-        else {
-            Add-Finding 'ltk.manager.config' 'Game skins' 'WARN' 'ltkManagerPath in Rose''s config.ini points to a missing file.' $configured `
-                'Fix or remove ltkManagerPath in config.ini, or reinstall LTK Manager.'
-        }
-    }
-    if (-not $manager) {
-        foreach ($base in @($env:ProgramW6432, $env:ProgramFiles, $env:LOCALAPPDATA)) {
-            if (-not $base) { continue }
-            foreach ($name in @('ltk-manager.exe', 'LTK Manager.exe')) {
-                $candidate = Join-Path (Join-Path $base 'LTK Manager') $name
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $manager = $candidate; break }
-            }
-            if ($manager) { break }
-        }
-    }
-    if (-not $manager) {
-        Add-Finding 'ltk.manager' 'Game skins' 'FAIL' 'LTK Manager was not found where Rose looks for it.' '' `
-            'Install LTK Manager from github.com/LeagueToolkit/ltk-manager/releases, or set ltkManagerPath in Rose''s config.ini.'
+Invoke-Check 'game-files' 'Game skins' {
+    # Rose writes the skin into the game's files before a game and puts the
+    # originals back after it; wadalign\applied.json is its record of a skin
+    # not taken back out yet (injection/wadalign/patch.py)
+    if (-not $script:UserData) { throw 'Rose data folder unavailable; specify -DataPath.' }
+    $record = Join-Path $script:UserData 'wadalign\applied.json'
+    if (-not (Test-Path -LiteralPath $record -PathType Leaf)) {
+        Add-Finding 'game.files' 'Game skins' 'PASS' 'No skin is left in the game''s files.' ''
         return
     }
-    Test-Binary $manager 'Game skins' 'ltk.manager' -RequireX64
-    Test-Binary (Join-Path (Split-Path -Parent $manager) 'ltk_patcher_host.exe') 'Game skins' 'ltk.patcher_host' -RequireX64
+    $since = (Get-Item -LiteralPath $record).LastWriteTime.ToString('o')
+    $game = @($script:Processes | Where-Object { $_.name -like 'League of Legends*.exe' })
+    if ($game.Count) {
+        Add-Finding 'game.files' 'Game skins' 'INFO' 'A skin is in the game''s files while a game runs; Rose puts the originals back when it exits.' "since=$since"
+    } else {
+        Add-Finding 'game.files' 'Game skins' 'WARN' 'A skin is still in the game''s files although no game runs.' "since=$since" `
+            'Start Rose (it puts the game''s files back at start). If this stays, repair League in the Riot Client (League of Legends > settings > Repair).'
+    }
 }
 
 Invoke-Check 'compatibility-flags' 'Environment' {
@@ -1171,15 +1148,6 @@ Invoke-Check 'process-mitigations' 'Security' {
                 Add-Finding "mitigation.dynamic.$($process.pid)" 'Security' 'WARN' 'Process restricts dynamic executable code; hook compatibility may be affected.' $process.name 'Correlate loader failures and exploit-protection events before changing settings.'
             }
         } catch { Add-Finding "mitigation.$($process.pid)" 'Security' 'UNKNOWN' 'Live process mitigation query failed.' $_.Exception.Message }
-    }
-    $hosts = @($script:Processes | Where-Object { $_.name -eq 'ltk_patcher_host.exe' -and $_.token })
-    $games = @($script:Processes | Where-Object { $_.name -like 'League of Legends*.exe' -and $_.token })
-    foreach ($hostProcess in $hosts) {
-        foreach ($gameProcess in $games) {
-            if ($gameProcess.token.Integrity -gt $hostProcess.token.Integrity) {
-                Add-Finding 'ltk.privileges' 'Game skins' 'WARN' 'Game integrity level is higher than the running patcher host.' "game=$($gameProcess.token.Integrity); host=$($hostProcess.token.Integrity)" 'Review elevation/compatibility flags for both programs and the actual patcher access-denied error.'
-            }
-        }
     }
 }
 
@@ -1252,7 +1220,7 @@ Invoke-Check 'app-control-policies' 'Security' {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(5000)) {
-            $process.Kill() # Only our own CiTool query, never Rose/League/patcher.
+            $process.Kill() # Only our own CiTool query, never Rose or League.
             throw 'CiTool read-only policy query timed out after 5 seconds.'
         }
         if ($process.ExitCode -ne 0) { throw "CiTool policy query exited with $($process.ExitCode): $($stderr.Result)" }
@@ -1321,7 +1289,7 @@ Invoke-Check 'rose-error-excerpts' 'Logs' {
             if (Test-Path -LiteralPath $path -PathType Leaf) { $paths += Get-Item -LiteralPath $path }
         }
     }
-    $pattern = '(?i)(Pengu.*(?:fail|error|unavailable|restart|defer)|(?:activation|loaderpath|IFEO).*(?:fail|error|denied)|LTK.*(?:fail|error|missing|end of life|too late)|(?:could not|failed to) (?:start|copy).*Pengu|(?:0xC000007B|0xC0000135|0xC0000142|WinError (?:5|126|193|577|225))|overlay verification failed|end of life reached|joined.*too late|SetWindowsHookEx.*failed|hook install failed|Host injection failed|Server stopped unexpectedly|bind.*(?:fail|error)|core\.dll.*(?:fail|error)|(?:ERROR|Exception).*(?:plugins|bridge|access.*denied))'
+    $pattern = '(?i)(Pengu.*(?:fail|error|unavailable|restart|defer)|(?:activation|loaderpath|IFEO).*(?:fail|error|denied)|\[BACKEND\].*(?:fail|could not|cannot|repair)|\[WADALIGN\].*(?:could not|failed)|(?:could not|failed to) (?:start|copy).*Pengu|(?:0xC000007B|0xC0000135|0xC0000142|WinError (?:5|126|193|577|225))|overlay verification failed|end of life reached|joined.*too late|SetWindowsHookEx.*failed|hook install failed|Host injection failed|Server stopped unexpectedly|bind.*(?:fail|error)|core\.dll.*(?:fail|error)|(?:ERROR|Exception).*(?:plugins|bridge|access.*denied))'
     $scanned = 0
     foreach ($file in $paths) {
         if ($file.LastWriteTime -lt $script:Started.AddDays(-$Days)) { continue }

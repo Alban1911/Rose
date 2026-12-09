@@ -5,13 +5,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from injection.mods.ltk_ref import ltk_ref
-from injection.mods.mod_facts import ModFacts
-from injection.mods.mod_source import LtkEntry, RoseFile
+from injection.mods.mod_source import RoseFile
 from injection.mods.storage import ModStorageService
 from threads.handlers.injection_trigger import InjectionTrigger
-
-FONT_ID = "d6f841c7-140b-4ac2-a11c-b37e18eb8006"
 
 
 class CustomModInjectionCase(unittest.TestCase):
@@ -51,35 +47,32 @@ class CustomModInjectionCase(unittest.TestCase):
 
     def inject(self, custom_mod, **kwargs):
         self.trigger._inject_custom_mod(custom_mod, **kwargs)
-        self.manager.start_patcher_in_background.assert_called_once()
-        self.manager.discard_early_patcher.assert_called_once()
 
 
-class CustomModInjectionStagingTests(CustomModInjectionCase):
-    """LTK Manager is brought up while the mods are prepared, and every way
-    out of a custom mod injection ends the countdown's staging"""
+class CustomModInjectionTests(CustomModInjectionCase):
+    """A custom mod injection applies its mods only when it has them all"""
 
-    def test_a_missing_carrier_archive_ends_the_staging(self):
+    def test_a_missing_carrier_archive_applies_nothing(self):
         self.injector._resolve_zip.return_value = None
         self.inject(self.custom_mod(self.root / "Mod"), base_skin_name="skin_103001")
         self.injector._apply.assert_not_called()
 
-    def test_a_missing_mod_source_ends_the_staging(self):
+    def test_a_missing_mod_source_applies_nothing(self):
         self.inject(self.custom_mod(self.root / "deleted"))
         self.injector._apply.assert_not_called()
 
-    def test_nothing_to_inject_ends_the_staging(self):
+    def test_nothing_to_inject_applies_nothing(self):
         self.inject({"skin_id": 103001})
         self.injector._apply.assert_not_called()
 
-    def test_an_error_ends_the_staging(self):
+    def test_an_error_applies_nothing(self):
         mod_source = self.root / "Mod"
         mod_source.mkdir()
         with patch("injection.mods.mod_source.link_or_extract", side_effect=OSError("locked")):
             self.inject(self.custom_mod(mod_source))
         self.injector._apply.assert_not_called()
 
-    def test_a_completed_injection_ends_the_staging(self):
+    def test_a_prepared_injection_is_applied(self):
         mod_source = self.root / "Mod"
         mod_source.mkdir()
 
@@ -147,15 +140,14 @@ class CustomModBaseSkinTests(CustomModInjectionCase):
 
 
 class SavedModInjectionTests(CustomModInjectionCase):
-    """A saved mod LTK Manager holds (a category's) goes into the injection
-    as its LTK reference, with nothing linked into the mods folder; a custom
-    skin is always linked from its file"""
+    """Saved mods are Rose's files, linked into the injection's mods folder"""
 
-    def test_a_font_ltk_manager_holds_goes_as_its_reference_beside_the_custom_skin(self):
+    def test_a_saved_font_is_linked_beside_the_custom_skin(self):
         custom = self.root / "Mod"
         custom.mkdir()
-        font_facts = ModFacts(ships_language_table=True)
-        self.trigger.state.selected_font_mod = {"mod_name": "Font", "source": LtkEntry(FONT_ID, font_facts)}
+        font = self.root / "Font.fantome"
+        font.write_bytes(b"PK\x05\x06" + bytes(18))
+        self.trigger.state.selected_font_mod = {"mod_name": "Font", "source": RoseFile.at(font)}
         linked = []
 
         def link(source, dest, cache_dir=None):
@@ -168,9 +160,8 @@ class SavedModInjectionTests(CustomModInjectionCase):
                 patch("utils.core.historic.write_historic_target"):
             self.inject(self.custom_mod(custom))
 
-        names = self.injector._apply.call_args.args[0]
-        self.assertEqual(names, ["Mod", ltk_ref(FONT_ID)])
-        self.assertEqual(linked, ["Mod"])
+        self.assertEqual(self.injector._apply.call_args.args[0], ["Mod", "Font"])
+        self.assertEqual(linked, ["Mod", "Font.fantome"])
 
     def saved_custom_mod(self, historic="skins/103000/Mod.fantome", copy="Mod.fantome"):
         """The custom skin the last game saved for Ahri (*historic*), as the

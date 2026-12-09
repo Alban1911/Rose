@@ -10,7 +10,6 @@ from unittest.mock import patch
 import xxhash
 import zstandard
 
-from injection.mods.mod_facts import ModFacts, read_mod_facts
 from injection.mods.mod_files import ModFiles
 from injection.mods.mod_source import RoseFile
 from injection.mods.storage import ModStorageService
@@ -21,7 +20,6 @@ from utils.core.modpkg import ModPackage, ModpkgError, _unpack_msgpack, extract_
 NONE = 0xFFFFFFFF
 SKIN0 = "DATA/Characters/Aatrox/Skins/Skin0/Skin0.bin"
 SKIN0_HASH = 0x35FA033498B5C335
-LTK_ID = "5e9b2219-f49f-4cf1-bc7e-774fb43e1349"
 METADATA = {
     "schema_version": 5,
     "name": "old-aatrox",
@@ -376,7 +374,7 @@ class ModpkgModTests(unittest.TestCase):
         storage = ModStorageService(mods_root=self.root / "mods")
         archive, mod_name, _ = storage.import_mod_file(266, self.package, [266001])
         self.assertEqual(mod_name, "old-aatrox_1.2.0")
-        # Stored as the .fantome LTK Manager installs: the package's base layer, unpacked once
+        # Stored as a .fantome: the package's base layer, unpacked once
         self.assertEqual(archive.name, "old-aatrox_1.2.0.fantome")
         with ModFiles(archive) as files:
             self.assertEqual(files.read(f"WAD/aatrox.wad.client/{SKIN0_HASH:016x}.bin"), b"skin" * 1000)
@@ -389,44 +387,21 @@ class ModpkgModTests(unittest.TestCase):
             self.assertTrue(files.is_file("META/info.json"))
 
     def test_a_categorys_package_is_stored_as_it_came_and_never_unpacked(self):
-        """LTK Manager installs a .modpkg: Rose unpacked it and packed it into a .fantome first"""
+        """Rose reads a .modpkg from its table of contents: it is stored as it came"""
         storage = ModStorageService(mods_root=self.root / "mods")
         with patch("injection.mods.storage.extract_mod_archive", side_effect=AssertionError("unpacked")), \
                 patch("injection.mods.mod_facts.extract_modpkg", side_effect=AssertionError("unpacked")):
-            stored, name, _ = storage.import_category_mod_file("voiceover", self.package)
+            stored, *_ = storage.import_category_mod_file("voiceover", self.package)
 
         self.assertEqual(stored.name, "old-aatrox_1.2.0.modpkg")
         self.assertEqual(stored.read_bytes(), self.package.read_bytes())
         self.assertFalse(os.path.samefile(stored, self.package), "Rose's own copy")
         self.assertEqual(stored.with_suffix(".webp").read_bytes(), b"RIFF-webp")
         mod = storage.saved_mod(f"voiceover/{stored.name}")
-        self.assertEqual((mod.pending, mod.source, mod.facts), (True, RoseFile.at(stored), ModFacts(False)))
-        self.assertTrue(storage.attach_ltk_entry(mod.identity, LTK_ID))
-        self.assertTrue(storage.drop_stored_copy(f"voiceover/{stored.name}"), "found by the path it was added as")
-        self.assertFalse(stored.exists())
-        self.assertEqual(storage.saved_mod(f"voiceover/{name}.fantome").ltk_id, LTK_ID)
-
-    def test_a_categorys_package_ltk_manager_takes_is_linked_as_picked(self):
-        storage = ModStorageService(mods_root=self.root / "mods")
-
-        stored, *_ = storage.import_category_mod_file("maps", self.package, as_picked=True)
-
-        self.assertTrue(os.path.samefile(stored, self.package))
-
-    def test_a_package_carrying_its_language_table_says_so_unpacked_or_not(self):
-        table = self.root / "font.modpkg"
-        table.write_bytes(build_package([
-            Chunk("data/menu/en_us/lol.stringtable", b"table", wad="global.fr_fr.wad.client"),
-        ]))
-        folder = self.root / "font"
-        extract_modpkg(table, folder)
-
-        self.assertEqual(read_mod_facts(table), ModFacts(True))
-        self.assertEqual(read_mod_facts(folder), ModFacts(True))
-        self.assertEqual(read_mod_facts(self.package), ModFacts(False))
+        self.assertEqual((mod.identity, mod.source), (f"voiceover/{stored.name}", RoseFile.at(stored)))
 
     def test_a_custom_skins_package_is_still_converted(self):
-        """The base-skin fix and LTK Manager's repair rewrite a .fantome"""
+        """The injection applies a custom skin as a .fantome package"""
         storage = ModStorageService(mods_root=self.root / "mods")
 
         archive, *_ = storage.import_mod_file(266, self.package, [266001])
@@ -445,7 +420,7 @@ class ModpkgModTests(unittest.TestCase):
         )
 
     def test_links_into_the_injection_folder_as_it_is(self):
-        """LTK Manager installs a .modpkg: Rose unpacked it into a cache, then packed it again"""
+        """Rose unpacked a .modpkg into a cache, then packed it again"""
         dest = self.root / "injection" / "mods" / self.package.stem
         dest.parent.mkdir(parents=True)
 

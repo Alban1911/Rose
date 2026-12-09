@@ -134,7 +134,7 @@ class SwiftplayHistoricTests(unittest.TestCase):
         self.assertFalse(self.handler._injection_triggered)
         self.assertEqual(self.handler.state.swiftplay_extracted_mods, [])
 
-    def test_partial_preparation_remembers_only_the_skin_sent_to_the_overlay(self):
+    def test_partial_preparation_remembers_only_the_skin_sent_to_the_injection(self):
         self.tracking.update({ANIVIA: 34062, 1: 1001})
         self.handler.injection_manager = MagicMock()
         injector = self.handler.injection_manager.injector
@@ -146,7 +146,7 @@ class SwiftplayHistoricTests(unittest.TestCase):
             injector._apply.return_value = 0
 
             self.handler.trigger_swiftplay_injection()
-            self.handler.run_swiftplay_overlay()
+            self.handler.run_swiftplay_injection()
 
         self.assertEqual(injector._apply.call_args.args[0], [archive.name])
         self.mocks["write_historic_entry"].assert_called_once_with(ANIVIA, 34062)

@@ -16,9 +16,8 @@ from utils.core.logging import get_logger
 from utils.core.modpkg import MODPKG_SUFFIX
 from utils.core.safe_extract import MOD_ARCHIVE_SUFFIXES
 
-from .ltk_ref import is_ltk_id
-from .mod_facts import ModFacts, archive_index_hash, compute_mod_facts
-from .mod_source import LtkEntry, ModSource, RoseFile
+from .mod_facts import archive_index_hash, compute_mod_hashes
+from .mod_source import ModSource, RoseFile
 
 log = get_logger()
 
@@ -33,7 +32,6 @@ TARGET_METADATA = "rose_mod_targets.json"
 LEGACY_TARGET_METADATA = "rose_wad_targets.json"
 CATEGORY_METADATA = "rose_category_mods.json"
 ARCHIVE_SUFFIX = ".fantome"
-PENDING_REMOVALS = "pendingRemovals"
 SOURCE_HASHES = "sourceHashes"
 # A custom skin's: the sha256 of the file the user picked (party mode shares
 # it, and matches a friend's copy by it), and its archive's index
@@ -43,16 +41,14 @@ INDEX_HASH = "indexHash"
 
 _METADATA_NAMES = {TARGET_METADATA, LEGACY_TARGET_METADATA, CATEGORY_METADATA}
 
-
-def lives_in_ltk(kind: str) -> bool:
-    """Whether a saved mod of *kind* lives in LTK Manager's library once it is
-    added: a category's mod (a map, a font, a voiceover pack...) does, and
-    Rose keeps only its manifest entry. A custom skin never does: Rose keeps
-    its file, which it rewrites to match the game's base skin
-    (injection.baseskin), imports it for each game and removes it after, as
-    it does its own skins. Everything else follows from SavedMod.source, a
-    custom skin's always Rose's file."""
-    return kind in MOD_CATEGORIES
+# What Rose 1.5.10 and older wrote while saved mods could live in LTK
+# Manager's library: an entry's library id, its "missing" flag and its library
+# stamp; the manifest's entries still to remove from the library. Read as
+# nothing, and dropped from a manifest Rose writes again. An entry that names
+# no stored file (a mod only LTK Manager held) is not listed: the user adds
+# that mod again.
+_LEGACY_ENTRY_FIELDS = ("ltkId", "missing", "ltkStamp")
+_LEGACY_MANIFEST_FIELDS = ("pendingRemovals",)
 
 
 class UnreadableManifest(ValueError):
@@ -68,10 +64,7 @@ class SavedMod:
     key: str
     name: str
     identity: str
-    ltk_id: Optional[str]
-    missing: bool
     rose_copy: Optional[Path]
-    facts: Optional[ModFacts]
     display_name: Optional[str]
     target_skin_ids: tuple[int, ...]
     updated_at: float
@@ -83,24 +76,17 @@ class SavedMod:
         return bool(self.key)
 
     @property
-    def pending(self) -> bool:
-        """Still Rose's to move into LTK Manager (lives_in_ltk)."""
-        return lives_in_ltk(self.kind) and self.ltk_id is None and self.rose_copy is not None
-
-    @property
     def available(self) -> bool:
-        """Whether it can be injected: in LTK Manager's library, or its file in Rose."""
-        return not self.missing if self.ltk_id else self.rose_copy is not None
+        """Whether it can be injected: its file is in Rose."""
+        return self.rose_copy is not None
 
     @property
     def own_folder(self) -> Optional[Path]:
-        """Rose's copy when it is the folder of a mod LTK Manager does not
-        hold, which holds the mod's preview image and description itself
-        (META/image.png, description.txt). None for any other mod: those sit
-        beside the manifest under its name, one LTK Manager holds included
-        even while a folder copy of it is left, as that copy is about to go."""
+        """Rose's copy when it is a folder, which holds the mod's preview
+        image and description itself (META/image.png, description.txt). None
+        for an archive: those sit beside the manifest under its name."""
         copy = self.rose_copy
-        return copy if self.ltk_id is None and copy is not None and copy.is_dir() else None
+        return copy if copy is not None and copy.is_dir() else None
 
     def image_paths(self) -> tuple[Path, Path]:
         """Where its preview image is, the PNG first (.fantome mods ship a
@@ -113,12 +99,9 @@ class SavedMod:
 
     @property
     def source(self) -> ModSource:
-        """Where an injection takes it from: LTK Manager's entry, else Rose's
-        copy, linked under its own name (a custom skin's always:
-        lives_in_ltk). One with neither, which no listing yields, is taken
-        from the file its identity names."""
-        if self.ltk_id:
-            return LtkEntry(self.ltk_id, self.facts, self.missing)
+        """Where an injection takes it from: Rose's copy, linked under its own
+        name. One without, which no listing yields, is taken from the file
+        its identity names."""
         return RoseFile.at(self.rose_copy or self.manifest_dir / PurePosixPath(self.identity).name)
 
     @property
@@ -202,7 +185,6 @@ class _Entry:
     name: str
     metadata: dict
     targets: tuple[int, ...]
-    ltk_id: Optional[str]
 
 
 def _skins_directory(path: Path) -> Optional[_Directory]:
@@ -296,18 +278,17 @@ def _entries(directory: _Directory, payload: Optional[dict]) -> List[_Entry]:
         targets = normalize_target_ids(value) if directory.kind == SKINS else ()
         if not name or name in {".", ".."} or "/" in name or "\\" in name:
             continue
-        ltk_id = metadata.get("ltkId") if lives_in_ltk(directory.kind) else None
-        entries.append(_Entry(key, name, metadata, targets, ltk_id if is_ltk_id(ltk_id) else None))
+        for legacy in _LEGACY_ENTRY_FIELDS:
+            metadata.pop(legacy, None)
+        entries.append(_Entry(key, name, metadata, targets))
     return _one_entry_per_name(entries)
 
 
 def _one_entry_per_name(entries: List[_Entry]) -> List[_Entry]:
-    """*entries*, one per name: the entry LTK Manager holds wins, else the first."""
+    """*entries*, one per name: the first."""
     chosen: dict[str, _Entry] = {}
     for entry in entries:
-        current = chosen.get(entry.name.casefold())
-        if current is None or (entry.ltk_id and not current.ltk_id):
-            chosen[entry.name.casefold()] = entry
+        chosen.setdefault(entry.name.casefold(), entry)
     return [entry for entry in entries if chosen[entry.name.casefold()] is entry]
 
 
@@ -357,7 +338,7 @@ def _content_match(candidate: Path, entries: List[_Entry]) -> Optional[_Entry]:
     if not entries:
         return None
     try:
-        _facts, full_hash, wad_hashes = compute_mod_facts(candidate)
+        full_hash, wad_hashes = compute_mod_hashes(candidate)
     except Exception as e:
         log.debug(f"[MODS] Could not hash {candidate.name} to match it to its manifest entry: {e}")
         return None
@@ -379,13 +360,10 @@ def _mtime(path: Path) -> Optional[float]:
         return None
 
 
-def _identity(directory: _Directory, name: str, stored: Optional[Path], is_dir: bool,
-              ltk_id: Optional[str]) -> str:
-    """A saved mod's identity: <dir>/<name>.fantome, or a pending mod's own
-    folder or non-.fantome archive path. A mod LTK Manager holds keeps the
-    first while a leftover copy remains: the saved selections are pointed at
-    it before that copy goes (migration.delete_copy)."""
-    if ltk_id is None and stored is not None and (is_dir or stored.suffix.lower() != ARCHIVE_SUFFIX):
+def _identity(directory: _Directory, name: str, stored: Optional[Path], is_dir: bool) -> str:
+    """A saved mod's identity: <dir>/<name>.fantome, or its own folder or
+    non-.fantome archive path."""
+    if stored is not None and (is_dir or stored.suffix.lower() != ARCHIVE_SUFFIX):
         return f"{directory.relative}/{stored.name}"
     return f"{directory.relative}/{name}{ARCHIVE_SUFFIX}"
 
@@ -431,23 +409,22 @@ def _directory_mods(directory: _Directory, match_content: bool = True) -> List[S
     mods: List[SavedMod] = []
     for entry in entries:
         copy, is_dir = copy_by_key.get(entry.key, (None, False))
-        if copy is None and entry.ltk_id is None:
+        if copy is None:
+            # Its file is gone, or it was a mod only LTK Manager held (Rose
+            # 1.5.10 and older): there is nothing to inject
             continue
-        name = (copy.name if is_dir else copy.stem) if copy is not None else entry.name
+        name = copy.name if is_dir else copy.stem
         targets = ()
         if directory.kind == SKINS:
             targets = entry.targets or default_targets or (directory.skins_folder_number,)
-        updated_at = _mtime(copy) if copy is not None else None
+        updated_at = _mtime(copy)
         mods.append(SavedMod(
             kind=directory.kind,
             manifest_dir=directory.path,
             key=entry.key,
             name=name,
-            identity=_identity(directory, name, copy, is_dir, entry.ltk_id),
-            ltk_id=entry.ltk_id,
-            missing=bool(entry.ltk_id) and entry.metadata.get("missing") is True,
+            identity=_identity(directory, name, copy, is_dir),
             rose_copy=copy,
-            facts=ModFacts.from_manifest(entry.metadata),
             display_name=_display_name(entry.metadata),
             target_skin_ids=tuple(targets),
             updated_at=updated_at if updated_at is not None else _updated_at(entry.metadata),
@@ -487,11 +464,8 @@ def _unregistered_mods(directory: _Directory, unmatched: List[tuple[Path, bool]]
             manifest_dir=directory.path,
             key="",
             name=name,
-            identity=_identity(directory, name, candidate, is_dir, None),
-            ltk_id=None,
-            missing=False,
+            identity=_identity(directory, name, candidate, is_dir),
             rose_copy=candidate,
-            facts=None,
             display_name=None,
             target_skin_ids=default_targets,
             updated_at=_mtime(candidate) or 0.0,
@@ -504,7 +478,7 @@ def _unregistered_mods(directory: _Directory, unmatched: List[tuple[Path, bool]]
 def iter_saved_mods(mods_root: Path, kind: Optional[str] = None, *,
                     champion_id: Optional[int] = None) -> List[SavedMod]:
     """Every saved mod (of *kind*, "skins" or a category; of *champion_id*'s
-    folders), whether LTK Manager holds it or it is pending."""
+    folders)."""
     mods: List[SavedMod] = []
     for directory in _directories(Path(mods_root), kind, champion_id):
         mods.extend(_directory_mods(directory))
@@ -587,73 +561,6 @@ def stored_skin(mod_path: Path) -> Optional[SavedMod]:
     ), None)
 
 
-def _ltk_directories(mods_root: Path) -> List[_Directory]:
-    """The folders of the mods that live in LTK Manager's library
-    (lives_in_ltk): a custom skin's are never read for LTK Manager."""
-    return [directory for directory in _directories(Path(mods_root)) if lives_in_ltk(directory.kind)]
-
-
-def ltk_library_mods(mods_root: Path) -> List[SavedMod]:
-    """The saved mods that live in LTK Manager's library, whether it holds
-    them or Rose still does."""
-    return [mod for directory in _ltk_directories(mods_root) for mod in _directory_mods(directory)]
-
-
-def pending_mods(mods_root: Path) -> List[SavedMod]:
-    """The saved mods Rose still has to move into LTK Manager."""
-    return [mod for mod in ltk_library_mods(mods_root) if mod.pending]
-
-
-def leftover_copies(mods_root: Path) -> List[SavedMod]:
-    """Saved mods LTK Manager holds whose copy is still in Rose (a move that
-    stopped between the manifest write and the deletion)."""
-    return [mod for mod in ltk_library_mods(mods_root) if mod.ltk_id and mod.rose_copy is not None]
-
-
-def _ltk_ids_in(payload: Optional[dict]) -> set[str]:
-    raw = payload.get("mods") if isinstance(payload, dict) else None
-    return {
-        value["ltkId"] for value in (raw.values() if isinstance(raw, dict) else ())
-        if isinstance(value, dict) and is_ltk_id(value.get("ltkId"))
-    }
-
-
-def _pending_removals(payload: Optional[dict]) -> List[str]:
-    """The LTK Manager entries of a manifest's mods deleted in Rose, still to
-    remove from LTK Manager (its pendingRemovals)."""
-    raw = payload.get(PENDING_REMOVALS) if isinstance(payload, dict) else None
-    return list(dict.fromkeys(mod_id for mod_id in raw if is_ltk_id(mod_id))) if isinstance(raw, list) else []
-
-
-def _manifest_ids(mods_root: Path) -> tuple[set[str], List[str]]:
-    """(the LTK Manager entries the manifests' mods name, the missing ones
-    too; those their pendingRemovals list, in order)."""
-    named: set[str] = set()
-    removals: List[str] = []
-    for directory in _ltk_directories(mods_root):
-        payload = _read_directory_manifest(directory)
-        named |= _ltk_ids_in(payload)
-        removals.extend(_pending_removals(payload))
-    return named, list(dict.fromkeys(removals))
-
-
-def manifest_ltk_ids(mods_root: Path) -> set[str]:
-    """Every LTK Manager entry Rose added for a saved mod: each manifest's
-    ltkIds, the missing ones too, and those still to remove. Cleaning up
-    after a game must never take one of them for a leftover."""
-    named, removals = _manifest_ids(mods_root)
-    return named | set(removals)
-
-
-def ltk_removals(mods_root: Path) -> List[str]:
-    """The LTK Manager entries of saved mods deleted in Rose, still to remove
-    (the manifests' pendingRemovals), but none a manifest's mod still names:
-    removing that one would take a saved mod's only copy."""
-    named, removals = _manifest_ids(mods_root)
-    return [mod_id for mod_id in removals if mod_id not in named]
-
-
-
 def _write_json(path: Path, payload: dict) -> None:
     """Replace *path* with *payload* in one move: a reader never sees half a file."""
     with atomic_write(path, "w", encoding="utf-8") as handle:
@@ -687,28 +594,14 @@ def _named(directory: _Directory, mods: dict, name: str) -> List[str]:
     ]
 
 
-def _set_pending_removals(payload: dict, ids: Iterable[object]) -> None:
-    removals = list(dict.fromkeys(mod_id for mod_id in ids if is_ltk_id(mod_id)))
-    if removals:
-        payload[PENDING_REMOVALS] = removals
-    else:
-        payload.pop(PENDING_REMOVALS, None)
-
-
-def _drop_entries(payload: dict, mods: dict, keys: Iterable[str]) -> None:
-    """Take these entries out of *mods*, their LTK Manager entries added to
-    the manifest's pendingRemovals in the same write: one no manifest named
-    any more would stay in LTK Manager for good, as Rose would never know it
-    again."""
-    keys = list(keys)
-    dropped = [mods[key].get("ltkId") for key in keys if isinstance(mods[key], dict)]
-    _set_pending_removals(payload, [*_pending_removals(payload), *dropped])
-    for key in keys:
+def _drop_entries(mods: dict, keys: Iterable[str]) -> None:
+    """Take these entries out of *mods*."""
+    for key in list(keys):
         del mods[key]
 
 
 def update_saved_mod(mods_root: Path, relative_path: object, **fields: object) -> bool:
-    """Merge *fields* (manifest keys: ltkId=..., missing=...) into a saved
+    """Merge *fields* (manifest keys: displayName=...) into a saved
     mod's manifest entry; a None value removes the key. A file nobody
     registered gets its entry, under its name, with its default targets
     written out. False when the mod is not listed, or its manifest cannot be
@@ -721,18 +614,7 @@ def update_saved_mod(mods_root: Path, relative_path: object, **fields: object) -
         return _merge_into_entry(*found, fields)
 
 
-def update_listed_mod(mod: SavedMod, *, keep_existing: bool = False, **fields: object) -> bool:
-    """Merge *fields* into the manifest entry *mod* was listed from, by its
-    key, whatever its file holds now: a renamed skin Rose rewrote no longer
-    matches its entry by content. A file nobody registered gets its entry
-    (update_saved_mod). *keep_existing* leaves a field the entry holds
-    already as it is. False when the entry changed meanwhile, or its
-    manifest cannot be read."""
-    return _merge_into_entry(_mod_directory(mod), mod, fields, keep_existing)
-
-
-def _merge_into_entry(directory: _Directory, mod: SavedMod, fields: Mapping[str, object],
-                      keep_existing: bool = False) -> bool:
+def _merge_into_entry(directory: _Directory, mod: SavedMod, fields: Mapping[str, object]) -> bool:
     def merge(_payload: dict, mods: dict) -> bool:
         key = mod.key
         if key:
@@ -749,8 +631,6 @@ def _merge_into_entry(directory: _Directory, mod: SavedMod, fields: Mapping[str,
                 return False
             entry = {"name": mod.name, "targets": list(mod.target_skin_ids)}
         for name, value in fields.items():
-            if keep_existing and name in entry:
-                continue
             if value is None:
                 entry.pop(name, None)
             else:
@@ -773,18 +653,17 @@ def _mod_directory(mod: SavedMod) -> _Directory:
 
 def remove_saved_mod(mods_root: Path, mod: SavedMod) -> bool:
     """Take a saved mod out of its manifest: its entry, and any other under
-    its name, their LTK Manager entries left to remove at the next session
-    start (_drop_entries). False when the manifest cannot be read. Rose's
-    copy and the files beside the manifest are the caller's to delete."""
+    its name. False when the manifest cannot be read. Rose's copy and the
+    files beside the manifest are the caller's to delete."""
     if not mod.registered:
         return True
     directory = _mod_directory(mod)
 
-    def drop(payload: dict, mods: dict) -> bool:
+    def drop(_payload: dict, mods: dict) -> bool:
         removed = set(_named(directory, mods, mod.name))
         if mod.key in mods:
             removed.add(mod.key)
-        _drop_entries(payload, mods, removed)
+        _drop_entries(mods, removed)
         return bool(removed)
 
     try:
@@ -795,35 +674,14 @@ def remove_saved_mod(mods_root: Path, mod: SavedMod) -> bool:
     return True
 
 
-def forget_ltk_removals(mods_root: Path, ids: Iterable[str]) -> None:
-    """Take these entries (removed, or gone already) out of every manifest's
-    pendingRemovals. A manifest that cannot be read keeps them: a later
-    session start finds them gone."""
-    done = set(ids)
-
-    def forget(payload: dict, _mods: dict) -> bool:
-        pending = _pending_removals(payload)
-        if not done & set(pending):
-            return False
-        _set_pending_removals(payload, [mod_id for mod_id in pending if mod_id not in done])
-        return True
-
-    for directory in _ltk_directories(mods_root) if done else ():
-        try:
-            _change_manifest(directory, forget)
-        except UnreadableManifest as e:
-            log.debug(f"[MODS] {directory.manifest}: {e}")
-
-
-def add_saved_mod(mods_root: Path, archive: Path, facts: Optional[ModFacts], targets: Iterable[int] = (), *,
+def add_saved_mod(mods_root: Path, archive: Path, targets: Iterable[int] = (), *,
                   source_hash: Optional[str] = None, index_hash: Optional[str] = None) -> None:
     """Register the archive of a mod just added to its folder, keyed by its
-    name, with its date (the listing keeps it once the archive is in LTK
-    Manager) and what Rose needs to know about it, read once: a category's
-    mod its facts (read_mod_facts); a custom skin its targets, the sha256 of
-    the file the user picked (*source_hash*: what party mode shares and
-    matches a friend's copy by) and its archive's index (*index_hash*: what
-    a renamed skin is found by, _content_match).
+    name, with its date and what Rose needs to know about it, read once: a
+    custom skin its targets, the sha256 of the file the user picked
+    (*source_hash*: what party mode shares and matches a friend's copy by)
+    and its archive's index (*index_hash*: what a renamed skin is found by,
+    _content_match).
 
     An entry left under its name by a mod whose file is gone is dropped.
     Raises UnreadableManifest, or ValueError when *archive* is not in a saved
@@ -834,7 +692,7 @@ def add_saved_mod(mods_root: Path, archive: Path, facts: Optional[ModFacts], tar
     if directory is None:
         raise ValueError(f"{archive} is not in a saved mods folder")
     name = Path(identity).stem
-    entry: dict = {"name": name, **(facts.to_manifest() if facts is not None else {})}
+    entry: dict = {"name": name}
     updated_at = _mtime(mods_root / identity)
     if updated_at is not None:
         entry["updatedAt"] = updated_at
@@ -847,8 +705,8 @@ def add_saved_mod(mods_root: Path, archive: Path, facts: Optional[ModFacts], tar
     else:
         entry["path"] = name
 
-    def register(payload: dict, mods: dict) -> bool:
-        _drop_entries(payload, mods, _named(directory, mods, name))
+    def register(_payload: dict, mods: dict) -> bool:
+        _drop_entries(mods, _named(directory, mods, name))
         mods[name] = entry
         return True
 
@@ -878,6 +736,11 @@ def set_targets(directory: Path, targets: Iterable[int], name: Optional[str] = N
 
 def _write_manifest(directory: _Directory, payload: dict, mods: dict) -> None:
     payload["version"] = 1
+    for legacy in _LEGACY_MANIFEST_FIELDS:
+        payload.pop(legacy, None)
+    for key, value in list(mods.items()):
+        if isinstance(value, dict) and any(legacy in value for legacy in _LEGACY_ENTRY_FIELDS):
+            mods[key] = {k: v for k, v in value.items() if k not in _LEGACY_ENTRY_FIELDS}
     if directory.kind == SKINS:
         payload.setdefault("championId", directory.skins_folder_number // 1000)
         payload.setdefault("targets", [directory.skins_folder_number] if directory.per_skin_legacy else [])

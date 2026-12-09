@@ -135,10 +135,10 @@ class LobbyProcessor:
             if swiftplay_changed or force or mode_changed or queue_changed:
                 if self.injection_manager:
                     try:
-                        self.injection_manager.kill_all_runoverlay_processes()
-                        log_action(log, "Killed all runoverlay processes for Lobby", "")
+                        self.injection_manager.restore_game_files()
+                        log_action(log, "Restoring the game files for Lobby", "")
                     except Exception as e:
-                        log.warning(f"[phase] Failed to kill runoverlay processes: {e}")
+                        log.warning(f"[phase] Failed to restore the game files: {e}")
 
                 try:
                     from ui.core.user_interface import get_user_interface

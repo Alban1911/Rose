@@ -15,7 +15,7 @@ from pathlib import Path
 
 from utils.core.logging import get_logger
 from utils.core.paths import get_state_dir
-from config import MOD_MIGRATION_MUTEX_NAME, SINGLE_INSTANCE_MUTEX_NAME, LOCK_FILE_NAME
+from config import SINGLE_INSTANCE_MUTEX_NAME, LOCK_FILE_NAME
 
 from .state import get_app_state
 
@@ -23,12 +23,9 @@ log = get_logger()
 
 # Win32 constant
 ERROR_ALREADY_EXISTS = 183
-SYNCHRONIZE = 0x00100000
 
 if sys.platform == "win32":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-    _kernel32.OpenMutexW.restype = wintypes.HANDLE
     _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -175,10 +172,7 @@ def create_lock_file() -> bool:
 
 
 def create_single_instance_mutex() -> bool:
-    """Create a Windows named mutex (kernel-managed) to enforce single instance.
-
-    An older Rose moving the saved mods may hold only its migration mutex.
-    """
+    """Create a Windows named mutex (kernel-managed) to enforce single instance."""
     if sys.platform != "win32":
         return True
 
@@ -187,11 +181,6 @@ def create_single_instance_mutex() -> bool:
         return True
 
     try:
-        migrating = _kernel32.OpenMutexW(SYNCHRONIZE, False, MOD_MIGRATION_MUTEX_NAME)
-        if migrating:
-            _kernel32.CloseHandle(migrating)
-            return False
-
         handle = _kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX_NAME)
         if not handle:
             log.error("CreateMutexW failed: %s", ctypes.WinError(ctypes.get_last_error()))

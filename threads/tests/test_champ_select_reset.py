@@ -19,7 +19,6 @@ class PhasePollerResetTests(unittest.TestCase):
         self.lcu.owned_skins.return_value = [MORDEKAISER * 1000]
         self.handler = PhaseHandler(self.lcu, self.state)
         for patcher in (
-            patch.object(PhaseHandler, "_sync_saved_mods_for_listing"),
             patch("ui.core.user_interface.get_user_interface"),
         ):
             patcher.start()

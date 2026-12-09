@@ -14,19 +14,6 @@ from utils.core.junction import link_file, safe_remove_entry
 log = get_logger()
 
 
-def empty_directory(path: Path) -> None:
-    """Remove what a directory holds but keep the directory itself.
-
-    The LTK patcher is started before the overlay is built and checks that its
-    overlay directory exists when it is configured: deleting and recreating the
-    directory made it fail, now and then, with "prefix not configured".
-    """
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-    for entry in path.iterdir():
-        safe_remove_entry(entry)
-
-
 class ModManager:
     """Prepares the mods an injection installs"""
 

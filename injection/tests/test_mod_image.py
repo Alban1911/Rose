@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from injection.mods.mod_facts import compute_mod_facts
+from injection.mods.mod_facts import compute_mod_hashes
 from injection.mods.storage import ModStorageService
 
 
@@ -77,12 +77,12 @@ class ChampionModImageTests(unittest.TestCase):
         wad = self.mod_folder / "WAD"
         wad.mkdir()
         (wad / "Ahri.wad.client").write_bytes(b"skin data")
-        before = compute_mod_facts(self.mod_folder)[1]
+        before = compute_mod_hashes(self.mod_folder)[0]
         image = self.mod_folder / "META" / "image.png"
         image.parent.mkdir()
         image.write_bytes(PNG_HEADER + b"preview")
 
-        after = compute_mod_facts(self.mod_folder)[1]
+        after = compute_mod_hashes(self.mod_folder)[0]
 
         self.assertEqual(after, before)
 

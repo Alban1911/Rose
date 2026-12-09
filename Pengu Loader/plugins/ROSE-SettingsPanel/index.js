@@ -71,7 +71,6 @@
   let settingsPanel = null;
   let currentSettings = {
     threshold: THRESHOLD_DEFAULT_S,
-    monitorAutoResumeTimeout: 60,
     autostart: false,
     hideEmptyCategories: false,
     gamePath: "",
@@ -1551,9 +1550,6 @@
     .rose-mod-import-messages .is-error {
       color: #ff9a9a;
     }
-    .rose-mod-import-messages .is-repaired {
-      color: #9fe3a8;
-    }
   `;
   }
 
@@ -1578,7 +1574,6 @@
   function handleSettingsData(payload) {
     currentSettings = {
       threshold: Math.max(THRESHOLD_MIN_S, Math.min(THRESHOLD_MAX_S, payload.threshold || THRESHOLD_DEFAULT_S)),
-      monitorAutoResumeTimeout: payload.monitorAutoResumeTimeout || 60,
       autostart: payload.autostart || false,
       hideEmptyCategories: payload.hideEmptyCategories || false,
       gamePath: payload.gamePath || "",
@@ -1625,15 +1620,12 @@
   }
 
   function _diagnosticsCategory(e) {
-    if (e?.code === 'LOW_DISK_SPACE') return 'disk_space';
     const raw = String(e?.text || e?.msg || "").trim();
     const code = String(e?.code || "").trim();
 
     if (code === "BASE_SKIN_FORCE_SLOW" || code === "BASE_SKIN_VERIFY_FAILED") return "injection_threshold";
-    if (code === "AUTO_RESUME_TRIGGERED" || code === "MONITOR_AUTO_RESUME_TIMEOUT") return "monitor_timeout";
 
     if (/Injection\s*Threshold/i.test(raw)) return "injection_threshold";
-    if (/Auto-Resume Timeout/i.test(raw) || /Monitor Auto-Resume Timeout/i.test(raw)) return "monitor_timeout";
 
     return "other";
   }
@@ -1642,10 +1634,6 @@
     const snap = diagnosticsState?.settingsSnapshot || null;
     const snapThreshold =
       typeof snap?.threshold === "number" && Number.isFinite(snap.threshold) ? snap.threshold : null;
-    const snapTimeout =
-      typeof snap?.monitorAutoResumeTimeout === "number" && Number.isFinite(snap.monitorAutoResumeTimeout)
-        ? snap.monitorAutoResumeTimeout
-        : null;
 
     if (category === "injection_threshold") {
       // Prefer explicit recommendation if present.
@@ -1655,16 +1643,6 @@
       if (recs.length) return _clamp(Math.max(...recs), THRESHOLD_MIN_S, THRESHOLD_MAX_S);
       // Otherwise: stable heuristic based on the settings at the time diagnostics were fetched.
       if (typeof snapThreshold === "number") return _clamp(snapThreshold + 0.25, THRESHOLD_MIN_S, THRESHOLD_MAX_S);
-      return null;
-    }
-
-    if (category === "monitor_timeout") {
-      // Prefer explicit recommendation if present (support multiple field names defensively).
-      const recs = (errors || [])
-        .map((e) => e?.recommendedMonitorTimeoutS ?? e?.recommendedTimeoutS ?? e?.recommendedAutoResumeTimeoutS)
-        .filter((v) => typeof v === "number" && Number.isFinite(v));
-      if (recs.length) return _clamp(Math.max(...recs), 20, 180);
-      if (typeof snapTimeout === "number") return _clamp(Math.max(snapTimeout + 30, 90), 20, 180);
       return null;
     }
 
@@ -1684,8 +1662,6 @@
     }
 
     const curThreshold = typeof currentSettings?.threshold === "number" ? currentSettings.threshold : null;
-    const curTimeout =
-      typeof currentSettings?.monitorAutoResumeTimeout === "number" ? currentSettings.monitorAutoResumeTimeout : null;
 
     const resolved = new Set();
     for (const [cat, list] of byCat.entries()) {
@@ -1693,8 +1669,6 @@
       if (rec == null) continue;
 
       if (cat === "injection_threshold" && typeof curThreshold === "number" && curThreshold >= (rec - 1e-6)) {
-        resolved.add(cat);
-      } else if (cat === "monitor_timeout" && typeof curTimeout === "number" && curTimeout >= (rec - 1e-6)) {
         resolved.add(cat);
       }
     }
@@ -1724,7 +1698,6 @@
       currentSettings && typeof currentSettings === "object"
         ? {
             threshold: currentSettings.threshold,
-            monitorAutoResumeTimeout: currentSettings.monitorAutoResumeTimeout,
           }
         : null;
     diagnosticsState = {
@@ -1750,7 +1723,6 @@
 
     const snap = diagnosticsState?.settingsSnapshot || null;
     const snapThreshold = typeof snap?.threshold === "number" ? snap.threshold : null;
-    const snapTimeout = typeof snap?.monitorAutoResumeTimeout === "number" ? snap.monitorAutoResumeTimeout : null;
 
     const byCat = new Map();
     for (const e of all) {
@@ -1768,10 +1740,6 @@
       if (cat === "injection_threshold") {
         const saved = typeof values.threshold === "number" ? values.threshold : null;
         const increased = typeof snapThreshold === "number" ? saved != null && saved > (snapThreshold + eps) : true;
-        if (saved != null && saved >= (rec - eps) && increased) resolved.push(cat);
-      } else if (cat === "monitor_timeout") {
-        const saved = typeof values.monitorAutoResumeTimeout === "number" ? values.monitorAutoResumeTimeout : null;
-        const increased = typeof snapTimeout === "number" ? saved != null && saved > (snapTimeout + eps) : true;
         if (saved != null && saved >= (rec - eps) && increased) resolved.push(cat);
       }
     }
@@ -2356,7 +2324,7 @@
     thresholdLabelText.textContent = t("Injection Threshold (seconds):");
     thresholdLabel.appendChild(
       createTooltipButton(
-        t("Injection threshold is the time window during which the app considers your last hovered skin as the one to inject.\n\nFor example, if your injection threshold is set to 1 second, whichever skin you were hovering 1 second before champ select ends will be the one injected.\n\nIf your PC or connection is on the slower side, you may need to fine-tune this value."),
+        t("Injection threshold is the time window during which the app considers your last hovered skin as the one to inject.\n\nFor example, if your injection threshold is set to 1 second, whichever skin you were hovering 1 second before champ select ends will be the one injected. Rose then writes that skin into the game's files just before the game starts, and puts the original files back after the game.\n\nIf your PC or connection is on the slower side, you may need to raise this value (0.35 to 2 seconds)."),
         t("Injection threshold info")
       )
     );
@@ -2469,110 +2437,6 @@
     thresholdSection.appendChild(benchmarkInfo);
 
     form.appendChild(thresholdSection);
-
-    // Monitor auto-resume timeout section
-    const timeoutSection = document.createElement("div");
-    timeoutSection.className = "settings-section";
-
-    const timeoutLabel = document.createElement("label");
-    timeoutLabel.className = "settings-label";
-    const timeoutLabelText = document.createElement("span");
-    timeoutLabelText.textContent = t("Monitor Auto-Resume Timeout (seconds):");
-    timeoutLabel.appendChild(
-      createTooltipButton(
-        t("How long Rose may hold the game while LTK Manager prepares your skin.\n\nWhen LTK Manager is not ready before the game starts, Rose freezes the game, then restarts it and reconnects you once LTK Manager is ready. Past this time, the game starts without the skin.\n\nIf you use heavy mods, you may need a higher value."),
-        t("Auto-resume info")
-      )
-    );
-    timeoutLabel.appendChild(timeoutLabelText);
-    timeoutSection.appendChild(timeoutLabel);
-
-    const timeoutValue = document.createElement("span");
-    timeoutValue.className = "settings-value";
-    timeoutValue.id = "timeout-value";
-    timeoutValue.textContent = "60 s";
-    timeoutLabel.appendChild(timeoutValue);
-
-    // Create slider container with League of Legends style
-    const timeoutSliderContainer = document.createElement("div");
-    timeoutSliderContainer.className = "lol-settings-slider-component";
-    timeoutSliderContainer.style.display = "flex";
-    timeoutSliderContainer.style.alignItems = "center";
-    timeoutSliderContainer.style.width = "100%";
-    timeoutSliderContainer.style.marginTop = "10px";
-
-    const timeoutSliderWrapper = document.createElement("div");
-    timeoutSliderWrapper.className = "lol-settings-slider";
-    timeoutSliderWrapper.style.width = "400px";
-    timeoutSliderWrapper.style.height = "30px";
-    timeoutSliderWrapper.style.position = "relative";
-
-    const timeoutSlider = document.createElement("input");
-    timeoutSlider.type = "range";
-    timeoutSlider.id = "timeout-slider";
-    // Minimum Auto-Resume Timeout: 20s
-    timeoutSlider.min = "20";
-    timeoutSlider.max = "180";
-    timeoutSlider.value = "60";
-    timeoutSlider.style.width = "100%";
-    timeoutSlider.style.height = "100%";
-    timeoutSlider.style.opacity = "0";
-    timeoutSlider.style.cursor = "pointer";
-    timeoutSlider.style.position = "absolute";
-    timeoutSlider.style.zIndex = "2";
-
-    const timeoutSliderUI = document.createElement("div");
-    timeoutSliderUI.className = "lol-uikit-slider-wrapper horizontal";
-    timeoutSliderUI.style.position = "relative";
-    timeoutSliderUI.style.height = "30px";
-    timeoutSliderUI.style.width = "100%";
-
-    const timeoutSliderBase = document.createElement("div");
-    timeoutSliderBase.className = "lol-uikit-slider-base";
-    timeoutSliderBase.style.height = "30px";
-    timeoutSliderBase.style.width = "100%";
-    timeoutSliderBase.style.position = "absolute";
-
-    const timeoutTrack = document.createElement("div");
-    timeoutTrack.className = "lol-uikit-slider-base-track";
-    timeoutTrack.style.position = "absolute";
-    timeoutTrack.style.top = "14px";
-    timeoutTrack.style.left = "0";
-    timeoutTrack.style.width = "calc(100% - 2.5px)";
-    timeoutTrack.style.height = "2px";
-    timeoutTrack.style.background = "#1e2328";
-
-    const timeoutFill = document.createElement("div");
-    timeoutFill.className = "lol-uikit-slider-fill";
-    timeoutFill.style.width = "0px"; // Initial position for min value
-    timeoutFill.style.height = "2px";
-    timeoutFill.style.background = "linear-gradient(to left, #695625, #463714)";
-    timeoutFill.style.position = "absolute";
-    timeoutFill.style.top = "13px";
-    timeoutFill.style.border = "thin solid #010a13";
-    timeoutFill.style.transition = "width 0.1s ease-out, background 0.2s ease";
-
-    const timeoutButton = document.createElement("div");
-    timeoutButton.className = "lol-uikit-slider-button";
-    timeoutButton.style.left = "0px"; // Initial position
-    timeoutButton.style.width = "30px";
-    timeoutButton.style.height = "30px";
-    timeoutButton.style.background = "url('/fe/lol-uikit/images/slider-btn.png') no-repeat top left";
-    timeoutButton.style.backgroundSize = "100%";
-    timeoutButton.style.position = "absolute";
-    timeoutButton.style.top = "0px";
-    timeoutButton.style.cursor = "pointer";
-    timeoutButton.style.transition = "left 0.1s ease-out, background-position 0.2s ease";
-
-    timeoutSliderBase.appendChild(timeoutTrack);
-    timeoutSliderBase.appendChild(timeoutFill);
-    timeoutSliderBase.appendChild(timeoutButton);
-    timeoutSliderUI.appendChild(timeoutSliderBase);
-    timeoutSliderWrapper.appendChild(timeoutSlider);
-    timeoutSliderWrapper.appendChild(timeoutSliderUI);
-    timeoutSliderContainer.appendChild(timeoutSliderWrapper);
-    timeoutSection.appendChild(timeoutSliderContainer);
-    form.appendChild(timeoutSection);
 
     // Auto-start and hide-empty-categories checkboxes share one row
     const checkboxRow = document.createElement("div");
@@ -3199,21 +3063,6 @@
       }, (value) => {
         return `${value.toFixed(2)} s`;
       });
-
-      // Use the slider element's min/max so UI stays correct when limits change
-      setupSliderInteractions(
-        "timeout",
-        timeoutSlider,
-        timeoutButton,
-        timeoutFill,
-        timeoutValue,
-        parseInt(timeoutSlider.min || "20", 10),
-        parseInt(timeoutSlider.max || "180", 10),
-        (value) => {
-          return parseInt(value);
-      }, (value) => {
-        return `${value} s`;
-      });
     }, 100);
 
     settingsPanel = panel;
@@ -3396,10 +3245,6 @@
     const thresholdValue = document.getElementById("threshold-value");
     const thresholdButton = thresholdSlider?.closest('.lol-settings-slider')?.querySelector('.lol-uikit-slider-button');
     const thresholdFill = thresholdSlider?.closest('.lol-settings-slider')?.querySelector('.lol-uikit-slider-fill');
-    const timeoutSlider = document.getElementById("timeout-slider");
-    const timeoutValue = document.getElementById("timeout-value");
-    const timeoutButton = timeoutSlider?.closest('.lol-settings-slider')?.querySelector('.lol-uikit-slider-button');
-    const timeoutFill = timeoutSlider?.closest('.lol-settings-slider')?.querySelector('.lol-uikit-slider-fill');
     const autostartCheckbox = document.getElementById("autostart-checkbox");
     const hideEmptyCategoriesCheckbox = document.getElementById("hide-empty-categories-checkbox");
     const pathInput = document.getElementById("game-path-input");
@@ -3415,18 +3260,6 @@
       const buttonPosition = (percentage / 100) * maxPosition;
       thresholdButton.style.left = `${buttonPosition}px`;
       thresholdFill.style.width = `${buttonPosition}px`;
-    }
-
-    if (timeoutSlider && timeoutValue && timeoutButton && timeoutFill) {
-      timeoutSlider.value = currentSettings.monitorAutoResumeTimeout;
-      timeoutValue.textContent = `${currentSettings.monitorAutoResumeTimeout} s`;
-      const min = parseInt(timeoutSlider.min || "20", 10);
-      const max = parseInt(timeoutSlider.max || "180", 10);
-      const percentage = ((currentSettings.monitorAutoResumeTimeout - min) / (max - min)) * 100;
-      const maxPosition = 400 - 30; // 370px max
-      const buttonPosition = (percentage / 100) * maxPosition;
-      timeoutButton.style.left = `${buttonPosition}px`;
-      timeoutFill.style.width = `${buttonPosition}px`;
     }
 
     if (autostartCheckbox) {
@@ -3508,7 +3341,6 @@
 
   function saveSettings() {
     const thresholdSlider = document.getElementById("threshold-slider");
-    const timeoutSlider = document.getElementById("timeout-slider");
     const autostartCheckbox = document.getElementById("autostart-checkbox");
     const hideEmptyCategoriesCheckbox = document.getElementById("hide-empty-categories-checkbox");
     const pathInput = document.getElementById("game-path-input");
@@ -3516,24 +3348,18 @@
     const threshold = thresholdSlider
       ? parseFloat(thresholdSlider.value) / 100
       : THRESHOLD_DEFAULT_S;
-    const monitorAutoResumeTimeout = timeoutSlider
-      ? parseInt(timeoutSlider.value)
-      : 60;
     const autostart = autostartCheckbox ? autostartCheckbox.checked : false;
     const hideEmptyCategories = hideEmptyCategoriesCheckbox ? hideEmptyCategoriesCheckbox.checked : false;
     const gamePath = pathInput ? pathInput.value.trim() : "";
 
     const clampedThreshold = Math.max(THRESHOLD_MIN_S, Math.min(THRESHOLD_MAX_S, threshold));
-    // Clamp timeout between 20 and 180
-    const clampedTimeout = Math.max(20, Math.min(180, monitorAutoResumeTimeout));
 
     // Track what we're trying to save; we only clear warnings after the save succeeds.
-    _pendingSave = { threshold: clampedThreshold, monitorAutoResumeTimeout: clampedTimeout };
+    _pendingSave = { threshold: clampedThreshold };
 
     if (bridge) bridge.send({
       type: "settings-save",
       threshold: clampedThreshold,
-      monitorAutoResumeTimeout: clampedTimeout,
       autostart: autostart,
       hideEmptyCategories: hideEmptyCategories,
       gamePath: gamePath,
@@ -3541,7 +3367,6 @@
 
     log("info", "Settings save requested", {
       threshold: clampedThreshold,
-      monitorAutoResumeTimeout: clampedTimeout,
       autostart,
       hideEmptyCategories,
       gamePath,
@@ -5060,8 +4885,6 @@
     const imported = Array.isArray(payload.imported) ? payload.imported : [];
     const errors = Array.isArray(payload.importErrors) ? payload.importErrors : [];
     const failed = errors.length > 0;
-    // Several files: each line names its mod; one file: its name is already shown
-    const several = imported.length + errors.length > 1;
     // An error the user has to read: no fade, a close button instead
     if (failed) overlay.classList.add("has-errors");
     overlay.querySelector(".rose-mod-import-spinner").outerHTML = failed && !imported.length
@@ -5076,9 +4899,7 @@
 
     const card = overlay.querySelector(".rose-mod-import-card");
     const lines = [
-      ...errors.map((item) => ({ className: "is-error", text: importErrorText(item, several) })),
-      ...ltkCheckRepairedLines(imported, several),
-      ...baseSkinAdjustedLines(imported, several),
+      ...errors.map((item) => ({ className: "is-error", text: importErrorText(item) })),
     ];
     if (lines.length) {
       overlay.classList.add("has-notes");
@@ -5106,57 +4927,9 @@
     modImportTimer = setTimeout(hideModImportLoading, lines.length ? MOD_IMPORT_DONE_MS * 2 : MOD_IMPORT_DONE_MS);
   }
 
-  function ltkCheckRepairedLines(imported, several) {
-    return imported
-      .filter((item) => item && item.health && item.health.repaired > 0)
-      .map((item) => ({
-        className: "is-repaired",
-        text: several
-          ? t("LTK Manager repaired {name}.", { name: item.modName || item.fileName || "" })
-          : t("LTK Manager repaired this mod."),
-      }));
-  }
-
-  // A skin Rose wrote again so LTK Manager does not take it for a skinhack (_fix_base_skin in message_handler.py)
-  function baseSkinAdjustedLines(imported, several) {
-    return imported
-      .filter((item) => item && item.baseSkin)
-      .map((item) => ({
-        className: "is-repaired",
-        text: several
-          ? t("Rose adjusted {name} so LTK Manager won't treat it as a skinhack.", { name: item.modName || item.fileName || "" })
-          : t("Rose adjusted this mod so LTK Manager won't treat it as a skinhack."),
-      }));
-  }
-
-  // A failed import's line: LTK Manager's refusals (_rejected_import in message_handler.py) in the
-  // user's language, any other failure with Rose's error text
-  function importErrorText(item, several) {
-    const name = item.fileName || "";
-    if (item.code === "ltk_skinhack") {
-      return several
-        ? t("LTK Manager considers {name} a skinhack, so it won't be playable.", { name })
-        : t("LTK Manager considers this mod a skinhack, so it won't be playable.");
-    }
-    if (item.code === "ltk_rejected") {
-      const reason = item.reason || "";
-      return several
-        ? t("LTK Manager found problems it can't repair in {name}, so it won't be playable. {reason}", { name, reason }).trim()
-        : t("LTK Manager found problems it can't repair in this mod, so it won't be playable. {reason}", { reason }).trim();
-    }
-    if (item.code === "ltk_cleanup_failed") {
-      // Not "Failed to import": the mod was added, and stays
-      return several
-        ? t("LTK Manager rejected {name}, but Rose could not remove it. It is still in your library.", { name })
-        : t("LTK Manager rejected this mod, but Rose could not remove it. It is still in your library.");
-    }
-    return t("Failed to import {name}: {error}", { name, error: item.error || "" });
-  }
-
-  // Rose asks LTK Manager to check the added mods before it answers the import
-  function showModImportChecking() {
-    const title = document.querySelector("#rose-mod-import-loading .rose-mod-import-title");
-    if (title) title.textContent = t("Checking with LTK Manager...");
+  // A failed import's line, with Rose's error text
+  function importErrorText(item) {
+    return t("Failed to import {name}: {error}", { name: item.fileName || "", error: item.error || "" });
   }
 
   function hideModImportLoading() {
@@ -5402,10 +5175,6 @@
       const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
       const fmtS = (n, digits = 2) => (typeof n === "number" && Number.isFinite(n) ? `${n.toFixed(digits)} s` : "");
       const curThreshold = typeof currentSettings?.threshold === "number" ? currentSettings.threshold : null;
-      const curMonitorTimeout =
-        typeof currentSettings?.monitorAutoResumeTimeout === "number"
-          ? currentSettings.monitorAutoResumeTimeout
-          : null;
 
       const escapeHtml = (value) =>
         String(value ?? "")
@@ -5423,11 +5192,6 @@
           code === "BASE_SKIN_FORCE_SLOW" ||
           code === "BASE_SKIN_VERIFY_FAILED" ||
           /Injection\s*Threshold/i.test(raw);
-        const isMonitorTimeout =
-          code === "AUTO_RESUME_TRIGGERED" ||
-          code === "MONITOR_AUTO_RESUME_TIMEOUT" ||
-          /Auto-Resume Timeout/i.test(raw) ||
-          /Monitor Auto-Resume Timeout/i.test(raw);
 
         if (isInjectionThreshold) {
           const thresholdAtMax =
@@ -5439,7 +5203,7 @@
 
           let fixText;
           if (thresholdAtMax) {
-            fixText = t("Fix: you're already at the maximum Injection Threshold. This usually means the injection is extremely slow. Try lighter mods, close heavy apps, move League/mods to an SSD, and consider adding antivirus exclusions for the League and Rose folders. Then retry.");
+            fixText = t("Fix: you're already at the maximum Injection Threshold, so the client itself is very slow to confirm the skin change. Close heavy apps, then retry. If it keeps happening, report it with your Rose logs.");
           } else if (hasTrackerData) {
             fixText = t('Fix: based on {games} game(s), base skin confirmation takes up to {ms}ms (p90). Recommended threshold: {seconds}s. Use the "Apply recommended" button below, or increase "Injection Threshold" manually.', { games: stats.confirmed_count, ms: stats.p90_ms, seconds: recS });
           } else {
@@ -5460,199 +5224,32 @@
           };
         }
 
-        if (isMonitorTimeout) {
-          const timeoutAtMax =
-            typeof curMonitorTimeout === "number" &&
-            Number.isFinite(curMonitorTimeout) &&
-            curMonitorTimeout >= (180 - 1e-6);
+        if (code === "GAME_FILES_NEED_REPAIR") {
           return {
-            title: t("LTK Manager was not ready in time"),
+            title: t("League's files could not be restored"),
             details: [
-              t("What it means: LTK Manager was not ready within the Monitor Auto-Resume Timeout, so Rose let the game play on without the skin."),
-              timeoutAtMax
-                ? t("Fix: you're already at the maximum Monitor Auto-Resume Timeout. This usually means the injection is extremely slow. Try lighter mods, close heavy apps, move League/mods to an SSD, and consider adding antivirus exclusions for the League and Rose folders. Then retry.")
-                : t('Fix: increase "Monitor Auto-Resume Timeout (seconds)" and click Save. If the warning is still there, increase it again and Save again. Once the warning is gone, try again.'),
+              t("What it means: Rose could not put back League's original files after a game, or found game files still holding a skin from an earlier game."),
+              t("Fix: repair the game: in the Riot Client, open League of Legends > settings > Repair, and let it finish. Then play as usual."),
             ],
           };
         }
 
-        const isLowDiskSpace =
-          code === 'LOW_DISK_SPACE' || /Low Disk Space/i.test(raw) || /not enough disk space/i.test(raw);
-        if (isLowDiskSpace) {
+        if (code === "INJECTION_FILES_LOCKED") {
           return {
-            title: t('Not enough disk space for injection'),
+            title: t("A game file was in use by another program"),
             details: [
-              t('What it means: Rose could not install the mod for the selected skin.'),
-              t('Fix: free up space on the drive containing Rose injection files, then retry. Map mods can require several GB.'),
+              t("What it means: Rose could not write the skin into League's files because another program had one of them open, so the game started without the skin."),
+              t("Fix: an antivirus scanning League's files can cause this: add League's folder to its exclusions, then retry the next game."),
             ],
           };
         }
 
-        if (code === 'LTF_MISSING') {
+        if (code === "INJECTION_GAME_RUNNING") {
           return {
-            title: t('Rose bridge files are missing'),
+            title: t("The game had already started"),
             details: [
-              t('What it means: Rose needs ltk_launcher.exe and LeagueToolFlop.dll in its tools folder to drive LTK Manager.'),
-              t("Fix: reinstall Rose (the files are part of every install). If an antivirus removed them, restore the files or add Rose's folder to its exclusions, then restart Rose."),
-            ],
-          };
-        }
-
-        if (code === 'WINDOWS_ADMIN_SHELL') {
-          // Why Windows runs everything as administrator (windows_account.py)
-          const fixes = {
-            builtin: () => t("Fix: this is Windows' built-in Administrator account (some custom Windows builds set it up). Use Rose, League and LTK Manager from a regular Windows account (Settings > Accounts > Other users > Add account)."),
-            uac: () => t('Fix: turn User Account Control back on (search Windows for "Change User Account Control settings" and move the slider above "Never notify"), then restart the PC.'),
-          };
-          const fix = fixes[e?.cause];
-          return {
-            title: t('Windows runs every program as administrator'),
-            details: [
-              t('What it means: LTK Manager refuses to apply skins when it runs as administrator, and Windows runs every program as administrator on this account.'),
-              fix ? fix() : t('Fix: use a regular Windows account, with User Account Control on.'),
-            ],
-          };
-        }
-
-        if (code === 'LEAGUE_ELEVATED' && e?.cause === 'setting') {
-          const detail = String(e?.detail || '').trim();
-          return {
-            title: t('League is set to run as administrator'),
-            details: [
-              t("What it means: LTK Manager refuses to apply skins while a League or Riot program is set to run as administrator in Windows' compatibility settings: {detail}", { detail }),
-              t('Fix: untick "Run this program as an administrator" in the Compatibility tab of the Properties of each program listed (for one marked "all users", under "Change settings for all users"), then restart League. For a program that no longer exists, delete its entry under AppCompatFlags\\Layers with regedit.'),
-            ],
-          };
-        }
-
-        if (code === 'LEAGUE_ELEVATED') {
-          return {
-            title: t('League runs as administrator'),
-            details: [
-              t('What it means: the League client was started as administrator, and LTK Manager cannot apply skins to it then.'),
-              t('Fix: close League and the Riot Client completely (also from the system tray), then start the Riot Client normally, not with "Run as administrator". If it still starts as administrator, untick "Run this program as an administrator" in the Compatibility tab of the Properties of RiotClientServices.exe, LeagueClient.exe and League of Legends.exe (also under "Change settings for all users").'),
-            ],
-          };
-        }
-
-        if (code === 'LTK_HEAVY_BUILTINS') {
-          const detail = String(e?.detail || '').trim();
-          return {
-            title: t("LTK Manager's built-in mods slow down every game"),
-            details: [
-              t("What it means: {detail} put every champion's archive (about 16 GB) into LTK Manager's overlay, so each build takes minutes and the game starts before the patcher.", { detail }),
-              t("Fix: quit Rose, open LTK Manager from the Start menu > Settings > Built-in mods, set Base skins to Off (or Modded champions) and limit Character inking to chosen champions, then close LTK Manager (also from the system tray) and start Rose again."),
-            ],
-          };
-        }
-
-        if (code === 'LTK_SLOW_MOD_CHECK') {
-          const seconds = String(e?.detail || '').trim() || '?';
-          return {
-            title: t("LTK Manager's mod check slows down the game's loading"),
-            details: [
-              t("What it means: LTK Manager checks each mod Rose installs, and on this PC that took {seconds}s while the game was loading, which can leave it on a black loading screen. It usually takes a few seconds: a hard drive or an antivirus scanning the files makes it this slow.", { seconds }),
-              t('Fix: quit Rose, open LTK Manager from the Start menu > Settings > Library, turn off "Automatically check mods", then close LTK Manager (also from the system tray) and start Rose again.'),
-            ],
-          };
-        }
-
-        if (code === 'LTK_MANAGER_MISSING') {
-          return {
-            title: t('LTK Manager is not installed'),
-            details: [
-              t('What it means: Rose applies skins through LTK Manager, which was not found on this PC.'),
-              t("Fix: install LTK Manager, or set ltkManagerPath in Rose's config.ini to its ltk-manager.exe, then restart Rose."),
-            ],
-          };
-        }
-
-        if (code === 'CUSTOM_SKIN_OUTDATED') {
-          const skin = String(e?.detail || '').trim();
-          return {
-            title: t('A custom skin needs to be added again'),
-            details: [
-              skin
-                ? t('What it means: {skin} was not prepared by this version of Rose (it was added with an older Rose, or while a game was running), so it may fail to show, or play without its sounds.', { skin })
-                : t('What it means: a custom skin was not prepared by this version of Rose (it was added with an older Rose, or while a game was running), so it may fail to show, or play without its sounds.'),
-              t('Fix: please update your custom skin by reinstalling it into Rose (remove it, then add it again).'),
-            ],
-          };
-        }
-
-        if (code === 'LTF_IMPORT_FAILED') {
-          const detail = String(e?.detail || '').trim();
-          return {
-            title: t('The mod could not be installed into LTK Manager'),
-            details: [
-              detail ? t('What happened: {detail}', { detail }) : t('What happened: LTK Manager refused the mod import.'),
-              t('Fix: free up some disk space, then retry. If it keeps happening, report it with your Rose logs.'),
-              t("Details are in ltk_api.log, in the ltk folder of Rose's logs (Rose's tray icon > Open Logs folder)."),
-            ],
-          };
-        }
-
-        // Kept in one place: it is also the key of its translations (ROSE-I18n)
-        const LTK_ADMIN_FIX = 'Fix: untick "Run this program as an administrator" in the Compatibility tab of the Properties of ltk-manager.exe and ltk_patcher_host.exe (for one marked "all users", under "Change settings for all users"), then close LTK Manager (also from the system tray) and retry.';
-        const CDP_FIX = "Fix: Rose could not reach LTK Manager's built-in browser. Restart your PC, then retry. If it keeps happening, use a regular Windows account (not the built-in Administrator) and check that your antivirus does not block LTK Manager.";
-        if (code === 'LTK_ELEVATED') {
-          const detail = String(e?.detail || '').trim();
-          return {
-            title: t('LTK Manager is set to run as administrator'),
-            details: [
-              t("What it means: Windows' compatibility settings run LTK Manager's programs as administrator, so it cannot be started for your Windows account and cannot patch League: {detail}", { detail }),
-              t(LTK_ADMIN_FIX),
-            ],
-          };
-        }
-
-        if (code === 'LAUNCHER_ELEVATED') {
-          const detail = String(e?.detail || '').trim();
-          return {
-            title: t("Rose's launcher is set to run as administrator"),
-            details: [
-              t("What it means: Windows' compatibility settings run Rose's ltk_launcher.exe as administrator, so Windows refuses to start it for your Windows account, LTK Manager does not start under explorer.exe and its patcher refuses the skins. Rose could not take that setting off by itself: {detail}", { detail }),
-              t('Fix: untick "Run this program as an administrator" in the Compatibility tab of the Properties of ltk_launcher.exe, in Rose\'s _internal\\injection\\tools folder (for one marked "all users", under "Change settings for all users"), then restart Rose.'),
-            ],
-          };
-        }
-
-        if (code === 'LTF_FAILED') {
-          const detail = String(e?.detail || '').trim();
-          // Why it failed (ltk_failure_cause in overlay_manager.py): what to
-          // do depends on it
-          const fixes = {
-            start: () => t("Fix: Rose could not start the LTK patcher. Check that ltk_launcher.exe and LeagueToolFlop.dll are still in Rose's tools folder: an antivirus may have removed them."),
-            inject: () => t("Fix: Rose's launcher started LTK Manager but could not get into it. With err=5 (access denied) above, Windows or an antivirus refused it: add Rose's folder to your antivirus exclusions, update Rose, then retry. If Rose runs as administrator through another Windows account than the one you are signed in with, make your own account an administrator instead."),
-            launcher_admin: () => t('Fix: Windows refused to start Rose\'s ltk_launcher.exe because it is set to run as administrator, so LTK Manager did not start under explorer.exe. Rose takes that setting off before it starts LTK Manager: retry the next game. If it happens again, untick "Run this program as an administrator" in the Compatibility tab of the Properties of ltk_launcher.exe, in Rose\'s _internal\\injection\\tools folder (also under "Change settings for all users"), then restart Rose.'),
-            running: () => t('Fix: close LTK Manager (also from the system tray), then retry. Rose starts it with its bridge and closes it again after the game.'),
-            late: () => t('Fix: the game started before the patcher was ready. Retry the next game.'),
-            bridge: () => t('Fix: LTK Manager closed while the game was running. Retry the next game. If it happens every game, report it with your Rose logs.'),
-            import: () => t('Fix: free up some disk space, then retry.'),
-            outdated: () => t('Fix: LTK Manager is too old for Rose: it does not know the commands Rose sends it. Update LTK Manager (or reinstall it from github.com/LeagueToolkit/ltk-manager/releases), then retry.'),
-            killed: () => t("Fix: another program closed LTK Manager, most often an antivirus. Add Rose's folder to its exclusions, then retry."),
-            crashed: () => t('Fix: LTK Manager crashed. Retry the next game. If it crashes every game, report it with your Rose logs.'),
-            cdp: () => t(CDP_FIX),
-            league_admin: () => t('Fix: League is set to run as administrator, and LTK Manager does not patch it then. Right-click League of Legends.exe and LeagueClient.exe (in the League of Legends folder) > Properties > Compatibility, untick "Run this program as an administrator" (also under "Change settings for all users"), then restart League.'),
-            signature: () => t("Fix: Windows could not verify the digital signature of LTK Manager's files: one was modified or damaged, and its patcher refuses to run. Reinstall LTK Manager from its official release (github.com/LeagueToolkit/ltk-manager/releases), then retry."),
-            host_missing: () => t("Fix: LTK Manager's own patcher (ltk_patcher_host.exe) is missing from its folder, most often removed by an antivirus. Reinstall LTK Manager, then add its folder (C:\\Program Files\\LTK Manager) to your antivirus exclusions."),
-            disabled: () => t("Fix: LTK Manager's integrity check turned the overlay off because of a mod (named above): it refuses a skin made of another skin's files. For a custom skin, use another one; for one of Rose's skins or chromas, the package is at fault: pick another skin or chroma and report it at github.com/Alban1911/LeagueSkins/issues."),
-            ltk_admin: () => t(LTK_ADMIN_FIX),
-            delivery: () => t("Fix: LTK Manager could not download its patcher: LTK's delivery service refused the request (the reason above). Rose cannot change that. Retry later, or from another network (without a VPN or proxy)."),
-            delivery_unreachable: () => t("Fix: LTK Manager could not connect to LTK's delivery service (patcher.leaguetoolkit.dev) to download its patcher: something on your PC or network blocks it. Allow ltk-manager.exe through your firewall and antivirus, turn off any VPN, proxy or DNS blocker, then retry."),
-            patcher_outdated: () => t("Fix: LTK Manager is out of date: its patcher does not support this League patch. Open LTK Manager from the Start menu, install the update it offers, then close it (also from the system tray) and retry. If it is already up to date, it has not caught up with this League patch yet: retry after its next update."),
-            corrupt: () => t("Fix: League could not read a file of the overlay, most often a mod made for an older patch. Turn your mods off, then back on one at a time to find it. LTK Manager's incident file (named above) lists the mods it suspects."),
-            incident: () => t("Fix: LTK Manager's incident file (named above) says what went wrong in the game and which mods it suspects."),
-            not_attached: () => t("Fix: LTK Manager's patcher found the game but could not get into it, so the game ran without skins. Check that League and the Riot Client are not set to run as administrator and that your antivirus does not block LTK Manager, then retry."),
-            manager_admin: () => t('Fix: LTK Manager runs as administrator, and it does not patch League then. Turn User Account Control back on, or use a regular Windows account (not the built-in Administrator), then restart the PC.'),
-          };
-          const fix = fixes[e?.cause];
-          return {
-            title: t('LTK patcher failed during injection'),
-            details: [
-              detail ? t('What happened: {detail}', { detail }) : t('What happened: the LTK patcher reported an error.'),
-              fix ? fix() : t('Fix: retry the next game. If it fails every game, report it with your Rose logs.'),
-              t("Details are in ltk_api.log and ltk_launcher.log, in the ltk folder of Rose's logs (Rose's tray icon > Open Logs folder)."),
+              t("What it means: the game was already running when Rose came to write the skin into its files, so it played without the skin."),
+              t('Fix: retry the next game. If it keeps happening, increase "Injection Threshold (seconds)" and click Save.'),
             ],
           };
         }
@@ -6006,7 +5603,6 @@
       bridge.subscribe("champions-list-response", handleChampionsListResponse);
       bridge.subscribe("champion-skins-response", handleChampionSkinsResponse);
       bridge.subscribe("mod-import-started", showModImportLoading);
-      bridge.subscribe("mod-import-checking", showModImportChecking);
       bridge.subscribe("folder-opened-response", handleFolderOpenedResponse);
       // A Rose that closes mid-import never answers it
       bridge.onDisconnect(hideModImportLoading);

@@ -5,11 +5,9 @@ Game Monitor
 The game process around an injection: when its game is over, and releasing a
 game left frozen.
 
-While LTK Manager's patcher builds the overlay, a game the client creates is
-held (suspended) until the patcher scans, then restarted (kill + reconnect,
-see injection/overlay/overlay_manager.py and injection/game/reconnect.py):
-the patcher never overlays a game created before its scan, nor hooks a
-frozen one.
+Rose 1.5.10 and older held (suspended) the game the client created while
+their skin injection got ready: a game such a Rose left suspended is resumed
+(resume_orphaned_game).
 """
 
 import time
@@ -36,8 +34,7 @@ log = get_logger()
 _GAME_PROCESS_NAMES = frozenset(name.lower() for name in GAME_EXECUTABLE_NAMES)
 # How long a match outlives a client that is gone: restarting the client and
 # reconnecting to the game takes well under it. Past it the client was closed
-# for good or reopened on its home screen, and the session ends (a game still
-# running is served until it exits, see OverlayManager._run_session)
+# for good or reopened on its home screen, and the injection is over
 CLIENT_OUTAGE_GRACE_S = 180.0
 # How long champion select may read no phase before it counts as left. The
 # client can stall for seconds while the game launches, and a client restarted
@@ -51,8 +48,8 @@ _CHAMP_SELECT_PHASES = ("ChampSelect", "FINALIZATION")
 def make_game_ended_callback(state, clock: Callable[[], float] = time.monotonic) -> Callable[[], bool]:
     """Stop callback for an injection: True once the game it was made for is over.
 
-    The LTK patcher keeps running through reconnects, so every injection must
-    pass one: without it the patcher runs until a later cleanup kills it.
+    An injection lasts through reconnects; the backend stops (or does not
+    start) writing the game's files once this says the game is over.
 
     Args:
         state: Shared application state (its phase is polled)
@@ -81,8 +78,7 @@ def make_game_ended_callback(state, clock: Callable[[], float] = time.monotonic)
                 in_champ_select = False  # the game launches
             if not in_champ_select:
                 return False
-            # Champion select ended without a game (a dodge, the client closed):
-            # no later cleanup ends the session, and it holds the next injection.
+            # Champion select ended without a game (a dodge, the client closed).
             # The poller writes the home screen as None, the WebSocket as "None"
             if phase in (None, "None"):
                 if outage_since is None:
@@ -91,8 +87,8 @@ def make_game_ended_callback(state, clock: Callable[[], float] = time.monotonic)
             return True
         if phase is None:
             # No phase: the client is gone (or on its home screen). It can close
-            # and come back to Reconnect the match, which needs the patcher still
-            # running (#413), so the match outlives it for a while, not forever
+            # and come back to Reconnect the match (#413), so the match
+            # outlives it for a while, not forever
             if outage_since is None:
                 outage_since = clock()
             return clock() - outage_since >= CLIENT_OUTAGE_GRACE_S
@@ -103,8 +99,8 @@ def make_game_ended_callback(state, clock: Callable[[], float] = time.monotonic)
 
 
 def resume_orphaned_game() -> int:
-    """Resume a game left suspended: by a Rose that died while it held the
-    game for the patcher (at startup), or held when Rose exits (cleanup).
+    """Resume a game left suspended by an older Rose (1.5.10 and before held
+    the game while its injection got ready): at startup, and as Rose exits.
 
     Without it the game stays frozen until the user kills it.
     Returns how many game processes were resumed.

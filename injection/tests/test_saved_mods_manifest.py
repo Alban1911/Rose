@@ -1,6 +1,4 @@
-
 import json
-import os
 import tempfile
 import unittest
 import zipfile
@@ -11,26 +9,20 @@ from injection.mods import manifest, storage
 from injection.mods.manifest import (
     SavedMod,
     find_saved_mod,
-    forget_ltk_removals,
     iter_saved_mods,
-    leftover_copies,
-    lives_in_ltk,
-    ltk_library_mods,
-    ltk_removals,
-    manifest_ltk_ids,
-    pending_mods,
     update_saved_mod,
 )
-from injection.mods.mod_facts import ModFacts, compute_mod_facts
-from injection.mods.mod_source import LtkEntry, RoseFile
+from injection.mods.mod_facts import compute_mod_hashes
+from injection.mods.mod_source import RoseFile
 from injection.mods.storage import ModStorageService
 
+# Library ids of mods LTK Manager held for Rose 1.5.10 and older
 MOVED_ID = "5e9b2219-f49f-4cf1-bc7e-774fb43e1349"
 GONE_ID = "d6f841c7-140b-4ac2-a11c-b37e18eb8006"
 NIGHT_ID = "799b6c82-8324-4394-a0cf-ddebcd16eba7"
-NEW_ID = "1beee5a2-6fe1-49e1-ba94-9d601ead2a0f"
-FACTS = ModFacts(ships_language_table=False)
+KEPT_ID = "1beee5a2-6fe1-49e1-ba94-9d601ead2a0f"
 PNG = b"\x89PNG\r\n\x1a\npreview"
+LTK_FIELDS = {"ltkId", "missing", "ltkStamp"}
 
 
 def make_archive(path, files=None):
@@ -48,8 +40,9 @@ def write_json(path, payload):
 
 class SavedModsTestCase(unittest.TestCase):
     """Annie's folder holds a custom skin, one deleted long ago and a folder
-    from before archives; the maps a pending mod and one LTK Manager holds;
-    the voiceovers one LTK Manager holds and one it lost"""
+    from before archives; the maps a mod and one only LTK Manager held; the
+    voiceovers, written by Rose 1.5.10, two only LTK Manager held and one it
+    held whose copy is still in Rose"""
 
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()
@@ -58,7 +51,7 @@ class SavedModsTestCase(unittest.TestCase):
         self.mods_root = self.root / "mods"
         self.annie = self.mods_root / "skins" / "1000"
         self.skin_archive = make_archive(self.annie / "Annie Skin.fantome")
-        self.skin_hash = compute_mod_facts(self.skin_archive)[1]
+        self.skin_hash = compute_mod_hashes(self.skin_archive)[0]
         (self.annie / "Annie Skin.png").write_bytes(PNG)
         (self.annie / "Old Folder" / "WAD").mkdir(parents=True)
         (self.annie / "Old Folder" / "WAD" / "Annie.wad.client").write_bytes(b"old")
@@ -72,6 +65,7 @@ class SavedModsTestCase(unittest.TestCase):
             "Night": {"name": "Night", "path": "Night", "ltkId": NIGHT_ID},
         }})
         self.voiceover = self.mods_root / "voiceover"
+        self.kept_vo = make_archive(self.voiceover / "Kept VO.fantome")
         self.write_voiceover_manifest()
         manifest._unreadable_manifests_logged.clear()
 
@@ -87,12 +81,17 @@ class SavedModsTestCase(unittest.TestCase):
                    {"version": 1, "championId": 1, "targets": list(targets), "mods": mods})
 
     def write_voiceover_manifest(self, **extra_mods):
-        write_json(self.voiceover / manifest.CATEGORY_METADATA, {"version": 1, "category": "voiceover", "mods": {
-            "Moved VO": {"name": "Moved VO", "path": "Moved VO", "ltkId": MOVED_ID, "updatedAt": 1234.5,
-                         **FACTS.to_manifest()},
-            "Gone VO": {"name": "Gone VO", "path": "Gone VO", "ltkId": GONE_ID, "missing": True},
-            **extra_mods,
-        }})
+        write_json(self.voiceover / manifest.CATEGORY_METADATA, {
+            "version": 1, "category": "voiceover", "pendingRemovals": [GONE_ID],
+            "mods": {
+                "Moved VO": {"name": "Moved VO", "path": "Moved VO", "ltkId": MOVED_ID, "updatedAt": 1234.5,
+                             "shipsLanguageTable": False, "ltkStamp": [1, 2]},
+                "Gone VO": {"name": "Gone VO", "path": "Gone VO", "ltkId": GONE_ID, "missing": True},
+                "Kept VO": {"name": "Kept VO", "path": "Kept VO", "ltkId": KEPT_ID, "missing": False,
+                            "shipsLanguageTable": True, "displayName": "Kept!"},
+                **extra_mods,
+            },
+        })
 
     def annie_mods(self):
         return {mod.name: mod for mod in iter_saved_mods(self.mods_root, "skins", champion_id=1)}
@@ -100,9 +99,12 @@ class SavedModsTestCase(unittest.TestCase):
     def voiceovers(self):
         return {mod.name: mod for mod in iter_saved_mods(self.mods_root, "voiceover")}
 
-    def entry(self, directory, key):
+    def manifest_root(self, directory):
         name = manifest.TARGET_METADATA if directory.parent.name == "skins" else manifest.CATEGORY_METADATA
-        return json.loads((directory / name).read_text(encoding="utf-8"))["mods"].get(key)
+        return json.loads((directory / name).read_text(encoding="utf-8"))
+
+    def entry(self, directory, key):
+        return self.manifest_root(directory)["mods"].get(key)
 
 
 class ListingTests(SavedModsTestCase):
@@ -112,65 +114,27 @@ class ListingTests(SavedModsTestCase):
         self.assertEqual(sorted(mods), ["Annie Skin", "Old Folder"])
         skin = mods["Annie Skin"]
         self.assertTrue(skin.available)
-        self.assertFalse(skin.pending, "never moved into LTK Manager")
         self.assertEqual(skin.rose_copy, self.skin_archive)
         self.assertEqual(skin.key, self.skin_hash)
         self.assertEqual(skin.display_name, "Pending!")
         self.assertEqual(skin.target_skin_ids, (1001,))
         self.assertEqual(skin.source, RoseFile(self.skin_archive, "Annie Skin"))
-        self.assertIsNone(skin.facts, "added by an older Rose")
-
-    def test_moved_and_missing_category_mods(self):
-        mods = self.voiceovers()
-
-        moved = mods["Moved VO"]
-        self.assertEqual(moved.ltk_id, MOVED_ID)
-        self.assertIsNone(moved.rose_copy)
-        self.assertFalse(moved.pending)
-        self.assertTrue(moved.available)
-        self.assertEqual(moved.facts, FACTS)
-        self.assertEqual(moved.source, LtkEntry(MOVED_ID, FACTS, gone_at_last_sync=False))
-        self.assertEqual(moved.updated_at, 1234.5, "no file to read it from")
-
-        gone = mods["Gone VO"]
-        self.assertTrue(gone.missing)
-        self.assertFalse(gone.available)
-        self.assertEqual(gone.source, LtkEntry(GONE_ID, None, gone_at_last_sync=True))
-
-    def test_a_custom_skin_never_lives_in_ltk_manager(self):
-        """Only a category's mods move into LTK Manager's library: an ltkId a
-        skin's entry holds names nothing Rose injects, keeps or removes"""
-        make_archive(self.annie / "Stray Skin.fantome")
-        self.write_annie_manifest(**{
-            "Stray Skin": {"name": "Stray Skin", "targets": [1002], "ltkId": NEW_ID},
-            "Fileless Skin": {"name": "Fileless Skin", "targets": [1003], "ltkId": NEW_ID},
-        })
-
-        mods = self.annie_mods()
-
-        self.assertIsNone(mods["Stray Skin"].ltk_id)
-        self.assertEqual(mods["Stray Skin"].source, RoseFile(self.annie / "Stray Skin.fantome", "Stray Skin"))
-        self.assertNotIn("Fileless Skin", mods, "a skin is its file")
-        self.assertNotIn(NEW_ID, manifest_ltk_ids(self.mods_root))
-        self.assertEqual({mod.kind for mod in ltk_library_mods(self.mods_root)}, {"maps", "voiceover"})
-        self.assertFalse(lives_in_ltk("skins"))
-        self.assertTrue(all(lives_in_ltk(category) for category in manifest.MOD_CATEGORIES))
 
     def test_the_identity_is_the_archive_path_unless_a_folder_is_stored(self):
         mods = {**self.annie_mods(), **self.voiceovers()}
 
         self.assertEqual(mods["Annie Skin"].identity, "skins/1000/Annie Skin.fantome")
-        self.assertEqual(mods["Moved VO"].identity, "voiceover/Moved VO.fantome")
-        self.assertEqual(mods["Moved VO"].path(self.mods_root), self.voiceover / "Moved VO.fantome")
-        self.assertFalse(mods["Moved VO"].path(self.mods_root).exists())
+        self.assertEqual(mods["Kept VO"].identity, "voiceover/Kept VO.fantome")
+        self.assertEqual(mods["Kept VO"].path(self.mods_root), self.kept_vo)
         self.assertEqual(mods["Old Folder"].identity, "skins/1000/Old Folder")
         self.assertEqual(mods["Old Folder"].source, RoseFile(self.annie / "Old Folder", "Old Folder"))
 
     def test_images_and_descriptions_sit_beside_the_manifest_under_the_mods_name(self):
-        moved = self.voiceovers()["Moved VO"]
+        rift = find_saved_mod(self.mods_root, "maps/Rift")
 
-        self.assertEqual(moved.sidecar(".png"), self.voiceover / "Moved VO.png")
-        self.assertEqual(moved.sidecar(".txt"), self.voiceover / "Moved VO.txt")
+        self.assertIsNone(rift.own_folder)
+        self.assertEqual(rift.sidecar(".png"), self.maps / "Rift.png")
+        self.assertEqual(rift.sidecar(".txt"), self.maps / "Rift.txt")
 
     def test_a_skin_folder_holds_its_own_image(self):
         folder = self.annie_mods()["Old Folder"]
@@ -199,12 +163,10 @@ class ListingTests(SavedModsTestCase):
     def test_a_category_lists_only_the_mods_it_registered(self):
         maps = {mod.name: mod for mod in iter_saved_mods(self.mods_root, "maps")}
 
-        self.assertEqual(sorted(maps), ["Night", "Rift"])
-        self.assertTrue(maps["Rift"].pending)
+        self.assertEqual(sorted(maps), ["Rift"])
         self.assertEqual(maps["Rift"].display_name, "Summoner's Rift")
-        self.assertEqual(maps["Night"].ltk_id, NIGHT_ID)
-        self.assertEqual(maps["Night"].identity, "maps/Night.fantome")
-        self.assertEqual(maps["Night"].target_skin_ids, ())
+        self.assertEqual(maps["Rift"].identity, "maps/Rift.fantome")
+        self.assertEqual(maps["Rift"].target_skin_ids, ())
 
     def test_every_kind_is_listed_without_a_filter(self):
         kinds = {mod.kind for mod in iter_saved_mods(self.mods_root)}
@@ -222,29 +184,21 @@ class ListingTests(SavedModsTestCase):
         self.assertEqual(mods["Renamed"].key, self.skin_hash)
         self.assertEqual(mods["Renamed"].display_name, "Pending!")
 
-    def test_one_mod_per_name_and_the_one_ltk_manager_holds_wins(self):
-        maps = json.loads((self.maps / manifest.CATEGORY_METADATA).read_text(encoding="utf-8"))
-        maps["mods"]["dup-key"] = {"name": "Rift", "path": "Rift", "ltkId": NEW_ID}
+    def test_one_mod_per_name_the_first_entry(self):
+        maps = self.manifest_root(self.maps)
+        maps["mods"]["dup-key"] = {"name": "Rift", "path": "Rift", "displayName": "Another"}
         write_json(self.maps / manifest.CATEGORY_METADATA, maps)
 
         rifts = [mod for mod in iter_saved_mods(self.mods_root, "maps") if mod.name == "Rift"]
 
         self.assertEqual(len(rifts), 1)
-        self.assertEqual(rifts[0].ltk_id, NEW_ID)
-
-    def test_pending_mods_and_leftover_copies(self):
-        copy_a_stopped_move_left = self.voiceover / "Moved VO.fantome"
-        make_archive(copy_a_stopped_move_left)
-
-        self.assertEqual([mod.name for mod in pending_mods(self.mods_root)], ["Rift"], "never a custom skin")
-        self.assertEqual([mod.name for mod in leftover_copies(self.mods_root)], ["Moved VO"])
+        self.assertEqual(rifts[0].display_name, "Summoner's Rift")
 
     def test_reading_creates_nothing(self):
         missing = self.root / "no mods"
 
         self.assertEqual(iter_saved_mods(missing), [])
         self.assertIsNone(find_saved_mod(missing, "maps/Rift"))
-        self.assertEqual(manifest_ltk_ids(missing), set())
         self.assertFalse(missing.exists())
 
     def test_an_unreadable_manifest_lists_nothing_and_says_so_once(self):
@@ -266,9 +220,8 @@ class FindTests(SavedModsTestCase):
             folder_it_was_before_archives,
             ("skins/1000/Old Folder", "Old Folder"),
             archive_it_will_become,
-            ("VOICEOVER\\Moved VO.fantome", "Moved VO"),
-            ("voiceover/Moved VO", "Moved VO"),
-            ("maps/night", "Night"),
+            ("VOICEOVER\\Kept VO.fantome", "Kept VO"),
+            ("voiceover/kept vo", "Kept VO"),
             ("maps/Rift.fantome", "Rift"),
             (str(self.maps / "Rift.fantome"), "Rift"),
         ):
@@ -278,8 +231,9 @@ class FindTests(SavedModsTestCase):
                 self.assertEqual(found.name, name)
 
     def test_anything_else_finds_nothing(self):
-        for wanted in ("", None, "skins/1000/Deleted Skin", "voiceover/../voiceover/Moved VO", "maps/Stray",
-                       "skins/1000", "fonts/Rift", str(self.root / "elsewhere" / "Rift.fantome")):
+        for wanted in ("", None, "skins/1000/Deleted Skin", "voiceover/../voiceover/Kept VO", "maps/Stray",
+                       "maps/Night", "voiceover/Moved VO.fantome", "skins/1000", "fonts/Rift",
+                       str(self.root / "elsewhere" / "Rift.fantome")):
             with self.subTest(wanted=wanted):
                 self.assertIsNone(find_saved_mod(self.mods_root, wanted))
 
@@ -298,10 +252,10 @@ class UpdateTests(SavedModsTestCase):
                          "the others stay")
 
     def test_none_removes_a_key(self):
-        update_saved_mod(self.mods_root, "voiceover/Gone VO.fantome", missing=None)
+        update_saved_mod(self.mods_root, "maps/Rift.fantome", displayName=None)
 
-        self.assertNotIn("missing", self.entry(self.voiceover, "Gone VO"))
-        self.assertFalse(find_saved_mod(self.mods_root, "voiceover/Gone VO").missing)
+        self.assertNotIn("displayName", self.entry(self.maps, "Rift"))
+        self.assertIsNone(find_saved_mod(self.mods_root, "maps/Rift").display_name)
 
     def test_a_file_nobody_registered_gets_its_entry_with_its_targets(self):
         self.write_annie_manifest(targets=[1001])
@@ -323,10 +277,9 @@ class UpdateTests(SavedModsTestCase):
             "Legacy Mod": {"name": "Legacy Mod", "targets": [1007], "displayName": "Legacy!"}}})
 
     def test_a_category_entry_keeps_its_path(self):
-        self.assertTrue(update_saved_mod(self.mods_root, "maps/Rift", ltkId=NEW_ID))
+        self.assertTrue(update_saved_mod(self.mods_root, "maps/Rift", displayName="Rift!"))
 
-        self.assertEqual(self.entry(self.maps, "Rift"),
-                         {"name": "Rift", "path": "Rift", "displayName": "Summoner's Rift", "ltkId": NEW_ID})
+        self.assertEqual(self.entry(self.maps, "Rift"), {"name": "Rift", "path": "Rift", "displayName": "Rift!"})
 
     def test_an_unreadable_manifest_is_left_unchanged(self):
         legacy = self.mods_root / "skins" / "1007"
@@ -347,56 +300,82 @@ class UpdateTests(SavedModsTestCase):
 
 
 class RemovalTests(SavedModsTestCase):
-    """A deleted mod's LTK Manager entry is left to remove in its manifest,
-    in the write that takes the mod out"""
-
-    def manifest_root(self, directory):
-        name = manifest.TARGET_METADATA if directory.parent.name == "skins" else manifest.CATEGORY_METADATA
-        return json.loads((directory / name).read_text(encoding="utf-8"))
-
-    def test_a_deleted_mods_entry_is_removed_then_forgotten(self):
-        self.assertTrue(manifest.remove_saved_mod(self.mods_root, self.voiceovers()["Moved VO"]))
-        self.assertTrue(manifest.remove_saved_mod(self.mods_root, self.voiceovers()["Gone VO"]))
-
-        payload = self.manifest_root(self.voiceover)
-        self.assertNotIn("Moved VO", payload["mods"])
-        self.assertEqual(payload["pendingRemovals"], [MOVED_ID, GONE_ID])
-        self.assertEqual(ltk_removals(self.mods_root), [MOVED_ID, GONE_ID])
-        forget_ltk_removals(self.mods_root, [GONE_ID])
-        self.assertEqual(ltk_removals(self.mods_root), [MOVED_ID])
-        forget_ltk_removals(self.mods_root, [MOVED_ID])
-        self.assertEqual(ltk_removals(self.mods_root), [])
-        self.assertNotIn("pendingRemovals", self.manifest_root(self.voiceover))
-
-    def test_a_deleted_custom_skin_leaves_nothing_to_remove(self):
+    def test_a_deleted_mods_entry_is_removed(self):
         self.assertTrue(manifest.remove_saved_mod(self.mods_root, self.annie_mods()["Annie Skin"]))
 
         self.assertNotIn(self.skin_hash, self.manifest_root(self.annie)["mods"])
-        self.assertNotIn("pendingRemovals", self.manifest_root(self.annie))
-        self.assertEqual(ltk_removals(self.mods_root), [])
+        self.assertIn("Old Folder", self.manifest_root(self.annie)["mods"], "the others stay")
 
-    def test_a_failed_write_leaves_nothing_to_remove(self):
+    def test_every_entry_under_its_name_goes(self):
+        maps = self.manifest_root(self.maps)
+        maps["mods"]["dup-key"] = {"name": "Rift", "path": "Rift"}
+        write_json(self.maps / manifest.CATEGORY_METADATA, maps)
+
+        self.assertTrue(manifest.remove_saved_mod(self.mods_root, find_saved_mod(self.mods_root, "maps/Rift")))
+
+        self.assertEqual(sorted(self.manifest_root(self.maps)["mods"]), ["Night"])
+
+    def test_a_failed_write_leaves_the_entry(self):
         with patch.object(manifest, "_write_manifest", side_effect=OSError("disk full")), \
                 self.assertRaises(OSError):
-            manifest.remove_saved_mod(self.mods_root, self.voiceovers()["Moved VO"])
+            manifest.remove_saved_mod(self.mods_root, self.voiceovers()["Kept VO"])
 
-        self.assertEqual(ltk_removals(self.mods_root), [])
-        self.assertEqual(self.voiceovers()["Moved VO"].ltk_id, MOVED_ID)
+        self.assertIn("Kept VO", self.voiceovers())
 
-    def test_an_entry_another_manifest_names_is_not_to_remove(self):
-        maps = self.manifest_root(self.maps)
-        write_json(self.maps / manifest.CATEGORY_METADATA, {**maps, "pendingRemovals": [MOVED_ID, NEW_ID]})
 
-        self.assertEqual(ltk_removals(self.mods_root), [NEW_ID])
+class OlderRoseManifestTests(SavedModsTestCase):
+    """Manifests Rose 1.5.10 and older wrote while a category's mods moved
+    into LTK Manager's library: a mod only LTK Manager held is not migrated
+    (the user adds it again); one whose file is still in Rose is Rose's own"""
 
-    def test_every_id_rose_added_is_known(self):
-        self.write_voiceover_manifest(**{"dup-key": {"name": "Moved VO", "path": "Moved VO", "ltkId": NEW_ID}})
-        maps = self.manifest_root(self.maps)
-        write_json(self.maps / manifest.CATEGORY_METADATA,
-                   {**maps, "pendingRemovals": ["0f0f0f0f-0000-4000-8000-000000000000", "not-an-id"]})
+    def test_a_mod_only_ltk_manager_held_is_not_listed(self):
+        self.assertEqual(sorted(self.voiceovers()), ["Kept VO"])
+        self.assertIsNone(find_saved_mod(self.mods_root, "voiceover/Moved VO.fantome"))
+        self.assertIsNone(find_saved_mod(self.mods_root, "voiceover/Gone VO"))
+        self.assertNotIn("Night", {mod.name for mod in iter_saved_mods(self.mods_root, "maps")})
 
-        self.assertEqual(manifest_ltk_ids(self.mods_root), {
-            MOVED_ID, GONE_ID, NIGHT_ID, NEW_ID, "0f0f0f0f-0000-4000-8000-000000000000"})
+    def test_a_mod_whose_file_is_in_rose_is_kept_without_its_ltk_fields(self):
+        kept = self.voiceovers()["Kept VO"]
+
+        self.assertTrue(kept.available)
+        self.assertEqual(kept.source, RoseFile(self.kept_vo, "Kept VO"))
+        self.assertEqual(kept.display_name, "Kept!")
+        self.assertFalse(LTK_FIELDS & set(kept.metadata))
+
+    def test_its_listing_says_nothing_of_ltk_manager(self):
+        (listed,) = ModStorageService(self.mods_root).list_mods_for_category("voiceover")
+
+        self.assertEqual((listed["name"], listed["missing"]), ("Kept VO", False))
+        self.assertFalse({"ltkId", "ltkStamp", "pending", "facts"} & set(listed))
+
+    def test_a_write_drops_the_ltk_fields(self):
+        self.assertTrue(update_saved_mod(self.mods_root, "voiceover/Kept VO", displayName="Mine"))
+
+        payload = self.manifest_root(self.voiceover)
+        self.assertNotIn("pendingRemovals", payload)
+        for key, entry in payload["mods"].items():
+            self.assertFalse(LTK_FIELDS & set(entry), key)
+        self.assertEqual(payload["mods"]["Kept VO"],
+                         {"name": "Kept VO", "path": "Kept VO", "shipsLanguageTable": True, "displayName": "Mine"})
+
+    def test_a_mod_added_again_takes_its_old_entrys_name(self):
+        source = make_archive(self.root / "picked" / "Moved VO.fantome", {"META/info.json": b"{}"})
+
+        added = ModStorageService(self.mods_root).import_category_mod_file("voiceover", source)
+
+        self.assertEqual(added.name, "Moved VO")
+        entry = self.entry(self.voiceover, "Moved VO")
+        self.assertFalse(LTK_FIELDS & set(entry))
+        self.assertNotIn("shipsLanguageTable", entry)
+        self.assertEqual(find_saved_mod(self.mods_root, "voiceover/Moved VO.fantome").rose_copy,
+                         self.voiceover / "Moved VO.fantome")
+
+    def test_an_unknown_old_field_still_loads(self):
+        self.write_voiceover_manifest(**{"Odd": {"name": "Odd", "path": "Odd", "ltkId": "not-an-id",
+                                                 "shipsLanguageTable": "yes", "missing": "?"}})
+        make_archive(self.voiceover / "Odd.fantome")
+
+        self.assertEqual(sorted(self.voiceovers()), ["Kept VO", "Odd"])
 
 
 class SourceTests(unittest.TestCase):
@@ -404,16 +383,14 @@ class SourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             existing = Path(temp_dir) / "Rift.fantome"
             existing.write_bytes(b"map")
+            gone = RoseFile.at(Path(temp_dir) / "Gone.fantome")
 
             self.assertTrue(RoseFile.at(existing).available)
             self.assertEqual(RoseFile.at(existing).linked_name, "Rift")
-            self.assertFalse(RoseFile.at(Path(temp_dir) / "Gone.fantome").available)
-
-    def test_an_ltk_entry_is_available_until_a_sync_finds_it_gone(self):
-        self.assertTrue(LtkEntry(MOVED_ID).available)
-        self.assertEqual(LtkEntry(MOVED_ID).put(Path("nowhere")), f"ltk~{MOVED_ID}")
-        self.assertFalse(LtkEntry(GONE_ID, gone_at_last_sync=True).available)
-        self.assertIsNone(LtkEntry(GONE_ID, gone_at_last_sync=True).put(Path("nowhere")))
+            self.assertEqual(RoseFile.at(existing).plugin_fields(), {"missing": False})
+            self.assertFalse(gone.available)
+            self.assertEqual(gone.plugin_fields(), {"missing": True})
+            self.assertIsNone(gone.put(Path(temp_dir) / "mods"))
 
 
 class StorageDelegationTests(SavedModsTestCase):
@@ -432,80 +409,9 @@ class StorageDelegationTests(SavedModsTestCase):
 
     def test_the_storage_lists_through_the_manifests(self):
         self.assertEqual(len(self.service.saved_mods()), len(iter_saved_mods(self.mods_root)))
-        self.assertEqual(self.service.saved_mod("maps/Night").ltk_id, NIGHT_ID)
-        self.assertEqual([m.name for m in self.service.pending_mods()], ["Rift"])
-        self.assertEqual(self.service.ltk_ids(), {MOVED_ID, GONE_ID, NIGHT_ID})
+        self.assertEqual(self.service.saved_mod("maps/Rift").rose_copy, self.maps / "Rift.fantome")
+        self.assertIsNone(self.service.saved_mod("maps/Night"))
         self.assertIsInstance(self.service.saved_mods("maps")[0], SavedMod)
-
-    def test_attaching_records_the_entry_its_facts_stamp_and_date(self):
-        os.utime(self.maps / "Rift.fantome", (1_700_000_000, 1_700_000_000))
-
-        self.assertTrue(self.service.attach_ltk_entry("maps/Rift.fantome", NEW_ID, facts=FACTS, stamp=[10, 20]))
-
-        entry = self.entry(self.maps, "Rift")
-        self.assertEqual(entry["ltkId"], NEW_ID)
-        self.assertEqual(entry["ltkStamp"], [10, 20])
-        self.assertEqual(entry["updatedAt"], 1_700_000_000)
-        self.assertEqual(ModFacts.from_manifest(entry), FACTS)
-        self.assertEqual(self.service.saved_mod("maps/Rift").ltk_id, NEW_ID)
-
-    def test_attaching_again_clears_missing_and_keeps_facts_it_was_not_given(self):
-        self.service.attach_ltk_entry("voiceover/Moved VO.fantome", MOVED_ID, facts=FACTS, stamp=[1, 2])
-        update_saved_mod(self.mods_root, "voiceover/Moved VO.fantome", missing=True)
-        self.assertEqual(self.entry(self.voiceover, "Moved VO")["ltkStamp"], [1, 2])
-
-        repaired_without_a_stamp = None
-        self.service.attach_ltk_entry("voiceover/Moved VO.fantome", NEW_ID, stamp=repaired_without_a_stamp)
-
-        entry = self.entry(self.voiceover, "Moved VO")
-        self.assertEqual(entry["ltkId"], NEW_ID)
-        self.assertNotIn("missing", entry)
-        self.assertNotIn("ltkStamp", entry, "the next sync reads the facts again")
-        self.assertEqual(ModFacts.from_manifest(entry), FACTS)
-        self.assertEqual(entry["updatedAt"], 1234.5)
-
-    def test_attaching_refuses_anything_but_a_library_id(self):
-        with self.assertRaises(ValueError):
-            self.service.attach_ltk_entry("maps/Rift", "kept-id")
-
-    def test_dropping_the_copy_keeps_the_image_and_the_entry(self):
-        rift = self.maps / "Rift.fantome"
-        (self.maps / "Rift.png").write_bytes(PNG)
-        self.service.attach_ltk_entry("maps/Rift.fantome", NEW_ID)
-
-        self.assertTrue(self.service.drop_stored_copy("maps/Rift.fantome"))
-
-        self.assertFalse(rift.exists())
-        self.assertEqual((self.maps / "Rift.png").read_bytes(), PNG)
-        moved = self.service.saved_mod("maps/Rift.fantome")
-        self.assertEqual((moved.ltk_id, moved.rose_copy, moved.display_name), (NEW_ID, None, "Summoner's Rift"))
-        self.assertFalse(self.service.drop_stored_copy("maps/Rift.fantome"), "nothing left")
-
-    def test_a_copy_ltk_manager_does_not_hold_is_never_dropped(self):
-        self.service.attach_ltk_entry("skins/1000/Annie Skin.fantome", NEW_ID)
-
-        self.assertFalse(self.service.drop_stored_copy("skins/1000/Annie Skin.fantome"), "a custom skin is its file")
-        self.assertFalse(self.service.drop_stored_copy("maps/Rift"))
-
-        self.assertTrue(self.skin_archive.exists())
-        self.assertTrue((self.maps / "Rift.fantome").exists())
-
-    def test_a_dropped_folder_leaves_its_image_and_description_beside_the_manifest(self):
-        folder = self.maps / "Old Map"
-        (folder / "META").mkdir(parents=True)
-        (folder / "META" / "image.png").write_bytes(PNG)
-        (folder / "description.txt").write_text("An old one", encoding="utf-8")
-        maps = json.loads((self.maps / manifest.CATEGORY_METADATA).read_text(encoding="utf-8"))
-        maps["mods"]["Old Map"] = {"name": "Old Map", "path": "Old Map"}
-        write_json(self.maps / manifest.CATEGORY_METADATA, maps)
-        self.service.attach_ltk_entry("maps/Old Map", NEW_ID)
-
-        self.assertTrue(self.service.drop_stored_copy("maps/Old Map"))
-
-        self.assertFalse(folder.exists())
-        self.assertEqual((self.maps / "Old Map.png").read_bytes(), PNG)
-        self.assertEqual((self.maps / "Old Map.txt").read_text(encoding="utf-8"), "An old one")
-        self.assertEqual(self.service.saved_mod("maps/Old Map.fantome").ltk_id, NEW_ID)
 
 
 if __name__ == "__main__":

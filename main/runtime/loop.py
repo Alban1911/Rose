@@ -110,11 +110,11 @@ def _process_ui_updates(state: SharedState, skin_scraper: LCUSkinScraper) -> boo
         current_skin_name = None
 
     # Check if UI should be hidden in Swiftplay mode when detection is lost
-    # But only if we don't have extracted mods waiting for overlay injection
-    # (i.e., overlay hasn't been built yet, so we should wait for it)
+    # But only if we don't have extracted mods waiting for the injection
+    # (i.e., they haven't been applied yet, so we should wait for it)
     if state.is_swiftplay_mode and state.ui_skin_id is None:
-        # Don't hide UI if we have extracted mods waiting for overlay injection
-        # This means we're in Matchmaking/ChampSelect and overlay hasn't been built yet
+        # Don't hide UI if we have extracted mods waiting for the injection
+        # This means we're in Matchmaking/ChampSelect and they haven't been applied yet
         has_extracted_mods = state.swiftplay_extracted_mods and len(state.swiftplay_extracted_mods) > 0
         if not has_extracted_mods:
             # Use a flag to avoid spamming hide() calls
@@ -136,7 +136,7 @@ def _process_ui_updates(state: SharedState, skin_scraper: LCUSkinScraper) -> boo
                 except Exception as e:
                     log.debug(f"[MAIN] Error hiding UI: {e}")
         else:
-            # Reset the hidden flag if we have extracted mods (overlay might be building)
+            # Reset the hidden flag if we have extracted mods (the injection may be running)
             _loop_state['swiftplay_ui_hidden'] = False
 
     if current_skin_id:

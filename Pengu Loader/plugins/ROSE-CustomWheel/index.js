@@ -293,7 +293,7 @@
     return cleanModName(wanted) || wanted;
   }
 
-  // A category's mod LTK Manager lost (missing) is listed greyed, so the user
+  // A category's mod whose stored file is gone (missing) is listed greyed, so the user
   // adds it again or deletes it, and is never picked: no click, never auto-selected
   function bindPick(listItem, nameRow, mod, pick) {
     if (!mod?.missing) {

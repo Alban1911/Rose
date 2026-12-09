@@ -7,16 +7,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from injection.mods.mod_facts import ModFacts
-from injection.mods.mod_source import LtkEntry, RoseFile
+from injection.mods.mod_source import RoseFile
 from injection.mods.storage import ModStorageService
 from pengu.communication.message_handler import MessageHandler
 
+# Library ids of mods only LTK Manager held (Rose 1.5.10 and older)
 LOST_ID = "d6f841c7-140b-4ac2-a11c-b37e18eb8006"
 NIGHT_ID = "799b6c82-8324-4394-a0cf-ddebcd16eba7"
 VOICE_ID = "1beee5a2-6fe1-49e1-ba94-9d601ead2a0f"
-FACTS = ModFacts(ships_language_table=False)
-MISSING = "This mod is missing from LTK Manager - add it again"
 
 
 def write_manifest(path, **mods):
@@ -24,10 +22,10 @@ def write_manifest(path, **mods):
     path.write_text(json.dumps({"version": 1, "mods": mods}), encoding="utf-8")
 
 
-class SavedLtkModSelectionTests(unittest.TestCase):
-    """Ezreal has a custom skin, which is Rose's file; the maps one LTK
-    Manager holds, one it lost and a pending one; the voiceovers one LTK
-    Manager holds"""
+class SavedModSelectionTests(unittest.TestCase):
+    """Ezreal has a custom skin and the maps a map, Rose's files; the
+    manifests of an older Rose also list maps and a voiceover only LTK
+    Manager held, which are not Rose's to inject: the user adds them again"""
 
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()
@@ -42,7 +40,7 @@ class SavedLtkModSelectionTests(unittest.TestCase):
             archive.writestr("WAD/Ezreal.wad.client", b"skin")
         maps = self.storage.mods_root / "maps"
         write_manifest(maps / ModStorageService.CATEGORY_METADATA, **{
-            "Night": {"name": "Night", "path": "Night", "ltkId": NIGHT_ID, **FACTS.to_manifest()},
+            "Night": {"name": "Night", "path": "Night", "ltkId": NIGHT_ID, "shipsLanguageTable": False},
             "Lost": {"name": "Lost", "path": "Lost", "ltkId": LOST_ID, "missing": True},
             "Rift": {"name": "Rift", "path": "Rift"},
         })
@@ -115,55 +113,46 @@ class SavedLtkModSelectionTests(unittest.TestCase):
         self.assertIsNone(self.handler.shared_state.selected_custom_mod)
         self.assertEqual([m["success"] for m in self.sent], [True, True, True])
 
-    def test_a_map_ltk_manager_holds_is_selected_as_its_reference(self):
-        self.handler.handle_message(json.dumps({
-            "type": "select-map", "mapId": "maps/Night.fantome", "mapData": {"id": "maps/Night.fantome"},
-        }))
+    def test_a_map_only_ltk_manager_held_is_refused(self):
+        for map_id in ("maps/Night.fantome", "maps/Lost.fantome"):
+            with self.subTest(map_id=map_id), self.assertLogs(level="WARNING") as logs:
+                self.handler.handle_message(json.dumps({"type": "select-map", "mapId": map_id}))
 
-        selected = self.handler.shared_state.selected_map_mod
-        self.assertEqual(selected["source"], LtkEntry(NIGHT_ID, FACTS))
-        self.assertEqual((selected["mod_name"], selected["relative_path"]), ("Night", "maps/Night.fantome"))
+            self.assertIsNone(self.handler.shared_state.selected_map_mod)
+            self.assertIn("not found", "\n".join(logs.output))
         self.assertEqual(self.linked, [])
 
-    def test_a_pending_map_is_still_linked(self):
+    def test_a_map_is_linked_from_its_file(self):
         self.handler.handle_message(json.dumps({"type": "select-map", "mapId": "Rift", "mapData": {"name": "Rift"}}))
 
         selected = self.handler.shared_state.selected_map_mod
         self.assertEqual(selected["source"], RoseFile(self.storage.mods_root / "maps" / "Rift.fantome", "Rift"))
         self.assertEqual(self.linked, ["Rift.fantome"])
 
-    def test_a_map_ltk_manager_lost_is_refused(self):
-        with self.assertLogs(level="WARNING") as logs:
-            self.handler.handle_message(json.dumps({"type": "select-map", "mapId": "maps/Lost.fantome"}))
-
-        self.assertIsNone(self.handler.shared_state.selected_map_mod)
-        self.assertIn(MISSING, "\n".join(logs.output))
-
-    def test_a_saved_map_ltk_manager_lost_is_not_restored(self):
+    def test_a_saved_map_only_ltk_manager_held_is_not_restored(self):
         maps = self.storage.list_mods_for_category("maps")
 
-        with self.assertLogs(level="WARNING"):
-            self.handler._auto_select_historic_mod("map", "maps/Lost.fantome", maps)
+        self.handler._auto_select_historic_mod("map", "maps/Lost.fantome", maps)
 
         self.assertIsNone(self.handler.shared_state.selected_map_mod)
 
-    def test_another_mod_ltk_manager_holds_is_selected_as_its_reference(self):
-        self.handler._handle_select_other({"otherId": "voiceover/VO.fantome", "otherData": {"id": "voiceover/VO.fantome"}})
+    def test_another_mod_only_ltk_manager_held_is_refused(self):
+        with self.assertLogs(level="WARNING"):
+            self.handler._handle_select_other({"otherId": "voiceover/VO.fantome", "otherData": {"id": "voiceover/VO.fantome"}})
 
-        self.assertEqual([mod["source"] for mod in self.handler.shared_state.selected_other_mods],
-                         [LtkEntry(VOICE_ID)])
+        self.assertEqual(self.handler.shared_state.selected_other_mods, [])
         self.assertEqual(self.linked, [])
 
-    def test_the_lists_say_where_each_mod_is(self):
+    def test_the_lists_hold_rose_s_files_only(self):
         self.handler._handle_request_skin_mods({"championId": 81, "skinId": 81020})
         self.handler._handle_request_maps({})
 
         (skin,) = self.sent[0]["mods"]
         self.assertEqual(skin["modName"], "Arcane Ezreal")
-        self.assertFalse({"ltkId", "missing", "pending"} & set(skin), "a custom skin is always Rose's file")
-        maps = {mod["name"]: mod for mod in self.sent[1]["maps"]}
-        self.assertEqual((maps["Lost"]["missing"], maps["Rift"]["pending"]), (True, True))
-        self.assertEqual(maps["Night"]["ltkId"], NIGHT_ID)
+        self.assertFalse({"ltkId", "ltkStamp", "pending"} & set(skin))
+        (rift,) = self.sent[1]["maps"]
+        self.assertEqual((rift["name"], rift["missing"]), ("Rift", False))
+        self.assertFalse({"ltkId", "ltkStamp", "pending", "health", "facts"} & set(rift))
 
 
 if __name__ == "__main__":

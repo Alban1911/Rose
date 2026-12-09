@@ -17,7 +17,6 @@ class SingleInstanceTests(unittest.TestCase):
         """Never this PC's running Rose, nor its state folder."""
         for patcher in (
             patch.object(lockfile, "SINGLE_INSTANCE_MUTEX_NAME", rf"Local\RoseTest-{tag}"),
-            patch.object(lockfile, "MOD_MIGRATION_MUTEX_NAME", self.migration_mutex),
             patch.object(lockfile, "get_state_dir", return_value=state_dir),
         ):
             patcher.start()
@@ -27,7 +26,7 @@ class SingleInstanceTests(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         tag = uuid.uuid4().hex
-        self.migration_mutex = rf"Local\RoseTestMigration-{tag}"
+        self.mutex_name = rf"Local\RoseTest-{tag}"
         self.isolate_from_this_pc(tag, Path(temp_dir.name))
         patcher = patch.object(lockfile.atexit, "register")
         patcher.start()
@@ -42,15 +41,15 @@ class SingleInstanceTests(unittest.TestCase):
 
         self.addCleanup(restore)
 
-    def test_a_rose_moving_the_mods_is_another_instance(self):
-        migrating = ctypes.windll.kernel32.CreateMutexW(None, False, self.migration_mutex)
-        self.assertTrue(migrating)
+    def test_a_running_rose_is_another_instance(self):
+        running = ctypes.windll.kernel32.CreateMutexW(None, False, self.mutex_name)
+        self.assertTrue(running)
         try:
             self.assertFalse(lockfile.create_single_instance_mutex())
         finally:
-            ctypes.windll.kernel32.CloseHandle(migrating)
+            ctypes.windll.kernel32.CloseHandle(running)
 
-        self.assertTrue(lockfile.create_single_instance_mutex(), "once it is done")
+        self.assertTrue(lockfile.create_single_instance_mutex(), "once it is closed")
 
 
 if __name__ == "__main__":

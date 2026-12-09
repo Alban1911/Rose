@@ -14,7 +14,7 @@ from party.core.party_manager import PartyManager
 from party.discovery import custom_mods
 from party.discovery.skin_collector import PartySkinData, SkinCollector
 from party.integration.injection_hook import PartyInjectionHook
-from injection.mods.mod_facts import compute_mod_facts
+from injection.mods.mod_facts import compute_mod_hashes
 from injection.mods.mod_files import ModFiles
 from party.protocol.token_codec import PartyToken, create_token
 
@@ -220,9 +220,9 @@ class CustomModsTests(unittest.TestCase):
         by content would read all of it (3.5 GB for a voiceover pack)"""
         archive = self.mods_root / "skins" / "103000" / "Renamed Ahri.zip"
         self._make_archive(archive)
-        self.save_mod("Original Ahri", folderHash=compute_mod_facts(archive)[1])
+        self.save_mod("Original Ahri", folderHash=compute_mod_hashes(archive)[0])
 
-        with patch("injection.mods.manifest.compute_mod_facts", wraps=compute_mod_facts) as read_whole_mod:
+        with patch("injection.mods.manifest.compute_mod_hashes", wraps=compute_mod_hashes) as read_whole_mod:
             polls = [self.our_pick("skins/103000/Renamed Ahri.zip") for _ in range(3)]
 
         read_whole_mod.assert_not_called()
@@ -231,7 +231,7 @@ class CustomModsTests(unittest.TestCase):
     def test_a_renamed_pending_pick_saved_as_its_folder_shares_its_archive(self):
         archive = self.mods_root / "skins" / "103000" / "Renamed Ahri.fantome"
         self._make_archive(archive)
-        self.save_mod("Original Ahri", folderHash=compute_mod_facts(archive)[1])
+        self.save_mod("Original Ahri", folderHash=compute_mod_hashes(archive)[0])
 
         state = self.our_pick("skins/103000/Renamed Ahri")
 
@@ -876,8 +876,6 @@ class PartyOnlyInjectionTests(unittest.TestCase):
         manager.injector.inject_extra_mods.return_value = True
         manager.refresh_injection_threshold = Mock(return_value=0.0)
         manager.injection_threshold = 0.0
-        manager.start_patcher_in_background = Mock()
-        manager.discard_early_patcher = Mock()
         return manager
 
     def test_party_skins_are_injected_without_our_skin(self):

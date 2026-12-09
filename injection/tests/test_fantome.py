@@ -5,7 +5,6 @@ import zipfile
 from pathlib import Path
 
 from injection.mods.fantome import (
-    fantome_display_name,
     fantome_metadata,
     read_info,
     write_fantome_zip,
@@ -50,7 +49,7 @@ class FantomeZipTests(unittest.TestCase):
         self.assertEqual(metadata["description"], "a test mod")
 
     def test_packed_wads_are_stored_and_the_rest_deflated(self):
-        # LTK Manager's own rule: its chunks are compressed already, and a stored WAD reads in place (#425)
+        # LeagueToolkit's own rule: its chunks are compressed already, and a stored WAD reads in place (#425)
         (self.folder / "WAD" / "Leona.wad.client").write_bytes(b"wad" * 100)
         (self.folder / "WAD_chroma").mkdir()
         (self.folder / "WAD_chroma" / "Leona.wad").write_bytes(b"wad" * 100)
@@ -99,21 +98,6 @@ class FantomeNameTests(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         self.root = Path(temp_dir.name)
-
-    def test_the_info_json_name_wins(self):
-        folder = self.root / "ROSE-LoadingName"
-        (folder / "META").mkdir(parents=True)
-        (folder / "META" / "info.json").write_text(
-            json.dumps({"Name": "Loading screen name"}), encoding="utf-8"
-        )
-
-        self.assertEqual(fantome_display_name(folder), "Loading screen name")
-
-    def test_without_info_json_the_folder_name_is_used(self):
-        folder = self.root / "party_12345"
-        folder.mkdir()
-
-        self.assertEqual(fantome_display_name(folder), "party_12345")
 
     def test_read_info_of_a_missing_file_is_empty(self):
         self.assertEqual(read_info(self.root / "missing"), {})

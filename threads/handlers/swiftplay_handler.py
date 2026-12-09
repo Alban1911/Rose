@@ -45,11 +45,11 @@ class SwiftplayHandler:
         
         # Swiftplay injection tracking
         self._injection_triggered = False
-        self._overlay_done = False  # Set True after overlay completes successfully
+        self._injection_done = False  # Set True after the injection completes successfully
         self._last_matchmaking_state = None
         self._swiftplay_champ_check_interval = 0.5
         self._last_swiftplay_champ_check = 0.0
-        self._overlay_lock = threading.Lock()
+        self._apply_lock = threading.Lock()
         self._last_detect_result: tuple[Optional[str], Optional[int]] = (None, None)
         self._last_sync_active_ids: Optional[frozenset] = None
         self._last_prepared_tracking: dict = {}  # picks whose archives were linked
@@ -235,7 +235,7 @@ class SwiftplayHandler:
     def _start_swiftplay_matchmaking_monitoring(self):
         """Start monitoring matchmaking state for injection triggering"""
         try:
-            log.info(f"[phase] Starting Swiftplay matchmaking monitoring (overlay_done={self._overlay_done}, injection_triggered={self._injection_triggered})")
+            log.info(f"[phase] Starting Swiftplay matchmaking monitoring (injection_done={self._injection_done}, injection_triggered={self._injection_triggered})")
             self._last_matchmaking_state = None
             self._injection_triggered = False
         except Exception as e:
@@ -385,7 +385,7 @@ class SwiftplayHandler:
     def _take_skins_out(self) -> None:
         """The Swiftplay game is over or canceled: the game's files get their own bytes back."""
         if self.injection_manager:
-            self.injection_manager.kill_all_runoverlay_processes()
+            self.injection_manager.restore_game_files()
 
     def discard_swiftplay_preparation(self) -> None:
         """Forget a canceled queue's prepared files while keeping the user's picks."""
@@ -458,7 +458,7 @@ class SwiftplayHandler:
                 # Reset matchmaking helpers
                 self._last_matchmaking_state = None
                 self._injection_triggered = False
-                self._overlay_done = False
+                self._injection_done = False
                 self._last_swiftplay_champ_check = 0.0
                 self._last_detect_result = (None, None)
                 self._last_sync_active_ids = None
@@ -497,7 +497,7 @@ class SwiftplayHandler:
         """Trigger injection system for Swiftplay mode with all tracked skins"""
         with self.state.swiftplay_lock:
             try:
-                if self._injection_triggered or self._overlay_lock.locked():
+                if self._injection_triggered or self._apply_lock.locked():
                     return
                 self.state.swiftplay_extracted_mods.clear()
                 log.info("[phase] Swiftplay matchmaking detected - triggering injection for all tracked skins")
@@ -604,8 +604,8 @@ class SwiftplayHandler:
 
                 # Store extracted mods for later injection
                 self.state.swiftplay_extracted_mods = extracted_mods
-                # New mods need a new overlay, even if the last game's flag is stale
-                self._overlay_done = False
+                # New mods need a new injection, even if the last game's flag is stale
+                self._injection_done = False
                 self._last_prepared_tracking = prepared_tracking
                 self._injection_triggered = True
                 self._user_changed_since_inject.clear()
@@ -616,18 +616,18 @@ class SwiftplayHandler:
                 import traceback
                 log.debug(f"[phase] Traceback: {traceback.format_exc()}")
     
-    def run_swiftplay_overlay(self):
-        """Run overlay injection for Swiftplay mode with previously extracted mods"""
-        with self._overlay_lock:
+    def run_swiftplay_injection(self):
+        """Run the injection for Swiftplay mode with previously extracted mods"""
+        with self._apply_lock:
             try:
                 # Atomically snapshot and clear the mods list so no other thread
                 # can attempt injection with the same mods concurrently.
                 with self.state.swiftplay_lock:
-                    if self._overlay_done:
-                        log.debug("[phase] Overlay already completed - skipping duplicate call")
+                    if self._injection_done:
+                        log.debug("[phase] Injection already completed - skipping duplicate call")
                         return
                     if not self.state.swiftplay_extracted_mods:
-                        log.debug("[phase] No extracted mods available for overlay injection")
+                        log.debug("[phase] No extracted mods available for injection")
                         return
                     extracted_mods = list(self.state.swiftplay_extracted_mods)
                     prepared_tracking = self._last_prepared_tracking.copy()
@@ -654,20 +654,17 @@ class SwiftplayHandler:
 
                     if result == 0:
                         log.info(f"[phase] Successfully injected {len(extracted_mods)} skin(s) for Swiftplay")
-                        self._overlay_done = True
+                        self._injection_done = True
                         self._remember_injected_skins(prepared_tracking)
                     else:
                         log.warning(f"[phase] Injection completed with non-zero exit code: {result}")
                 except Exception as e:
-                    log.error(f"[phase] Error during overlay injection: {e}")
+                    log.error(f"[phase] Error during Swiftplay injection: {e}")
                     import traceback
                     log.debug(f"[phase] Traceback: {traceback.format_exc()}")
-                finally:
-                    # The injection took the countdown's session over: staging ends
-                    self.injection_manager.discard_early_patcher()
 
             except Exception as e:
-                log.warning(f"[phase] Error running Swiftplay overlay: {e}")
+                log.warning(f"[phase] Error running Swiftplay injection: {e}")
                 import traceback
                 log.debug(f"[phase] Traceback: {traceback.format_exc()}")
 

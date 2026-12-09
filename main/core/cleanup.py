@@ -26,8 +26,7 @@ def perform_cleanup(state: SharedState, thread_manager: ThreadManager, tray_mana
     get_app_state().shutting_down = True
     log_section(log, "Cleanup", "")
 
-    # A game held for the patcher outlives Rose: resume it first, or quitting
-    # Rose during the hold freezes the game for good
+    # A game an older Rose left suspended stays frozen until resumed
     try:
         from injection.game.game_monitor import resume_orphaned_game
         resume_orphaned_game()
@@ -39,12 +38,12 @@ def perform_cleanup(state: SharedState, thread_manager: ThreadManager, tray_mana
     except Exception as e:
         log.warning(f"Error deactivating Pengu Loader during cleanup: {e}")
 
-    # Kill every LTK Manager before shutting down
+    # Take the skin back out of the game's files before shutting down
     if injection_manager:
         try:
             log.info("Restoring the game's files...")
-            injection_manager.kill_all_modtools_processes()
-            log_success(log, "LTK Manager processes killed", "")
+            injection_manager.shutdown()
+            log_success(log, "Injection backend released", "")
         except Exception as e:
             log.warning(f"Error restoring the game's files: {e}")
     

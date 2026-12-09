@@ -83,8 +83,8 @@ def mod_hashes(mod_path: Path) -> Tuple[Optional[str], Optional[str]]:
 
 
 def _recorded_hashes(mod_path: Path) -> Tuple[Optional[str], Optional[str]]:
-    """(content, legacy) hashes of a stored mod as it was before Rose rewrote it
-    (the base-skin fix, LTK Manager's repair: ModStorageService.remember_source_hashes)."""
+    """(content, legacy) hashes of a stored mod as it was before an older Rose
+    rewrote it (its sourceHashes, recorded by Rose 1.5.10 and older)."""
     skin = stored_skin(mod_path)
     hashes = skin.metadata.get(SOURCE_HASHES) if skin is not None else None
     if not isinstance(hashes, dict):

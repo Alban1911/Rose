@@ -176,23 +176,18 @@ def prepare_peer_skin(
     skin_data: PartySkinData,
     injector,
     classic: bool = False,
-    mods_dir: Optional[Path] = None,
 ) -> Optional[str]:
-    """Prepare a party member's skin in *mods_dir* (the injector's by default)
-
-    The loadout countdown stages it in a folder of its own
-    (injection.core.stage_plan), the same way the injection prepares it.
+    """Prepare a party member's skin in the injector's mods folder
 
     Args:
         skin_data: Party member's skin data
         injector: Injector instance
         classic: Rift Classic game (skins from the Classic library)
-        mods_dir: Where the mod folder goes
 
     Returns:
         Mod folder name or None if preparation failed
     """
-    mods_dir = Path(mods_dir) if mods_dir is not None else injector.mods_dir
+    mods_dir = Path(injector.mods_dir)
     mod_folder_name = f"{PARTY_FOLDER_PREFIX}{skin_data.summoner_id}"
     mod = None
     label = skin_data.custom_mod_path

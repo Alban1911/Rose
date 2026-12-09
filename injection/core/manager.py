@@ -4,11 +4,8 @@
 Injection Manager
 Manages the injection process and coordinates with UI detection system.
 
-The LTK Manager staging/patcher subsystem has been removed. Injection now
-goes straight through the SkinInjector to the WadAlign backend. The staging
-and patcher-lifecycle methods are kept as no-op shims so the champion-select
-threads that call them keep working while the WadAlign timing model is built
-(phase 2).
+Injection goes through the SkinInjector to the WadAlign backend
+(injection.core.backend), at the injection threshold.
 """
 
 import threading
@@ -24,18 +21,19 @@ from utils.core.logging import get_logger, log_action, log_success
 from utils.core.issue_reporter import report_issue
 
 from .injector import SkinInjector
-from .stage_plan import PARTY_SKINS_LABEL
 from ..classic import is_classic_game_mode
 from ..config.threshold_manager import ThresholdManager
 
 log = get_logger()
 
+# What a party-skins-only injection is called in the logs and issue reports
+PARTY_SKINS_LABEL = "party skins"
+
 
 class InjectionManager:
     """Manages skin injection with automatic triggering"""
 
-    def __init__(self, tools_dir: Path = None, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None, shared_state=None):
-        self.tools_dir = tools_dir
+    def __init__(self, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None, shared_state=None):
         self.mods_dir = mods_dir
         self.zips_dir = zips_dir
         self.game_dir = game_dir
@@ -70,7 +68,7 @@ class InjectionManager:
                 if not self._initialized:  # Double-check inside lock
                     log_action(log, "Initializing injection system...", "")
                     self.injector = SkinInjector(
-                        None, self.mods_dir, self.zips_dir, self.game_dir,
+                        self.mods_dir, self.zips_dir, self.game_dir,
                         map_id_source=lambda: getattr(self.shared_state, "current_map_id", None),
                     )
                     # Only mark as initialized if we have a valid game directory
@@ -87,36 +85,6 @@ class InjectionManager:
                             hint="Start League Client, or set the game path in Settings.",
                         )
                         self._initialized = False
-
-    # -- patcher / staging lifecycle (no-op shims) ----------------------------
-    #
-    # These were the LTK Manager patcher and the countdown staging that warmed
-    # it up before the game was created. WadAlign patches the game's WADs on
-    # disk instead, so there is nothing to warm up here. The champion-select
-    # threads still call these; they are kept as no-ops until phase 2 defines
-    # the on-disk timing model (write before the game opens the WAD).
-
-    def start_patcher_in_background(self):
-        """No-op: there is no external patcher to pre-start anymore."""
-
-    def note_gameflow_phase(self, phase):
-        """No-op: no patcher lifecycle to track per gameflow phase."""
-
-    def discard_early_patcher(self):
-        """No-op: nothing was pre-started for the countdown."""
-
-    def begin_staging(self):
-        """No-op: the countdown no longer pre-stages mods for a patcher."""
-
-    def stage_skin(self, skin_name: str, champion_name: str = None, champion_id: int = None,
-                   threshold_in_s: Optional[float] = None):
-        """No-op: staging during the countdown has been removed."""
-
-    def stage_plan(self, plan, threshold_in_s: Optional[float] = None):
-        """No-op: staging during the countdown has been removed."""
-
-    def cancel_staging(self, keep: Optional[str] = None):
-        """No-op: there is no staging to cancel."""
 
     def on_champion_locked(self, champion_name: str, champion_id: int = None, owned_skin_ids: set = None):
         """Called when a champion is locked"""
@@ -181,10 +149,6 @@ class InjectionManager:
             if success:
                 self.last_skin_name = skin_name
                 self.last_injection_time = current_time
-
-    def _check_and_inject_mods_only(self):
-        """Mods-only injection is disabled because the installed mods directory was removed."""
-        log.info("[INJECT] Mods-only injection skipped (installed mods folder removed)")
 
     def on_loadout_countdown(self, seconds_remaining: int):
         """Called during loadout countdown - no longer used (monitor starts with injection)"""
@@ -396,17 +360,18 @@ class InjectionManager:
         """Get the last successfully injected skin"""
         return self.last_skin_name
 
-    def stop_overlay_process(self):
-        """Stop the current injection"""
+    def stop_injection(self):
+        """The injection is over (the game ended): take the skin out of the game's files"""
         if not self._initialized:
             return
         try:
-            self.injector.stop_overlay_process()
+            self.injector.stop_injection()
         except Exception as e:
             log.warning(f"[INJECT] Failed to stop injection: {e}")
 
-    def kill_all_runoverlay_processes(self):
-        """Tear down any applied patch (for ChampSelect cleanup)"""
+    def restore_game_files(self):
+        """Take any applied skin back out of the game's files, on a background
+        thread (for ChampSelect cleanup: a new queue, back to the lobby)"""
         if not self._initialized:
             return
 
@@ -424,7 +389,7 @@ class InjectionManager:
 
         def cleanup_thread():
             try:
-                self.injector.kill_all_runoverlay_processes()
+                self.injector.restore_game_files()
             except Exception as e:
                 log.warning(f"[INJECT] Cleanup thread failed: {e}")
             finally:
@@ -439,18 +404,18 @@ class InjectionManager:
         if not self._initialized:
             return
         try:
-            self.injector.stop_injection_by_user()
+            self.injector.stop_injection()
             log.info("[INJECT] Injection stopped by the user")
         except Exception as e:
             log.warning(f"[INJECT] Failed to stop injection: {e}")
 
-    def kill_all_modtools_processes(self):
+    def shutdown(self):
         """Release the backend (for application shutdown)"""
         if not self._initialized:
             return
 
         try:
-            self.injector.kill_all_modtools_processes()
+            self.injector.shutdown()
         except Exception as e:
             log.warning(f"[INJECT] Failed to release the backend: {e}")
 

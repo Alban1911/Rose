@@ -38,10 +38,19 @@ class DiagnosticsClearCategoryTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_clearing_another_category_keeps_every_report(self):
-        self.handler._handle_diagnostics_clear_category({"categories": ["monitor_timeout"]})
+    def test_a_removed_category_clears_nothing(self):
+        """The Monitor Auto-Resume Timeout and Low Disk Space categories are gone"""
+        for category in ("monitor_timeout", "auto_resume", "disk_space"):
+            self.handler._handle_diagnostics_clear_category({"categories": [category]})
 
         self.assertEqual(self.path.read_text(encoding="utf-8").splitlines(), LINES)
+        self.assertEqual({(m["success"], tuple(m["categories"])) for m in self.sent}, {(False, ())})
+
+    def test_clearing_the_injection_threshold_keeps_an_older_roses_report(self):
+        """A report an older Rose wrote about LTK Manager names a "verification failed" too"""
+        self.handler._handle_diagnostics_clear_category({"categories": ["injection_threshold"]})
+
+        self.assertEqual(self.path.read_text(encoding="utf-8").splitlines(), LINES[2:])
 
 
 if __name__ == "__main__":

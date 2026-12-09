@@ -4,10 +4,9 @@
 Mod storage service
 Handles mods organized by category: skins, maps, fonts, announcers, others
 
-A mod is stored as the archive LTK Manager installs, as it is: a .fantome or
-.zip is kept as it came, as is a category's .modpkg; a custom skin's .modpkg
-is converted once. Its preview image and
-description sit beside it under its name (<name>.png / <name>.webp,
+A mod is stored as an archive, as it is: a .fantome or .zip is kept as it
+came, as is a category's .modpkg; a custom skin's .modpkg is converted once.
+Its preview image and description sit beside it under its name (<name>.png / <name>.webp,
 <name>.txt). Mods stored as folders by an earlier Rose are packed into
 archives once, when Rose starts (convert_folder_mod).
 """
@@ -25,7 +24,7 @@ import zipfile
 from pathlib import Path
 from typing import List, Mapping, NamedTuple, Optional
 
-from utils.core.junction import is_junction, link_file, safe_remove_entry
+from utils.core.junction import is_junction, safe_remove_entry
 from utils.core.atomic_file import atomic_write
 from utils.core.logging import get_logger
 from utils.core.modpkg import MODPKG_SUFFIX, check_modpkg
@@ -39,10 +38,9 @@ from utils.core.utilities import get_champion_id_from_skin_id
 
 from . import manifest as saved_manifest
 from .fantome import write_fantome_zip
-from .ltk_ref import is_ltk_id
 from .manifest import MANIFEST_WRITERS_LOCK
 from .manifest import SavedMod, normalize_target_ids
-from .mod_facts import ModFacts, archive_index_hash, read_mod_facts
+from .mod_facts import archive_index_hash
 from .mod_files import ModFiles
 from .mod_source import ModSource
 
@@ -126,15 +124,15 @@ class ModStorageService:
     # MAX_PATH is 260 including the terminating null character, so keep the
     # visible path at 259 characters or fewer for legacy Windows APIs.
     MAX_WINDOWS_PATH_LENGTH = 259
-    # A stored mod's name is also its file name in the injection and LTK
-    # Manager's staging folders, which sit about as deep as the mods storage
+    # A stored mod's name is also its file name in the injection's mods
+    # folder, which sits about as deep as the mods storage
     MAX_MOD_NAME_LENGTH = 120
     # Keep temporary paths short on Windows: a .modpkg (or an archive without
     # META/info.json) is unpacked there before it is packed into a .fantome.
     IMPORT_TEMP_PREFIX = ".rose-import-"
     # A folder being packed into an archive (convert_folder_mod)
     CONVERT_TEMP_PREFIX = ".rose-convert-"
-    # How Rose stores a mod: the archive LTK Manager installs
+    # How Rose stores a mod
     ARCHIVE_SUFFIX = saved_manifest.ARCHIVE_SUFFIX
     # Beside a stored archive, under its name
     IMAGE_SIDECAR_SUFFIXES = (".png", ".webp")
@@ -143,7 +141,6 @@ class ModStorageService:
     TARGET_METADATA = saved_manifest.TARGET_METADATA
     LEGACY_TARGET_METADATA = saved_manifest.LEGACY_TARGET_METADATA
     CATEGORY_METADATA = saved_manifest.CATEGORY_METADATA
-    SOURCE_HASHES = saved_manifest.SOURCE_HASHES
 
     CATEGORY_SKINS = saved_manifest.SKINS
     MOD_CATEGORIES = saved_manifest.MOD_CATEGORIES
@@ -173,11 +170,9 @@ class ModStorageService:
         """Choose a unique mod name for an archive stored in *parent_dir* and
         return it with the archive's path (<parent_dir>/<name>.fantome).
 
-        A name is taken by a stored mod (archive or folder), and by a saved
-        mod's manifest entry or the image and description beside it under
-        that name: once LTK Manager holds a mod, nothing else in the folder
-        holds its name. One LTK Manager lost keeps it too, until the user
-        deletes it: a mod added under its name is another mod.
+        A name is taken by a stored mod (archive or folder), a saved mod's
+        manifest entry, or the image and description beside it under that
+        name.
 
         A long name is truncated only as much as Windows' traditional
         260-character path limit needs, then the normal `` (2)`` collision
@@ -228,22 +223,17 @@ class ModStorageService:
         source_path: str | Path,
         parent_dir: Path,
         targets: tuple[int, ...] = (),
-        as_picked: bool = False,
         skin: bool = True,
     ) -> AddedMod:
-        """Store one user-selected mod archive in *parent_dir* as the archive
-        LTK Manager installs (_write_stored_archive), its preview image beside
-        it, and register it in the folder's manifest with what Rose needs to
-        know about it, read once: a category's mod moves into LTK Manager,
-        and Rose keeps no copy to read it from again. Nothing it wrote stays
-        when a step fails. *as_picked*: _write_stored_archive.
+        """Store one user-selected mod archive in *parent_dir*
+        (_write_stored_archive), its preview image beside it, and register it
+        in the folder's manifest. Nothing it wrote stays when a step fails.
 
         A custom skin (*skin*) gets the user's *targets*, the sha256 of the
         file picked (what party mode shares, and matches a friend's copy by)
         and its archive's index (archive_index_hash: what a renamed skin is
-        found by), never a hash of its content, which read it whole. A
-        category's mod gets its facts (read_mod_facts). The same mod added
-        again is another mod, "Name (2)"."""
+        found by), never a hash of its content, which read it whole. The same
+        mod added again is another mod, "Name (2)"."""
         source = Path(source_path).expanduser()
         if not source.is_file():
             raise FileNotFoundError(f"Mod file not found: {source}")
@@ -263,19 +253,17 @@ class ModStorageService:
         if keeps_package:
             target = target.with_suffix(MODPKG_SUFFIX)
         temporary = parent_dir / f"{self.IMPORT_TEMP_PREFIX}{uuid.uuid4().hex}.tmp"
-        facts = index_hash = None
+        index_hash = None
         try:
-            self._write_stored_archive(source, temporary, mod_name, as_picked, keep_package=keeps_package)
+            self._write_stored_archive(source, temporary, mod_name, keep_package=keeps_package)
             if skin:
                 index_hash = archive_index_hash(temporary)
-            else:
-                facts = read_mod_facts(temporary)
             temporary.replace(target)
         finally:
             safe_remove_entry(temporary)
         image = self._write_image_sidecar(target)
         try:
-            saved_manifest.add_saved_mod(self.mods_root, target, facts, targets,
+            saved_manifest.add_saved_mod(self.mods_root, target, targets,
                                          source_hash=picked_file_hash, index_hash=index_hash)
         except Exception:
             for written in (target, image):
@@ -285,36 +273,23 @@ class ModStorageService:
         self._champion_listing_cache.clear()
         return AddedMod(target, mod_name)
 
-    def _write_stored_archive(self, source: Path, dest: Path, mod_name: str, as_picked: bool = False,
+    def _write_stored_archive(self, source: Path, dest: Path, mod_name: str,
                               keep_package: bool = False) -> None:
         """Write at *dest* the archive stored for the mod archive *source*.
 
         A .fantome or .zip that names its mod (META/info.json) is stored as
         it came, after the checks an extraction makes, whatever its
-        compression: LTK Manager stores a deflated packed WAD uncompressed
-        as it imports the mod. So is a .modpkg with *keep_package* (a
-        category's: LTK Manager installs the format, and Rose reads it from
-        its table of contents, ModFiles), after the checks unpacking it
-        makes. A custom skin's .modpkg, or an archive without META/info.json,
-        is unpacked and packed into a .fantome, as an injection did before
-        Rose kept archives: the base-skin fix and LTK Manager's repair
-        rewrite a .fantome.
-
-        *as_picked*: LTK Manager takes the mod as it is added (a category's
-        mod, into its library). Such an archive is linked as the user picked
-        it, not copied: LTK Manager copies it into its library, and Rose
-        deletes its link after. keep_own_copy makes it Rose's own when LTK
-        Manager did not take it.
+        compression. So is a .modpkg with *keep_package* (a category's: Rose
+        reads it from its table of contents, ModFiles), after the checks
+        unpacking it makes. A custom skin's .modpkg, or an archive without
+        META/info.json, is unpacked and packed into a .fantome.
         """
         if source.suffix.lower() == MODPKG_SUFFIX:
             if not keep_package:
                 self._repack(source, dest, mod_name, metadata=False)
                 return
             check_modpkg(source)
-            if as_picked:
-                link_file(source, dest)
-            else:
-                shutil.copyfile(source, dest)
+            shutil.copyfile(source, dest)
             return
         names = check_mod_archive(source)
         if not names:
@@ -322,34 +297,8 @@ class ModStorageService:
         has_info = any(name.replace("\\", "/").lstrip("/").casefold() == _INFO_KEY for name in names)
         if not has_info:
             self._repack(source, dest, mod_name, metadata=True)
-        elif as_picked:
-            link_file(source, dest)
         else:
             shutil.copyfile(source, dest)
-
-    def keep_own_copy(self, relative_path: str) -> None:
-        """Make Rose's copy of a mod added as_picked that LTK Manager did not
-        take Rose's own: it stays in Rose, and its copy is a link to the file
-        the user picked, which is not Rose's to keep. It is copied once; one
-        that is no link (the add copied it) is left as it is, and one that
-        cannot be copied too, logged: it still works."""
-        mod = self.saved_mod(relative_path)
-        copy = mod.rose_copy if mod is not None else None
-        if copy is None or not copy.is_file():
-            return
-        temporary = copy.with_name(f"{self.IMPORT_TEMP_PREFIX}{uuid.uuid4().hex}.tmp")
-        try:
-            if copy.stat().st_nlink == 1:
-                return
-            shutil.copyfile(copy, temporary)
-            temporary.replace(copy)
-        except OSError as exc:
-            log.warning(f"[MODS] Kept {mod.name} linked to the file it was added from: it could not be copied ({exc})")
-            return
-        finally:
-            safe_remove_entry(temporary)
-        self._champion_listing_cache.clear()
-        log.info(f"[MODS] Copied {mod.name} into Rose: LTK Manager did not take it")
 
     def _repack(self, source: Path, dest: Path, mod_name: str, metadata: bool) -> None:
         with tempfile.TemporaryDirectory(
@@ -395,91 +344,12 @@ class ModStorageService:
         ]
 
     def saved_mods(self, kind: Optional[str] = None) -> List[SavedMod]:
-        """Every saved mod (of *kind*: "skins" or a category), whether LTK
-        Manager holds it or Rose still does."""
+        """Every saved mod (of *kind*: "skins" or a category)."""
         return saved_manifest.iter_saved_mods(self.mods_root, kind)
 
     def saved_mod(self, relative_path: str) -> Optional[SavedMod]:
         """The saved mod known as *relative_path* (manifest.find_saved_mod)."""
         return saved_manifest.find_saved_mod(self.mods_root, relative_path)
-
-    def pending_mods(self) -> List[SavedMod]:
-        """The saved mods Rose still has to move into LTK Manager."""
-        return saved_manifest.pending_mods(self.mods_root)
-
-    def ltk_ids(self) -> set[str]:
-        """Every LTK Manager entry Rose added for a saved mod (manifest.manifest_ltk_ids)."""
-        return saved_manifest.manifest_ltk_ids(self.mods_root)
-
-    def attach_ltk_entry(
-        self,
-        relative_path: str,
-        ltk_id: str,
-        facts: Optional[ModFacts] = None,
-        stamp: Optional[list] = None,
-    ) -> bool:
-        """Record that LTK Manager holds a saved mod as its entry *ltk_id*.
-
-        *facts* replace the entry's (None keeps those it has); *stamp* is LTK
-        Manager's archive they were read from (None: the next sync reads them
-        again from it). The mod's date is taken from Rose's copy now: once the
-        copy is gone the listing has no file to read it from. False when the
-        mod is not listed or its manifest cannot be read.
-        """
-        if not is_ltk_id(ltk_id):
-            raise ValueError(f"Not an LTK Manager library id: {ltk_id!r}")
-        fields: dict = {"ltkId": ltk_id, "missing": None, "ltkStamp": list(stamp) if stamp else None}
-        if facts is not None:
-            fields.update(facts.to_manifest())
-        with self._storage_lock:
-            mod = self.saved_mod(relative_path)
-            if mod is not None and mod.rose_copy is not None and "updatedAt" not in mod.metadata:
-                try:
-                    fields["updatedAt"] = mod.rose_copy.stat().st_mtime
-                except OSError:
-                    pass
-            attached = saved_manifest.update_saved_mod(self.mods_root, relative_path, **fields)
-            self._champion_listing_cache.clear()
-        return attached
-
-    def drop_stored_copy(self, relative_path: str) -> bool:
-        """Delete Rose's copy (archive or folder) of a saved mod LTK Manager
-        holds now. Its preview image and description stay beside the manifest,
-        under its name (a folder's own are copied out first). False when the
-        mod has no ltkId or no copy, or the copy could not be deleted."""
-        with self._storage_lock:
-            mod = self.saved_mod(relative_path)
-            if mod is None or not mod.ltk_id or mod.rose_copy is None:
-                return False
-            stored = mod.rose_copy
-            if stored.is_dir() and not is_junction(stored):
-                try:
-                    self._keep_folder_sidecars(mod)
-                except OSError as exc:
-                    log.warning(f"[MODS] Kept {stored.name}: its image or description could not be copied ({exc})")
-                    return False
-            safe_remove_entry(stored)
-            self._champion_listing_cache.clear()
-            if stored.exists() or stored.is_symlink():
-                log.warning(f"[MODS] Could not delete Rose's copy of {mod.name}: it is in use")
-                return False
-        log.info(f"[MODS] Deleted Rose's copy of {mod.name}: LTK Manager holds it")
-        return True
-
-    def _keep_folder_sidecars(self, mod: SavedMod) -> None:
-        """Copy a mod folder's preview image and description beside it, as an
-        archive keeps them: the folder is about to go."""
-        folder = mod.rose_copy
-        if not any(mod.sidecar(suffix).exists() for suffix in self.IMAGE_SIDECAR_SUFFIXES):
-            for member, suffix in _PREVIEW_IMAGES:
-                image = folder.joinpath(*member.split("/"))
-                if image.is_file():
-                    shutil.copyfile(image, mod.sidecar(suffix))
-                    break
-        description = folder / "description.txt"
-        sidecar = mod.sidecar(self.DESCRIPTION_SIDECAR_SUFFIX)
-        if description.is_file() and not sidecar.exists():
-            shutil.copyfile(description, sidecar)
 
     # -- mods stored as folders ------------------------------------------------
     def folder_mods(self) -> List[Path]:
@@ -707,9 +577,8 @@ class ModStorageService:
         skin_ids: object,
     ) -> AddedMod:
         """Add one user-selected mod archive to its champion's folder,
-        targeting *skin_ids* (_add_archive): the base-skin fix and LTK
-        Manager's repair may rewrite it next, and party mode keeps sharing
-        the hash of the file as it was picked."""
+        targeting *skin_ids* (_add_archive): party mode shares the hash of
+        the file as it was picked."""
         champion_id_int = self._to_int(champion_id)
         if champion_id_int is None or champion_id_int <= 0:
             raise ValueError(f"Invalid champion ID: {champion_id}")
@@ -724,59 +593,6 @@ class ModStorageService:
         skin = saved_manifest.stored_skin(mod_path)
         return skin.metadata if skin is not None else None
 
-    def remember_source_hashes(self, mod_path: Path) -> Optional[SavedMod]:
-        """Keep in a stored custom skin's manifest entry the hashes party mode
-        shares for it (party.discovery.custom_mods.mod_hashes), as it is now:
-        called before Rose first rewrites the mod, so a friend's copy of the
-        mod as it came still matches. Kept once recorded, and never needed for
-        a skin this Rose added: party mode shares the hash of the file picked
-        (sourceHash), which no rewrite changes.
-
-        The skin is the one the listing shows for the file: a renamed file is
-        matched to its entry by its content, which the rewrite changes, and a
-        file nobody registered gets its entry. It is returned, registered,
-        for refresh_mod_hashes after the rewrite; None when the listing shows
-        no skin there."""
-        mod_path = Path(mod_path)
-        try:
-            listed = self.saved_mod(mod_path)
-            if listed is None or listed.kind != self.CATEGORY_SKINS:
-                return None
-            if isinstance(listed.metadata.get(self.SOURCE_HASHES), dict) or listed.metadata.get(
-                    saved_manifest.SOURCE_HASH):
-                return listed
-            from party.discovery.custom_mods import mod_hashes
-
-            content, legacy = mod_hashes(mod_path)
-            if not content:
-                return listed
-            hashes = {"content": content, **({"legacy": legacy} if legacy else {})}
-            if saved_manifest.update_listed_mod(listed, keep_existing=True, **{self.SOURCE_HASHES: hashes}):
-                self._champion_listing_cache.clear()
-            return listed if listed.registered else saved_manifest.stored_skin(mod_path)
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
-            log.warning(f"[MODS] Could not record the hashes of {mod_path.name}: {exc}")
-            return None
-
-    def refresh_mod_hashes(self, mod_path: Path, listed: Optional[SavedMod] = None) -> None:
-        """Re-record a stored custom skin's archive index (indexHash) in its
-        manifest entry after Rose rewrote it: a renamed skin is found by it.
-        The content hashes an older Rose kept (folderHash, wadHashes) no
-        longer match, and go. *listed* is the skin as remember_source_hashes
-        found it before the rewrite, its entry the one written (a renamed
-        file no longer matches it by its index); without it, the entry under
-        the file's name."""
-        mod_path = Path(mod_path)
-        try:
-            listed = listed or saved_manifest.stored_skin(mod_path)
-            if listed is None:
-                return
-            saved_manifest.update_listed_mod(listed, folderHash=None, wadHashes=None,
-                                             **{saved_manifest.INDEX_HASH: archive_index_hash(mod_path)})
-            self._champion_listing_cache.clear()
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
-            log.warning(f"[MODS] Could not update the hashes of {mod_path.name}: {exc}")
-
     @staticmethod
     def _is_unsafe_mod_identity(value: object) -> bool:
         name = str(value or "").strip().replace("\\", "/")
@@ -785,9 +601,8 @@ class ModStorageService:
         return any(part in {".", ".."} for part in name.split("/"))
 
     def _delete_saved_mod(self, mod: SavedMod) -> bool:
-        """Delete a saved mod: its manifest entry (LTK Manager's entry, when
-        it holds the mod, goes at the next session start), Rose's copy, and
-        the image and description beside the manifest."""
+        """Delete a saved mod: its manifest entry, Rose's copy, and the image
+        and description beside the manifest."""
         stored = mod.rose_copy
         staged = None
         if stored is not None and _occupied(stored):
@@ -853,7 +668,7 @@ class ModStorageService:
         """Atomically add or replace a skin mod's preview image where the
         listing reads it (SavedMod.image_paths): a mod stored as a folder
         holds it (META/image.png), an archive has it beside the manifest
-        under its name, as the archive stays as LTK Manager installs it."""
+        under its name, as the archive stays as it was added."""
         champion_id_int = self._to_int(champion_id)
         if champion_id_int is None or champion_id_int <= 0:
             raise ValueError(f"Invalid champion ID: {champion_id}")
@@ -919,15 +734,11 @@ class ModStorageService:
         self,
         category: str,
         source_path: str | Path,
-        *,
-        as_picked: bool = False,
     ) -> AddedMod:
-        """Add one user-selected mod archive to a category's folder
-        (_add_archive). *as_picked*: LTK Manager takes it as it is added
-        (_write_stored_archive)."""
+        """Add one user-selected mod archive to a category's folder (_add_archive)."""
         if category not in self.MOD_CATEGORIES:
             raise ValueError(f"Unsupported mod category: {category}")
-        return self._add_archive(source_path, self.mods_root / category, as_picked=as_picked, skin=False)
+        return self._add_archive(source_path, self.mods_root / category, skin=False)
 
     def list_mods_for_skin(self, skin_id: int | str) -> List[SkinModEntry]:
         """Return mods for a skin, including champion-level target metadata."""
@@ -979,17 +790,14 @@ class ModStorageService:
         return bool(self.list_mods_for_skin(skin_id))
 
     def categories_with_mods(self) -> List[str]:
-        """Root categories holding at least one saved mod, in menu order (a
-        missing one counts: it is listed so it can be deleted)."""
+        """Root categories holding at least one saved mod, in menu order."""
         kinds = {mod.kind for mod in self.saved_mods()}
         return [category for category in self.ROOT_CATEGORIES if category in kinds]
 
     def list_mods_for_category(self, category: str) -> List[dict]:
         """The mods saved in a category, as its manifest lists them (no mod
         file is opened): id and path (the mod's identity), name, displayName,
-        updatedAt, description, where the mod is (its source's plugin_fields:
-        ltkId, missing, pending) and facts (ModFacts.to_manifest(), None when
-        unknown)."""
+        updatedAt, description and missing (its source's plugin_fields)."""
         if category not in self.MOD_CATEGORIES:
             return []
         with self._storage_lock:
@@ -1002,7 +810,6 @@ class ModStorageService:
                     "updatedAt": mod.updated_at,
                     "description": self._read_mod_description(mod),
                     **mod.source.plugin_fields(),
-                    "facts": mod.facts.to_manifest() if mod.facts else None,
                 }
                 for mod in saved_manifest.iter_saved_mods(self.mods_root, category)
             ]
@@ -1016,8 +823,8 @@ class ModStorageService:
 
     @classmethod
     def _read_mod_description(cls, mod: SavedMod) -> Optional[str]:
-        """A saved mod's description: a pending mod stored as a folder holds
-        it, any other has it beside the manifest, under its name
+        """A saved mod's description: a mod stored as a folder holds it, an
+        archive has it beside the manifest, under its name
         (SavedMod.own_folder)."""
         folder = mod.own_folder
         if folder is not None:

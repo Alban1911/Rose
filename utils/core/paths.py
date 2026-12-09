@@ -310,7 +310,7 @@ def get_state_dir() -> Path:
 
 def get_injection_dir() -> Path:
     """
-    Get the injection directory path for mods and overlays.
+    Get the injection directory path (the mods an injection applies).
     Creates the directory if it doesn't exist.
     """
     injection_dir = get_user_data_dir() / "injection"

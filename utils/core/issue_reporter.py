@@ -30,47 +30,21 @@ _LAST: Dict[str, float] = {}  # naive dedupe: key -> last timestamp
 # resource failures that commonly confuse users. Everything else should go to
 # the normal logs.
 _ALLOWED_CODES = {
-    'AUTO_RESUME_TRIGGERED',  # Suggest increasing Monitor Auto-Resume Timeout
     'BASE_SKIN_FORCE_SLOW',   # Suggest increasing Injection Threshold
     'BASE_SKIN_VERIFY_FAILED',  # Base skin verification mismatch (often causes skin not to show)
     'GAME_FILES_NEED_REPAIR',  # The game's files could not be restored after a game: repair League
     'INJECTION_FILES_LOCKED',  # A game file was held by another program (antivirus) when the skin was written
     'INJECTION_GAME_RUNNING',  # The game had started before the skin was written
-    'CUSTOM_SKIN_OUTDATED',   # A custom skin LTK Manager holds was fixed by an older Rose: add it again
-    'LEAGUE_ELEVATED',        # The League client runs as administrator: LTK Manager's patcher can't reach it
-    'LAUNCHER_ELEVATED',      # Rose's ltk_launcher.exe is set to run as administrator and Rose could not undo it
-    'LOW_DISK_SPACE',         # Injection could not install a mod with the available disk space
-    'LTF_MISSING',            # Rose's LTF bridge files (ltk_launcher.exe + LeagueToolFlop.dll) are missing
-    'LTK_MANAGER_MISSING',    # LTK Manager, which Rose drives through the bridge, is not installed
-    'LTF_FAILED',             # The LTF session (bridge or LTK patcher) reported an error
-    'LTK_HEAVY_BUILTINS',     # LTK Manager's built-in mods put every champion's archive into the overlay
-    'LTK_SLOW_MOD_CHECK',     # LTK Manager's automatic mod check took minutes while the game loaded
-    'LTK_ELEVATED',           # LTK Manager's own programs are set to run as administrator (error 740)
-    'LTF_IMPORT_FAILED',      # A mod could not be imported into LTK Manager's library
     'PENGU_ACTIVATION_FAILED',  # Pengu Loader could not be activated: Rose is missing from the client
     'PENGU_INJECTION_FAILED',   # Pengu Loader was activated, but its DLL is not in the League client
-    'WINDOWS_ADMIN_SHELL',    # Windows runs every program as administrator: LTK Manager refuses to patch
 }
 
 # Reports about how the PC is set up, which Rose checks again as it starts
-# (Pengu Loader's activation, the Windows account) or as League connects: an
-# earlier session's copy would only repeat or contradict this session's
+# (Pengu Loader's activation): an earlier session's copy would only repeat or
+# contradict this session's
 _SETUP_CODES = {
-    'LEAGUE_ELEVATED',
     'PENGU_ACTIVATION_FAILED',
     'PENGU_INJECTION_FAILED',
-    'WINDOWS_ADMIN_SHELL',
-}
-
-# Setup reports Rose only checks again as LTK Manager starts (a champion
-# select, a mod added): an earlier session's copy is kept, and counts as this
-# session's, until that check removes it (resolve_issue) or reports it again.
-# Dropped at Rose's start, the problem went unseen until a game's injection failed
-_UNTIL_RECHECKED = {
-    'LAUNCHER_ELEVATED',
-    'LTF_MISSING',
-    'LTK_ELEVATED',
-    'LTK_MANAGER_MISSING',
 }
 
 # An earlier session's other reports stay this long
@@ -84,7 +58,7 @@ SESSION_START = time.time()
 # (a daylight saving change, a clock set right after a boot)
 SESSION_ID = secrets.token_hex(4)
 
-# "2026-11-08 14:02:31 [LTF_FAILED] #3f9a0c21": time, code and session. Reports
+# "2026-11-08 14:02:31 [INJECTION_GAME_RUNNING] #3f9a0c21": time, code and session. Reports
 # from before the session was stamped hold no "#..."; older ones hold
 # "Nov 08 14:02" (no year, no code)
 _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -130,10 +104,8 @@ def parse_stamp(stamp: str, now: Optional[float] = None) -> Stamp:
 
 
 def in_this_session(stamp: Stamp) -> bool:
-    """Whether a report (parse_stamp) is this session's: written by this run of
-    Rose, or a setup problem LTK Manager's next start is still to check again
-    (_UNTIL_RECHECKED), which is the PC's until then."""
-    return stamp.session == SESSION_ID or stamp.code in _UNTIL_RECHECKED
+    """Whether a report (parse_stamp) is this session's: written by this run of Rose."""
+    return stamp.session == SESSION_ID
 
 
 def start_session() -> None:
@@ -147,8 +119,6 @@ def start_session() -> None:
 
     def stale(line: str, fix: str) -> bool:
         stamp = parse_stamp(line.split(" | ", 1)[0], SESSION_START)
-        if stamp.code in _UNTIL_RECHECKED:
-            return False
         return stamp.code in _SETUP_CODES or (stamp.when is not None and stamp.when < cutoff)
 
     remove_issues(stale)
@@ -201,12 +171,8 @@ def report_issue(
             return
         _LAST[key] = now
 
-        # One report of a setup problem kept across sessions: this one replaces it
-        if code in _UNTIL_RECHECKED:
-            resolve_issue(code)
-
         # Novice-friendly formatting:
-        #   2026-12-15 00:39:12 [LTF_FAILED] #3f9a0c21 | Something happened...
+        #   2026-12-15 00:39:12 [INJECTION_GAME_RUNNING] #3f9a0c21 | Something happened...
         #   Fix: Do this...
         stamp = f"{time.strftime(_STAMP_FORMAT, time.localtime(now))} [{code}] #{SESSION_ID}"
         lines = [f"{stamp} | {message}".rstrip()]

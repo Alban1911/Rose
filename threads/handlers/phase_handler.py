@@ -42,10 +42,6 @@ class PhaseHandler:
         self.skin_scraper = skin_scraper
         self.swiftplay_handler = swiftplay_handler
     
-    @staticmethod
-    def _sync_saved_mods_for_listing() -> None:
-        """No-op: saved mods are no longer synced against an external library."""
-
     def handle_phase_change(self, phase: str, previous_phase: str):
         from threads.handlers.champ_select_reset import note_phase_for_reset
         note_phase_for_reset(self.state, phase)
@@ -55,7 +51,7 @@ class PhaseHandler:
             # dodge straight back into the queue) goes back now. Nothing is
             # applied before champion select, Swiftplay included
             if self.injection_manager:
-                self.injection_manager.kill_all_runoverlay_processes()
+                self.injection_manager.restore_game_files()
             if self.state.is_swiftplay_mode:
                 log.info("[phase] Matchmaking phase detected in Swiftplay mode - triggering injection")
                 if self.swiftplay_handler:
@@ -64,8 +60,6 @@ class PhaseHandler:
                         self.swiftplay_handler.trigger_swiftplay_injection()
         
         elif phase == "ChampSelect":
-            self._sync_saved_mods_for_listing()
-
             # Swiftplay/Quickplay queue ID fallback - handles race condition where game_mode_detector
             # hasn't set is_swiftplay_mode yet when we enter ChampSelect
             if not self.state.is_swiftplay_mode and self.state.current_queue_id in SWIFTPLAY_QUEUE_IDS:
@@ -79,16 +73,16 @@ class PhaseHandler:
             log.debug(f"[phase] ChampSelect detected - is_swiftplay_mode={self.state.is_swiftplay_mode}, extracted_mods={len(self.state.swiftplay_extracted_mods)}")
             if self.state.is_swiftplay_mode:
                 # Fallback: if Matchmaking phase was missed by the poller, extraction
-                # never happened.  Trigger it now before attempting the overlay.
+                # never happened.  Trigger it now before attempting the injection.
                 # Guard: skip if extraction already happened (_injection_triggered)
-                # or if the overlay is already running (WS handler got there first).
+                # or if the injection is already running (WS handler got there first).
                 if not self.state.swiftplay_extracted_mods and self.swiftplay_handler:
                     already_handled = (
                         self.swiftplay_handler._injection_triggered
-                        or self.swiftplay_handler._overlay_lock.locked()
+                        or self.swiftplay_handler._apply_lock.locked()
                     )
                     if already_handled:
-                        log.debug("[phase] ChampSelect in Swiftplay mode - extraction/overlay already handled, skipping")
+                        log.debug("[phase] ChampSelect in Swiftplay mode - extraction/injection already handled, skipping")
                     elif self.state.swiftplay_skin_tracking:
                         log.info("[phase] ChampSelect in Swiftplay mode - Matchmaking phase missed, triggering late injection")
                         self.swiftplay_handler.trigger_swiftplay_injection()
@@ -96,21 +90,21 @@ class PhaseHandler:
                         log.warning("[phase] ChampSelect in Swiftplay mode - no tracked skins available for injection")
 
                 if self.state.swiftplay_extracted_mods:
-                    log.info("[phase] ChampSelect in Swiftplay mode - running overlay injection")
-                    # Also ensure UI is initialized for Swiftplay mode (needed for overlay detection)
+                    log.info("[phase] ChampSelect in Swiftplay mode - running the injection")
+                    # Also ensure UI is initialized for Swiftplay mode
                     try:
                         from ui.core.user_interface import get_user_interface
                         user_interface = get_user_interface(self.state, self.skin_scraper)
                         if not user_interface.is_ui_initialized() and not user_interface._pending_ui_initialization:
-                            log.info("[phase] ChampSelect in Swiftplay mode - requesting UI initialization for overlay detection")
+                            log.info("[phase] ChampSelect in Swiftplay mode - requesting UI initialization")
                             user_interface.request_ui_initialization()
                     except Exception as e:
                         log.warning(f"[phase] Failed to request UI initialization in Swiftplay ChampSelect: {e}")
                     if self.swiftplay_handler:
-                        self.swiftplay_handler.run_swiftplay_overlay()
+                        self.swiftplay_handler.run_swiftplay_injection()
                 else:
-                    if self.swiftplay_handler and self.swiftplay_handler._overlay_lock.locked():
-                        log.debug("[phase] ChampSelect in Swiftplay mode - overlay already running from WS handler")
+                    if self.swiftplay_handler and self.swiftplay_handler._apply_lock.locked():
+                        log.debug("[phase] ChampSelect in Swiftplay mode - injection already running from WS handler")
                     else:
                         log.warning("[phase] ChampSelect in Swiftplay mode - no mods to inject")
             else:
@@ -130,9 +124,9 @@ class PhaseHandler:
         
         elif phase == "GameStart":
             if self.state.is_swiftplay_mode and self.state.swiftplay_extracted_mods:
-                log.info("[phase] GameStart fallback - overlay not yet injected, triggering now")
+                log.info("[phase] GameStart fallback - not yet injected, triggering now")
                 if self.swiftplay_handler:
-                    self.swiftplay_handler.run_swiftplay_overlay()
+                    self.swiftplay_handler.run_swiftplay_injection()
             log_action(log, "GameStart detected - UI will be destroyed after injection", "🚀")
         
         elif phase == "InProgress":
@@ -174,17 +168,17 @@ class PhaseHandler:
     
     def _handle_in_progress(self):
         """Handle InProgress phase"""
-        # If Swiftplay overlay is still running, wait for it to finish before
-        # destroying the UI — otherwise the overlay build may be interrupted.
+        # If the Swiftplay injection is still running, wait for it to finish before
+        # destroying the UI — otherwise the injection may be interrupted.
         if self.state.is_swiftplay_mode and self.swiftplay_handler:
-            overlay_lock = self.swiftplay_handler._overlay_lock
-            if overlay_lock.locked():
-                log.info("[phase] InProgress - waiting for Swiftplay overlay to finish before UI destruction")
-            # Acquire and immediately release — just waits for any in-flight overlay
-            if overlay_lock.acquire(timeout=30):
-                overlay_lock.release()
+            apply_lock = self.swiftplay_handler._apply_lock
+            if apply_lock.locked():
+                log.info("[phase] InProgress - waiting for the Swiftplay injection to finish before UI destruction")
+            # Acquire and immediately release — just waits for any in-flight injection
+            if apply_lock.acquire(timeout=30):
+                apply_lock.release()
             else:
-                log.warning("[phase] InProgress - timed out waiting for overlay lock after 30s, proceeding anyway")
+                log.warning("[phase] InProgress - timed out waiting for the Swiftplay injection after 30s, proceeding anyway")
 
         try:
             from ui.core.user_interface import get_user_interface
@@ -215,10 +209,10 @@ class PhaseHandler:
 
         if self.injection_manager:
             try:
-                self.injection_manager.stop_overlay_process()
-                log_action(log, "Stopped overlay process for EndOfGame", "🛑")
+                self.injection_manager.stop_injection()
+                log_action(log, "Stopped the injection for EndOfGame", "🛑")
             except Exception as e:
-                log.warning(f"[phase] Failed to stop overlay process: {e}")
+                log.warning(f"[phase] Failed to stop the injection: {e}")
 
         # Clean up Swiftplay state after game ends to prevent stale data
         if self.state.is_swiftplay_mode and self.swiftplay_handler:

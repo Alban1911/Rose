@@ -4,7 +4,7 @@
 Mod Package (.modpkg) Reader
 Reads LeagueToolkit's .modpkg format (format version 1, specified in
 docs/design/modpkg.md of LeagueToolkit/league-mod) and unpacks it into the mod
-folder layout Rose packs into a .fantome for LTK Manager:
+folder layout Rose packs into a .fantome:
 
     META/info.json                         written from the package metadata
     META/image.webp                        the package thumbnail, if any

@@ -11,7 +11,7 @@ from pengu.communication.message_handler import MessageHandler
 
 
 class PendingModpkgDeleteTests(unittest.TestCase):
-    """A .modpkg LTK Manager has not taken yet keeps its extension in its identity."""
+    """A stored .modpkg keeps its extension in its identity."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -22,7 +22,7 @@ class PendingModpkgDeleteTests(unittest.TestCase):
             archive = root / category / "Rift.modpkg"
             archive.parent.mkdir(parents=True, exist_ok=True)
             archive.write_bytes(b"not checked by the listing")
-            saved_manifest.add_saved_mod(root, archive, facts=None)
+            saved_manifest.add_saved_mod(root, archive)
 
         self.handler = MessageHandler.__new__(MessageHandler)
         self.handler.mod_storage = self.storage
