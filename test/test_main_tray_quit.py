@@ -27,7 +27,6 @@ class TrayQuitWhileStartingTests(unittest.TestCase):
                 patch.object(rose_main, "AppStatus"), \
                 patch.object(rose_main, "remove_unpacked_leftovers"), \
                 patch.object(rose_main, "convert_stored_mods", convert), \
-                patch.object(rose_main, "start_saved_mods_sync"), \
                 patch.object(rose_main, "initialize_core_components",
                              return_value=(MagicMock(), MagicMock(), state, injection_manager)), \
                 patch.object(rose_main, "create_lcu_disconnection_handler"), \

@@ -55,7 +55,7 @@ class ClassicInjectionTests(unittest.TestCase):
         self.injector.game_dir, self.injector.mods_dir = root / 'game', root / 'mods'
         self.injector.last_injection_timing = None
 
-        run_overlay = patch.object(SkinInjector, '_mk_run_overlay', return_value=0)
+        run_overlay = patch.object(SkinInjector, '_apply', return_value=0)
         self.run_overlay = run_overlay.start()
         self.addCleanup(run_overlay.stop)
         reporter = patch.object(injector_module, 'report_issue')

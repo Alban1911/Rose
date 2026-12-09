@@ -890,8 +890,6 @@ class PartyOnlyInjectionTests(unittest.TestCase):
             callback = manager.injector.inject_extra_mods.call_args.args[0]
             self.assertEqual(callback(manager.injector), ["party_2"])
             prepare.assert_called_once()
-        manager.start_patcher_in_background.assert_called_once()
-        manager.discard_early_patcher.assert_called_once()
 
     def test_nothing_happens_without_party(self):
         manager = self.make_manager(None)

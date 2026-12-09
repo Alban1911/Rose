@@ -21,7 +21,7 @@ from utils.core.safe_extract import UnsafePathError, safe_extractall
 updater_log = get_named_logger("updater", prefix="log_updater")
 
 PENGU_PLUGIN_DIRS = (Path("Pengu Loader/plugins"), Path("_internal/Pengu Loader/plugins"))
-PERSISTENT_FILENAMES = {"config.ini", "hashes.game.txt", "rose.cfg"}
+PERSISTENT_FILENAMES = {"config.ini", "rose.cfg"}
 WORKSPACE_MARKER = ".rose-update-workspace"
 WORKSPACE_VERSION = b"rose-update-v1"
 RECOVERY_COMMAND = r"""@echo off

@@ -78,17 +78,6 @@ def build_pengu_loader():
     return True
 
 
-def build_ltf():
-    """Build the LTF bridge (ltk_launcher.exe + LeagueToolFlop.dll)."""
-    script = ROOT / "scripts" / "build_ltf.py"
-    result = subprocess.run([sys.executable, str(script)], check=False, cwd=ROOT)
-    if result.returncode != 0:
-        print(f"[ERROR] LTF bridge build failed with exit code {result.returncode}")
-        return False
-
-    return True
-
-
 def check_relay_config():
     """Refuse to build without the gitignored party relay config (party mode would ship broken)."""
     config = ROOT / "party" / "network" / "relay_config.py"
@@ -153,9 +142,6 @@ def main():
     if "--skip-pengu-loader" not in sys.argv[1:] and not build_pengu_loader():
         sys.exit(1)
 
-    if not build_ltf():
-        sys.exit(1)
-    
     if not build_with_pyinstaller():
         sys.exit(1)
     

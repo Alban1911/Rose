@@ -128,8 +128,7 @@ class CredentialsTests(unittest.TestCase):
             client = process(denied=True)
             with running(client) as snapshot, patch.dict(lockfile.os.environ, {'LCU_LOCKFILE': ''}), \
                     patch.object(lockfile, 'get_config_option', return_value=folder), \
-                    patch.object(Path, 'is_file', lambda candidate: candidate == path), \
-                    patch.object(LCUConnection, '_check_client_elevation'):
+                    patch.object(Path, 'is_file', lambda candidate: candidate == path):
                 connection = LCUConnection()
 
             self.assertEqual(connection.websocket_credentials(), (23456, 'file-token'))
@@ -144,8 +143,7 @@ class CredentialsTests(unittest.TestCase):
             client = process()
             with running(client) as snapshot, patch.dict(lockfile.os.environ, {'LCU_LOCKFILE': ''}), \
                     patch.object(lockfile, 'get_config_option', return_value=folder), \
-                    patch.object(Path, 'is_file', lambda candidate: candidate == path), \
-                    patch.object(LCUConnection, '_check_client_elevation'):
+                    patch.object(Path, 'is_file', lambda candidate: candidate == path):
                 connection = LCUConnection()
                 snapshot.assert_called_once_with()
                 self.assertEqual(connection.lf_path, str(path))
@@ -182,8 +180,7 @@ class CredentialsTests(unittest.TestCase):
                         patch.dict(lockfile.os.environ, {'LCU_LOCKFILE': ''}), \
                         patch.object(lockfile, 'get_config_option', return_value=str(saved_dir)), \
                         patch.object(lockfile, 'Path', side_effect=map_common_path), \
-                        patch.object(Path, 'is_file', lambda path: path in (stale, active)), \
-                        patch.object(LCUConnection, '_check_client_elevation'):
+                        patch.object(Path, 'is_file', lambda path: path in (stale, active)):
                     connection = LCUConnection()
                     self.assertEqual(connection.lf_path, str(active))
                     self.assertEqual(connection.port, 12345)
@@ -233,13 +230,11 @@ class ConnectionTests(unittest.TestCase):
     def test_forced_refresh_with_same_credentials_keeps_connection(self):
         connection = LCUConnection()
         session = connection.session
-        with patch('lcu.core.lcu_connection.log_section') as log_section, \
-             patch.object(LCUConnection, '_check_client_elevation') as elevation:
+        with patch('lcu.core.lcu_connection.log_section') as log_section:
             connection.refresh_if_needed(force=True)
         self.proc.assert_called()
         self.assertIs(connection.session, session)
         log_section.assert_not_called()
-        elevation.assert_not_called()
 
     def test_restart_rotates_credentials(self):
         connection = LCUConnection()
@@ -338,85 +333,6 @@ class ExternalPenguTests(unittest.TestCase):
                     plugin.mkdir(parents=True)
                     (plugin / 'index.js').touch()
                 self.assertEqual(pengu_loader._external_pengu_with_rose_plugins(), directory)
-
-
-class OverlayLifetimeTests(unittest.TestCase):
-    """The LTK patcher serves the overlay until the game itself exits, even when
-    the client (and so the phase) goes away mid-match as on CN/WeGame."""
-
-    def setUp(self):
-        from injection.overlay import ltf_report, overlay_manager
-        from injection.overlay.ltf_session import LtfSession
-        from injection.overlay.overlay_manager import OverlayManager
-        self.module = overlay_manager
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
-        self.manager = OverlayManager(root / 'tools', root / 'mods', root / 'game')
-        self.bridge = SimpleNamespace(
-            is_alive=True,
-            stop_patcher=Mock(return_value={'ok': True}),
-            kill=Mock(return_value={'ok': True}),
-            uninstall=Mock(return_value={'ok': True}),
-            patcher_status=Mock(return_value={'ok': True, 'response': {
-                'ok': True,
-                'value': {'running': True, 'phase': 'patching', 'session': {}, 'changesAfterGame': False},
-            }}),
-            alive=lambda: self.bridge.is_alive,
-        )
-        self.session = self.manager._new_session(LtfSession(self.bridge, rose_started_manager=False))
-        self.enterContext(patch.object(overlay_manager.time, 'sleep'))
-        self.enterContext(patch.object(overlay_manager, 'PATCHER_STATUS_POLL_TICKS', 1))
-        self.report = self.enterContext(patch.object(overlay_manager, 'report_issue'))
-        self.enterContext(patch.object(ltf_report, 'report_issue', self.report))
-
-    def game(self, timeouts=0, on_wait=None):
-        """A game process that exits after `timeouts` one-second waits."""
-        remaining = [timeouts]
-
-        def wait(timeout=None):
-            if on_wait:
-                on_wait()
-            if remaining[0]:
-                remaining[0] -= 1
-                raise self.module.psutil.TimeoutExpired(timeout)
-        return SimpleNamespace(wait=Mock(side_effect=wait))
-
-    def run_patcher(self, stop_callback, game=None):
-        with patch.object(self.manager, '_running_game', return_value=game):
-            return self.manager._run_session(self.session, stop_callback)
-
-    def test_client_gone_keeps_patcher_until_the_game_exits(self):
-        game = self.game(timeouts=2)
-        self.assertEqual(self.run_patcher(lambda: True, game=game), 0)
-        self.assertEqual(game.wait.call_count, 3)
-        self.bridge.stop_patcher.assert_called_once()
-
-    def test_game_over_stops_patcher(self):
-        self.assertEqual(self.run_patcher(lambda: True, game=None), 0)
-        self.bridge.stop_patcher.assert_called_once()
-        self.report.assert_not_called()
-
-    def test_reconnect_after_the_game_exits_keeps_patcher(self):
-        phases = iter([True, False, True])
-        running = iter([self.game(), None])
-        with patch.object(self.manager, '_running_game', side_effect=lambda: next(running)):
-            self.assertEqual(self.manager._run_session(self.session, lambda: next(phases)), 0)
-        self.bridge.stop_patcher.assert_called_once()
-
-    def test_patcher_dying_while_waiting_is_still_reported(self):
-        game = self.game(timeouts=5, on_wait=lambda: setattr(self.bridge, 'is_alive', False))
-        self.assertEqual(self.run_patcher(lambda: True, game=game), 1)
-        self.report.assert_called_once()
-
-    def test_game_detection_accepts_both_names(self):
-        for name in config.GAME_EXECUTABLE_NAMES:
-            proc = SimpleNamespace(pid=42, name=Mock(return_value=name))
-            with self.subTest(name=name), \
-                    patch.object(self.module, 'running_processes', return_value=[(42, name)]), \
-                    patch.object(self.module.psutil, 'Process', return_value=proc) as opened:
-                self.assertIs(self.manager._running_game(), proc)
-                opened.assert_called_once_with(42)
 
 
 class LoaderFallbackTests(unittest.TestCase):

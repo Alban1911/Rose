@@ -344,14 +344,6 @@ def get_app_dir() -> Path:
         return Path(__file__).parent.parent.parent
 
 
-def get_tools_dir() -> Path:
-    """Where Rose's injection tools are (ltk_launcher.exe, LeagueToolFlop.dll):
-    inside the bundle of a built Rose, beside the sources otherwise."""
-    if getattr(sys, 'frozen', False):
-        return Path(sys._MEIPASS) / "injection" / "tools"
-    return get_app_dir() / "injection" / "tools"
-
-
 def get_assets_dir() -> Path:
     """
     Get the base assets directory.

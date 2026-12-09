@@ -44,10 +44,7 @@ class PhaseHandler:
     
     @staticmethod
     def _sync_saved_mods_for_listing() -> None:
-        """Champion select lists the saved mods: sync them, so those LTK
-        Manager lost since show as missing."""
-        from injection.mods.ltk_sync import start_saved_mods_sync
-        start_saved_mods_sync(only_if_changed=True)
+        """No-op: saved mods are no longer synced against an external library."""
 
     def handle_phase_change(self, phase: str, previous_phase: str):
         from threads.handlers.champ_select_reset import note_phase_for_reset

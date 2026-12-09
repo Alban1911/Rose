@@ -16,9 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist" / "Rose"
 OUTPUT_DIR = ROOT / "installer"
-# Downloaded by the launcher from the release on its own (see update_sequence),
-# and left out of the installer too
-EXCLUDED_NAMES = {"hashes.game.txt"}
+EXCLUDED_NAMES: set[str] = set()
 
 
 def app_version() -> str:

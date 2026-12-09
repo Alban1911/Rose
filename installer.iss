@@ -54,8 +54,7 @@ Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescrip
 
 [Files]
 ; Main application files
-; hashes.game.txt is user-managed and must be preserved across installations.
-Source: "dist\Rose\*"; DestDir: "{app}"; Excludes: "injection\tools\hashes.game.txt"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\Rose\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [Icons]
@@ -77,8 +76,9 @@ Filename: "{app}\_internal\Pengu Loader\Pengu Loader.exe"; Parameters: "--uninst
 Type: filesandordirs; Name: "{app}\_internal"
 ; Inno tracks installed files. A shared install root can leave untracked files
 ; in these folders, so remove the directories only when empty.
-Type: dirifempty; Name: "{app}\injection\overlay"
 Type: dirifempty; Name: "{app}\injection\mods"
+; Left by Rose 1.5.10 and older (the old injection's staging), never written now
+Type: dirifempty; Name: "{app}\injection\overlay"
 ; %LOCALAPPDATA%\Rose is not listed here: whether it survives is a checkbox on
 ; the uninstaller page, see _KeepUserData() in [Code] ([UninstallDelete] checks
 ; run at install time, not when the user answers)
@@ -542,28 +542,12 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
     _CleanupStartupRegistry();
     _RemoveRoseAutostartTask();
     _CleanupLegacyUninstallEntry();
-    { Only Rose's data names the mods Rose added to LTK Manager's library:
-      remove them while Rose is still here to do it. Kept data keeps them.
-      Not in [UninstallRun], whose Check: is evaluated at install time. }
-    if not _KeepUserData then
-    begin
-      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--remove-ltk-mods', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      if (ResultCode <> 0) and not UninstallSilent then
-        MsgBox(
-          '{#MyAppName} could not finish cleaning up LTK Manager.'#13#10 +
-          'Some of your LTK Manager mods may still be turned off: turn them back on in LTK Manager.',
-          mbInformation,
-          MB_OK
-        );
-    end;
   end;
 
   if CurUninstallStep = usPostUninstall then

@@ -88,29 +88,3 @@ class UpdateDownloader:
             status_callback(f"Download failed: {exc}")
             updater_log.error(f"Update download failed: {exc}")
             return False
-    
-    def download_hash_file(
-        self,
-        download_url: str,
-        target_path: Path,
-        status_callback: Callable[[str], None],
-    ) -> bool:
-        """Download hash file from release assets
-        
-        Args:
-            download_url: URL to download from
-            target_path: Path to save the hash file
-            status_callback: Callback for status updates
-            
-        Returns:
-            True if successful, False otherwise
-        """
-        try:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            self._download(download_url, target_path, 30)
-            return True
-        except Exception as exc:  # noqa: BLE001
-            status_callback(f"Warning: failed to download hash file: {exc}")
-            updater_log.warning(f"Hash file download failed: {exc}")
-            return False
-

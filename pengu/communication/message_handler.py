@@ -18,7 +18,6 @@ import sys
 import threading
 import time
 from datetime import datetime
-from functools import partial
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple, Optional, Sequence, TypedDict
 from urllib.parse import quote
@@ -26,9 +25,6 @@ from urllib.parse import quote
 from config import get_config_float, get_config_option, set_config_option
 from injection.mods.mod_source import LtkEntry, ModSource
 from injection.mods.storage import ModStorageService
-from injection.overlay.ltf_report import has_ltf_logs_hint, ltk_failure_cause
-from injection.baseskin.library import stored_skin_rewrite
-from injection.overlay.ltk_library import LtkLibrary
 from utils.core.paths import get_user_data_dir, get_asset_path, open_folder_in_explorer
 from utils.core import issue_reporter
 from utils.core.issue_reporter import clear_issues, in_this_session, parse_stamp, read_issues_tail, remove_issues
@@ -1033,41 +1029,6 @@ class MessageHandler:
                         'text': 'Low Disk Space -> free up space',
                     }
 
-                # Category: LTF session (Rose's bridge driving LTK Manager).
-                # The overlay manager's import messages and hints are the
-                # markers: a mod name or an error text names nothing reliable
-                is_import_failure = (
-                    ml.startswith('injection failed: could not install') or 'no mods could be installed' in ml
-                )
-                is_ltf_report = (
-                    is_import_failure
-                    or has_ltf_logs_hint(fl)
-                    or 'ltf' in ml or 'ltk patcher' in ml or 'ltk manager' in ml
-                )
-                if is_ltf_report:
-                    if 'bridge files are missing' in ml:
-                        return {'code': 'LTF_MISSING', 'text': 'LTF bridge files missing -> reinstall Rose'}
-                    if 'ltk manager is not installed' in ml:
-                        return {'code': 'LTK_MANAGER_MISSING', 'text': 'LTK Manager missing -> install it'}
-                    detail = msg.split('Injection failed:', 1)[-1].strip()
-                    # An install that failed because LTK Manager's browser did not
-                    # answer is not an import problem (older reports name it so)
-                    if is_import_failure and ltk_failure_cause(detail) != 'cdp':
-                        return {
-                            'code': 'LTF_IMPORT_FAILED',
-                            'text': 'Mod import failed',
-                            'detail': detail,
-                            'cause': 'import',
-                        }
-                    return {
-                        'code': 'LTF_FAILED',
-                        'text': 'LTK patcher error',
-                        'detail': detail,
-                        # Picks the panel's hint: what to do depends on why
-                        # the session failed
-                        'cause': ltk_failure_cause(detail),
-                    }
-
                 # Fallback: keep it short
                 short = msg.strip()
                 if len(short) > 60:
@@ -1381,17 +1342,8 @@ class MessageHandler:
         return requested in {relative_value, name_value}
 
     def _warn_if_outdated(self, selected_mod) -> None:
-        """Tell the player in Troubleshooting to add the picked custom skin
-        again when it is still as an older Rose fixed it, or this Rose could
-        not fix it (injection.baseskin.library.needs_reinstall). The skin
-        stays picked: the injection still tries it. Never raises."""
-        try:
-            from injection.baseskin.library import needs_reinstall, report_outdated
-
-            if needs_reinstall(self.mod_storage.mods_root, selected_mod.path):
-                report_outdated(selected_mod.display_name or selected_mod.mod_name)
-        except Exception as e:  # noqa: BLE001 - a warning must never fail the pick
-            log.debug(f"[SkinMonitor] Could not check whether {selected_mod.mod_name} is up to date: {e}")
+        """No-op: there is no base-skin rewrite to go stale anymore, so a
+        picked custom skin never needs re-adding on that account."""
 
     def _send_custom_mod_selection_result(
         self,
@@ -2787,160 +2739,6 @@ class MessageHandler:
                 self.websocket_server.broadcast(message), self.websocket_server.loop
             )
     
-    # Client phases where LTK Manager belongs to the game's injection, or is about to: a queue
-    # or a match found leads to champion select, whose countdown stages the game's mods
-    _MOD_CHECK_BUSY_PHASES = frozenset({
-        "Matchmaking", "ReadyCheck", "ChampSelect", "FINALIZATION", "GameStart", "InProgress", "Reconnect",
-    })
-    # Client phases where an added skin is not matched to the base skin (injection.baseskin):
-    # the fix rewrites the whole mod, which neither the countdown's staging nor a running game
-    # should share the disk with. Rose does not fix it later: picked, it asks to be added again
-    _BASE_SKIN_WAIT_PHASES = frozenset({"FINALIZATION", "GameStart", "InProgress", "Reconnect"})
-
-    def _fix_base_skin(self, imported: list[dict], game_dir) -> None:
-        """Make each just-imported skin match the base skin's identity (its
-        sound banks, bank units and bank paths, rebuilt SKN/SKL and championSkinName: see
-        injection.baseskin) so LTK Manager does not take it for a skinhack,
-        writing the mod again only when it did not. A mod written again gets
-        "baseSkin" ({"fixes": how many}). This needs the game's files, not
-        LTK Manager, so it also runs during champion select. A mod it cannot
-        read is left as it was added."""
-        if game_dir is None or not imported:
-            return
-        for item in imported:
-            name = item.get("modName") or item.get("fileName") or ""
-            try:
-                from injection.baseskin.library import describe, fix_stored_mod
-
-                storage = getattr(self, "mod_storage", None)
-                result = fix_stored_mod(storage, Path(item["path"]), Path(game_dir))
-            except Exception as e:  # noqa: BLE001 - a fix must never fail the import
-                log.warning(f"[BASESKIN] Could not check {name} against the base skin: {e}")
-                continue
-            if not result.changed:
-                log.info(f"[BASESKIN] {name} already matches the base skin")
-                continue
-            item["baseSkin"] = {"fixes": result.fixes}
-            log.info(f"[BASESKIN] Fixed {name} so LTK Manager does not take it for a skinhack: {describe(result)}")
-            for note in result.findings.notes:
-                log.debug(f"[BASESKIN] {name}: {note}")
-
-    def _ltk_takes_added_mods(self) -> bool:
-        """Whether LTK Manager is to check the mods added now, and keep a
-        category's in its library (_check_imported_mods): the injection
-        knows the game folder, and no game wants LTK Manager. Such a mod is
-        stored as it was picked (ModStorageService._write_stored_archive)."""
-        overlay = getattr(getattr(getattr(self, "injection_manager", None), "injector", None), "overlay_manager", None)
-        return overlay is not None and getattr(overlay, "game_dir", None) is not None and not self._ltk_wanted_by_game()
-
-    def _keep_mods_left_in_rose(self, imported: list[dict]) -> None:
-        """Copy into Rose each category mod added as it was picked that LTK
-        Manager did not take (it was busy, missing, or could not check it):
-        it stays in Rose, imported for each game, and its file is still the
-        one the user picked (ModStorageService.keep_own_copy)."""
-        for item in imported:
-            if item.get("savedAlready"):
-                continue
-            try:
-                saved = self.mod_storage.saved_mod(item["relativePath"])
-                if saved is not None and saved.pending:
-                    self.mod_storage.keep_own_copy(item["relativePath"])
-            except Exception as e:  # noqa: BLE001 - the mod is added; it works as it is
-                log.warning(f"[MODS] Could not copy {item.get('modName')} into Rose: {e}")
-
-    def _ltk_wanted_by_game(self) -> bool:
-        """Whether LTK Manager is, or is about to be, the game's: the client
-        queues, found a match, is in champion select or a game, or an
-        injection runs."""
-        phase = getattr(getattr(self, "shared_state", None), "phase", None)
-        injection_manager = getattr(self, "injection_manager", None)
-        return phase in self._MOD_CHECK_BUSY_PHASES or bool(getattr(injection_manager, "_injection_in_progress", False))
-
-    def _check_imported_mods(self, imported: list[dict], errors: list[dict], remove, skins: bool = False) -> list[dict]:
-        """Make each just-imported custom skin (*skins*: not a map, font...
-        mod) match the base skin (_fix_base_skin), have LTK Manager check and
-        repair each mod (LtkLibrary.check_mod), and return the mods added. A
-        pending one (a category's) moves into LTK Manager's library as it is
-        checked, and Rose's copy of one LTK Manager kept is deleted; any other
-        (a custom skin) stays Rose's and is checked while no base-skin fix
-        holds it (stored_skin_rewrite): LTK Manager's repair is written into
-        its file, whose hashes its manifest records again, and it leaves LTK
-        Manager. One LTK Manager will still turn off in game (a skinhack, a
-        problem it cannot repair) is removed again, and it joins *errors*
-        with the reason. If removal fails, report that the mod is still saved
-        and keep its verdict. A checked mod gets the verdict as
-        "health"; one saved already (the same mod added again) is not checked.
-        LTK Manager's check is skipped while a game wants it (_ltk_wanted_by_game:
-        a queue, champion select, a game), and one running gives way when the
-        client gets there: the mod stays in Rose as it was added. From the
-        countdown on, the base-skin fix is skipped: Rose does not fix the skin later."""
-        injection_manager = getattr(self, "injection_manager", None)
-        injector = getattr(injection_manager, "injector", None)
-        overlay = getattr(injector, "overlay_manager", None)
-        phase = getattr(getattr(self, "shared_state", None), "phase", None)
-        injecting = bool(getattr(injection_manager, "_injection_in_progress", False))
-        if skins and imported:
-            if phase in self._BASE_SKIN_WAIT_PHASES or injecting:
-                log.info("[BASESKIN] The added skins are not matched to the base skin during the countdown "
-                         "or a game: one picked asks to be added again")
-            else:
-                # Before LTK Manager's check, so its verdict is on the mod as it will be played
-                game_dir = getattr(overlay, "game_dir", None) or getattr(injector, "game_dir", None)
-                self._fix_base_skin(imported, game_dir)
-        if overlay is None or not imported:
-            return imported
-        if self._ltk_wanted_by_game():
-            log.info("[MODCHECK] Not checking the added mods with LTK Manager while a game wants it "
-                     "(a queue, champion select, a game)")
-            return imported
-        self._send_response(json.dumps({"type": "mod-import-checking", "fileCount": len(imported)}))
-        library = LtkLibrary(overlay.host, overlay.game_dir)
-        kept = []
-        for item in imported:
-            if item.get("savedAlready") or self._ltk_wanted_by_game():
-                kept.append(item)
-                continue
-            saved = self.mod_storage.saved_mod(item["relativePath"])
-            mod_path, name = Path(item["path"]), item.get("modName") or Path(item["path"]).name
-            try:
-                if saved and saved.pending:
-                    result = library.check_mod(mod_path, name, partial(self.mod_storage.attach_ltk_entry,
-                                                                       item["relativePath"]),
-                                               stop=self._ltk_wanted_by_game)
-                else:
-                    with stored_skin_rewrite():
-                        result = library.check_mod(mod_path, name, stop=self._ltk_wanted_by_game)
-                        if result and result.get("repaired") and not result.get("problems"):
-                            self.mod_storage.refresh_mod_hashes(mod_path)
-            except Exception as e:  # noqa: BLE001 - a check must never fail the import
-                log.warning(f"[MODCHECK] Could not check {item.get('modName')}: {e}")
-                result = None
-            if result and result.get("problems"):
-                rejection = _rejected_import(item, result)
-                try:
-                    removed = remove(item)
-                except Exception as e:  # noqa: BLE001 - the rest of the batch can still finish
-                    log.warning(f"[MODCHECK] Could not remove {item.get('modName')} again: {e}")
-                    removed = False
-                if not removed:
-                    item["health"] = result
-                    kept.append(item)
-                    errors.append({
-                        "fileName": rejection["fileName"],
-                        "code": "ltk_cleanup_failed",
-                        "error": "LTK Manager rejected this mod, but Rose could not remove it. It is still in your library.",
-                    })
-                    continue
-                log.warning(f"[MODCHECK] Not adding {item.get('modName')}: {rejection['error']}")
-                errors.append(rejection)
-                continue
-            if result is not None:
-                item["health"] = result
-                if result.get("ltkId"):
-                    self.mod_storage.drop_stored_copy(item["relativePath"])
-            kept.append(item)
-        return kept
-
     def _send_mod_import_started(self, mod_files: list[Path]) -> None:
         """Tell the plugins selected mods are being imported."""
         payload = {
@@ -3019,14 +2817,9 @@ class MessageHandler:
             self._send_mod_import_started(selected_mod_files)
             imported = []
             errors = []
-            as_picked = self._ltk_takes_added_mods()
             for mod_file in selected_mod_files:
                 try:
-                    added = self.mod_storage.import_category_mod_file(
-                        category,
-                        mod_file,
-                        as_picked=as_picked,
-                    )
+                    added = self.mod_storage.import_category_mod_file(category, mod_file)
                     imported.append({
                         "fileName": mod_file.name,
                         "path": str(added.identity_path),
@@ -3043,12 +2836,6 @@ class MessageHandler:
                     )
                     errors.append({"fileName": mod_file.name, "error": str(exc)})
 
-            imported = self._check_imported_mods(
-                imported, errors,
-                lambda item: self.mod_storage.delete_category_mod(category, item["modName"]),
-            )
-            if as_picked:
-                self._keep_mods_left_in_rose(imported)
             response_payload = {
                 "type": "folder-opened-response",
                 "success": bool(imported) and not errors,
@@ -3391,11 +3178,6 @@ class MessageHandler:
                         )
                         errors.append({"fileName": mod_file.name, "error": str(exc)})
 
-                imported = self._check_imported_mods(
-                    imported, errors,
-                    lambda item: self.mod_storage.delete_champion_mod(champion_id, mod_name=item["modName"]),
-                    skins=True,
-                )
                 response_payload = {
                     "type": "folder-opened-response",
                     "success": bool(imported) and not errors,

@@ -93,9 +93,5 @@ class GitHubClient:
         """Get the ZIP asset from release data"""
         assets = release.get("assets", [])
         return next((a for a in assets if a.get("name", "").lower().endswith(".zip")), None)
-    
-    def get_hash_asset(self, release: dict) -> Optional[dict]:
-        """Get the hash file asset from release data"""
-        assets = release.get("assets", [])
-        return next((a for a in assets if a.get("name", "").lower() == "hashes.game.txt"), None)
+
 

@@ -143,12 +143,12 @@ class SwiftplayHistoricTests(unittest.TestCase):
             archive.touch()
             injector._resolve_zip.side_effect = [archive, None]
             injector._link_archive.return_value = archive
-            injector._mk_run_overlay.return_value = 0
+            injector._apply.return_value = 0
 
             self.handler.trigger_swiftplay_injection()
             self.handler.run_swiftplay_overlay()
 
-        self.assertEqual(injector._mk_run_overlay.call_args.args[0], [archive.name])
+        self.assertEqual(injector._apply.call_args.args[0], [archive.name])
         self.mocks["write_historic_entry"].assert_called_once_with(ANIVIA, 34062)
 
     def test_returning_to_lobby_discards_preparation_even_without_a_search_state_update(self):

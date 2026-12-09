@@ -431,46 +431,6 @@ class RateLimitTests(unittest.TestCase):
         )
 
 
-class HashUpdaterTests(unittest.TestCase):
-    def setUp(self):
-        from utils.download import hash_updater
-        self.hash_updater = hash_updater
-        self.state = {}
-        for target, kwargs in (
-            ("load_state", {"side_effect": lambda: dict(self.state)}),
-            ("save_state", {"side_effect": lambda state: self.state.update(state)}),
-        ):
-            patcher = patch.object(hash_updater, target, **kwargs)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.remote = {name: f'"{name}-1"' for name in hash_updater.HASH_FILES}
-        patcher = patch.object(hash_updater, "remote_etags", side_effect=lambda session: self.remote)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_unchanged_files_need_no_download(self):
-        self.state = {"etags": dict(self.remote)}
-        self.assertFalse(self.hash_updater.check_for_updates())
-
-    def test_a_changed_file_is_an_update(self):
-        self.state = {"etags": dict(self.remote)}
-        self.remote["hashes.game.txt.3"] = '"changed"'
-        self.assertTrue(self.hash_updater.check_for_updates())
-
-    def test_a_state_from_an_older_rose_is_taken_as_current(self):
-        self.state = {"files": {"hashes.game.txt.0": {"sha": "abc"}}}
-
-        self.assertFalse(self.hash_updater.check_for_updates(target_exists=True))
-        self.assertEqual(self.state["etags"], self.remote)
-
-    def test_no_state_downloads_them(self):
-        self.assertTrue(self.hash_updater.check_for_updates(target_exists=True))
-
-    def test_an_unreadable_check_changes_nothing(self):
-        self.remote = None
-        self.assertFalse(self.hash_updater.check_for_updates())
-
-
 class ReleaseCheckTests(unittest.TestCase):
     def setUp(self):
         from launcher.update import github_client

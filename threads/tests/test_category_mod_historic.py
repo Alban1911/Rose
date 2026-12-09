@@ -33,7 +33,7 @@ class CategoryModHistoricTests(unittest.TestCase):
         self.state.selected_other_mods = []
         self.manager = MagicMock()
         self.manager.injector.mods_dir = self.root / 'injection' / 'mods'
-        self.manager.injector.overlay_manager.mk_run_overlay.return_value = 0
+        self.manager.injector._apply.return_value = 0
         self.trigger = InjectionTrigger(MagicMock(), self.state, self.manager)
         self.trigger._force_base_skin = MagicMock()
         self.storage = ModStorageService(self.root / 'library')
@@ -62,7 +62,7 @@ class CategoryModHistoricTests(unittest.TestCase):
             self.trigger.trigger_injection('skin_1000', ticker_id=1)
         self.assertTrue(self.state.selected_other_mods, 'saved category selection was not restored')
         self.assertEqual(self.state.selected_other_mods[0]['relative_path'], 'vfx/Saved VFX')
-        overlay = self.manager.injector.overlay_manager.mk_run_overlay
+        overlay = self.manager.injector._apply
         overlay.assert_called_once()
         self.assertIn('Saved VFX', overlay.call_args.args[0])
 
@@ -73,7 +73,7 @@ class CategoryModHistoricTests(unittest.TestCase):
                 patch('injection.mods.mod_source.link_or_extract', side_effect=self.link):
             self.trigger.trigger_injection('skin_1000', ticker_id=1)
         self.assertEqual([m['relative_path'] for m in self.state.selected_other_mods], ['vfx/Saved VFX'])
-        names = self.manager.injector.overlay_manager.mk_run_overlay.call_args.args[0]
+        names = self.manager.injector._apply.call_args.args[0]
         self.assertEqual(names.count('Saved VFX'), 1)
 
     def test_the_countdown_plan_includes_saved_category_mods(self):
@@ -89,7 +89,7 @@ class CategoryModHistoricTests(unittest.TestCase):
         }]
         with patch('injection.mods.mod_source.link_or_extract', side_effect=self.link):
             self.trigger.trigger_injection('skin_1000', ticker_id=1)
-        names = self.manager.injector.overlay_manager.mk_run_overlay.call_args.args[0]
+        names = self.manager.injector._apply.call_args.args[0]
         self.assertIn('Current VFX', names)
         self.assertNotIn('Saved VFX', names)
 
@@ -105,7 +105,7 @@ class CategoryModHistoricTests(unittest.TestCase):
         with patch('utils.core.mod_historic.load_mod_historic', return_value={}):
             self.trigger.trigger_injection('skin_1000', ticker_id=1)
 
-        self.manager.injector.overlay_manager.mk_run_overlay.assert_not_called()
+        self.manager.injector._apply.assert_not_called()
         self.assertIsNone(self.state.selected_map_mod)
 
 
@@ -120,7 +120,7 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
         self.state.selected_other_mods = []
         self.manager = MagicMock()
         self.manager.injector.mods_dir = self.root / 'injection' / 'mods'
-        self.manager.injector.overlay_manager.mk_run_overlay.return_value = 0
+        self.manager.injector._apply.return_value = 0
         self.trigger = InjectionTrigger(MagicMock(), self.state, self.manager)
         for target, kwargs in (
             ('utils.core.mod_historic._mod_historic_file_path', {'return_value': self.history}),
@@ -147,7 +147,7 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
     def restore(self):
         self.state.last_hover_written = False
         self.state.selected_other_mods = []
-        self.manager.injector.overlay_manager.mk_run_overlay.reset_mock()
+        self.manager.injector._apply.reset_mock()
         self.trigger.trigger_injection('skin_1000', ticker_id=1)
         return [mod['relative_path'] for mod in self.state.selected_other_mods]
 
@@ -158,7 +158,7 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
         self.assertEqual(self.restore(), [valid])
         self.assertEqual(json.loads(self.history.read_text()), {'vfx': [valid]})
         self.assertEqual(self.restore(), [valid])
-        self.assertEqual(self.manager.injector.overlay_manager.mk_run_overlay.call_args.args[0], ['Saved VFX'])
+        self.assertEqual(self.manager.injector._apply.call_args.args[0], ['Saved VFX'])
         self.assertEqual(json.loads(self.history.read_text()), {'vfx': [valid]})
 
     def test_mixed_categories_keep_their_keys_after_pruning_and_restore(self):
@@ -170,7 +170,7 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
         self.assertCountEqual(self.restore(), [vfx, ui])
         self.assertEqual(json.loads(self.history.read_text()), {'vfx': [vfx], 'ui': [ui]})
         self.assertCountEqual(self.restore(), [vfx, ui])
-        self.assertEqual(len(self.manager.injector.overlay_manager.mk_run_overlay.call_args.args[0]), 2)
+        self.assertEqual(len(self.manager.injector._apply.call_args.args[0]), 2)
 
     def test_all_missing_categories_are_cleared(self):
         mod_historic.write_historic_mod('vfx', ['vfx/Missing VFX'])
@@ -178,7 +178,7 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
         self.assertEqual(self.restore(), [])
         self.assertEqual(json.loads(self.history.read_text()), {})
         self.assertEqual(self.restore(), [])
-        self.manager.injector.overlay_manager.mk_run_overlay.assert_not_called()
+        self.manager.injector._apply.assert_not_called()
 
     def test_a_saved_mod_still_named_by_the_zip_rose_kept_is_selected(self):
         """A selection the migration could not rename names the .zip Rose kept of the mod"""

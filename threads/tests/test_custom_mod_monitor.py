@@ -25,7 +25,7 @@ class CustomModInjectionCase(unittest.TestCase):
         self.manager = MagicMock()
         self.injector = self.manager.injector
         self.injector.mods_dir = self.root / "mods"
-        self.injector.overlay_manager.mk_run_overlay.return_value = 0
+        self.injector._apply.return_value = 0
 
         state = SimpleNamespace(
             locked_champ_id=103,
@@ -62,22 +62,22 @@ class CustomModInjectionStagingTests(CustomModInjectionCase):
     def test_a_missing_carrier_archive_ends_the_staging(self):
         self.injector._resolve_zip.return_value = None
         self.inject(self.custom_mod(self.root / "Mod"), base_skin_name="skin_103001")
-        self.injector.overlay_manager.mk_run_overlay.assert_not_called()
+        self.injector._apply.assert_not_called()
 
     def test_a_missing_mod_source_ends_the_staging(self):
         self.inject(self.custom_mod(self.root / "deleted"))
-        self.injector.overlay_manager.mk_run_overlay.assert_not_called()
+        self.injector._apply.assert_not_called()
 
     def test_nothing_to_inject_ends_the_staging(self):
         self.inject({"skin_id": 103001})
-        self.injector.overlay_manager.mk_run_overlay.assert_not_called()
+        self.injector._apply.assert_not_called()
 
     def test_an_error_ends_the_staging(self):
         mod_source = self.root / "Mod"
         mod_source.mkdir()
         with patch("injection.mods.mod_source.link_or_extract", side_effect=OSError("locked")):
             self.inject(self.custom_mod(mod_source))
-        self.injector.overlay_manager.mk_run_overlay.assert_not_called()
+        self.injector._apply.assert_not_called()
 
     def test_a_completed_injection_ends_the_staging(self):
         mod_source = self.root / "Mod"
@@ -91,7 +91,7 @@ class CustomModInjectionStagingTests(CustomModInjectionCase):
                 patch("utils.core.historic.write_historic_entry"), \
                 patch("utils.core.historic.write_historic_target"):
             self.inject(self.custom_mod(mod_source))
-        self.injector.overlay_manager.mk_run_overlay.assert_called_once()
+        self.injector._apply.assert_called_once()
 
 
 class CustomModBaseSkinTests(CustomModInjectionCase):
@@ -129,7 +129,7 @@ class CustomModBaseSkinTests(CustomModInjectionCase):
                         base_skin_name="skin_103001")
 
         self.assertEqual(self.events, ["force 103000", "link carrier", "link Font"])
-        self.injector.overlay_manager.mk_run_overlay.assert_called_once()
+        self.injector._apply.assert_called_once()
 
     def test_a_missing_carrier_forces_nothing(self):
         self.injector._resolve_zip.return_value = None
@@ -169,7 +169,7 @@ class SavedModInjectionTests(CustomModInjectionCase):
                 patch("utils.core.historic.write_historic_target"):
             self.inject(self.custom_mod(custom))
 
-        names = self.injector.overlay_manager.mk_run_overlay.call_args.args[0]
+        names = self.injector._apply.call_args.args[0]
         self.assertEqual(names, ["Mod", ltk_ref(FONT_ID)])
         self.assertEqual(linked, ["Mod"])
         self.assertEqual(loading_name.call_args.args[2], self.injector.mods_dir / "Mod")

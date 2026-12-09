@@ -17,9 +17,7 @@ from utils.system.win32_base import (
 
 from ..ui.update_dialog import UpdateDialog
 from ..update.update_sequence import UpdateSequence
-from ..sequences.hash_check_sequence import HashCheckSequence
 from ..sequences.skin_sync_sequence import SkinSyncSequence
-from ..sequences.mod_migration_sequence import ModMigrationSequence
 
 log = get_logger()
 updater_log = get_named_logger("updater", prefix="log_updater")
@@ -209,13 +207,8 @@ def _run_launcher_dialog(dev_mode: bool, test_download_fail: bool, *, holds_inst
             try:
                 _perform_update(dialog, dev_mode=dev_mode)
 
-                hash_sequence = HashCheckSequence()
-                hash_sequence.perform_hash_check(dialog, dev_mode=dev_mode)
-                
                 skin_sequence = SkinSyncSequence()
                 skin_sequence.perform_skin_sync(dialog, test_fail=test_download_fail)
-
-                ModMigrationSequence().perform(dialog, holds_instance_lock=holds_instance_lock)
 
                 dialog.set_detail("All checks complete.")
                 dialog.set_status("Launching Rose…")

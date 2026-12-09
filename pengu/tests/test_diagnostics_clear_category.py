@@ -38,16 +38,6 @@ class DiagnosticsClearCategoryTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_clearing_injection_threshold_keeps_an_ltk_patcher_refusal(self):
-        self.assertEqual([e["code"] for e in self.handler._compute_diagnostics_errors()],
-                         ["LTF_FAILED", "BASE_SKIN_VERIFY_FAILED"])
-
-        self.handler._handle_diagnostics_clear_category({"categories": ["injection_threshold"]})
-
-        self.assertEqual([e["code"] for e in self.handler._compute_diagnostics_errors()], ["LTF_FAILED"])
-        self.assertEqual(self.path.read_text(encoding="utf-8").splitlines(), LINES[2:])
-        self.assertTrue(self.sent[-1]["success"])
-
     def test_clearing_another_category_keeps_every_report(self):
         self.handler._handle_diagnostics_clear_category({"categories": ["monitor_timeout"]})
 

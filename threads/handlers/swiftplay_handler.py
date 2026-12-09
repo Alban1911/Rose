@@ -555,7 +555,6 @@ class SwiftplayHandler:
 
                 # Clean mods directory
                 self.injection_manager.injector._clean_mods_dir()
-                self.injection_manager.injector._clean_overlay_dir()
 
                 # Extract all skin ZIPs to mods directory
                 extracted_mods = []
@@ -637,13 +636,10 @@ class SwiftplayHandler:
                     log.error("[phase] Injector not initialized")
                     return
 
-                log.info(f"[phase] Running overlay injection for {len(extracted_mods)} mod(s): {', '.join(extracted_mods)}")
-
-                # LTK Manager takes seconds to start: bring it up if not already
-                self.injection_manager.start_patcher_in_background()
+                log.info(f"[phase] Applying injection for {len(extracted_mods)} mod(s): {', '.join(extracted_mods)}")
 
                 try:
-                    result = self.injection_manager.injector._mk_run_overlay(
+                    result = self.injection_manager.injector._apply(
                         extracted_mods,
                         timeout=60,
                         stop_callback=make_game_ended_callback(self.state),

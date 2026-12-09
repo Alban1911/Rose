@@ -32,49 +32,10 @@ else:
 if not Path('assets/diagnostics/Diagnose-Rose.ps1').is_file():
     raise RuntimeError("Startup diagnostic collector is missing from assets/diagnostics.")
 
-# Injection tools - separate binaries (.exe, .dll) from data files (.bat)
 import os
 
-# Binary files (executables and DLLs) - these go in binaries, not datas
-# The LTF bridge, built from native/ltf by scripts/build_ltf.py
-injection_binaries = [
-    'injection/tools/ltk_launcher.exe',
-    'injection/tools/LeagueToolFlop.dll',
-]
-# Data files (text files, etc.)
-injection_data_files = [
-    'injection/tools/hashes.game.txt',
-]
-# Verify and add injection binaries
+# Base list for PyInstaller binaries (no bundled injection tools are needed).
 binaries = []
-missing_binaries = []
-for tool in injection_binaries:
-    if Path(tool).exists():
-        binaries.append((tool, 'injection/tools'))
-    else:
-        missing_binaries.append(tool)
-
-if missing_binaries:
-    print(f"[WARNING] Missing injection binaries:")
-    for tool in missing_binaries:
-        print(f"  - {tool}")
-else:
-    print(f"[OK] All {len(injection_binaries)} injection binaries found")
-
-# Verify and add injection data files
-missing_data = []
-for tool in injection_data_files:
-    if Path(tool).exists():
-        datas += [(tool, 'injection/tools')]
-    else:
-        missing_data.append(tool)
-
-if missing_data:
-    print(f"[WARNING] Missing injection data files:")
-    for tool in missing_data:
-        print(f"  - {tool}")
-else:
-    print(f"[OK] All {len(injection_data_files)} injection data files found")
 
 # Add mods_map.json
 if Path('injection/mods_map.json').exists():
@@ -163,23 +124,8 @@ hiddenimports = [
     'injection.mods',
     'injection.mods.mod_manager',
     'injection.mods.zip_resolver',
-    'injection.overlay',
-    'injection.overlay.overlay_manager',
-    'injection.overlay.process_manager',
-    'injection.tools',
-    'injection.tools.tools_manager',
     'injection.loadingname',
     'injection.loadingname.loading_name',
-    'injection.baseskin',
-    'injection.baseskin.audio',
-    'injection.baseskin.bnk',
-    'injection.baseskin.library',
-    'injection.baseskin.mesh',
-    'injection.baseskin.package',
-    'injection.baseskin.propbin',
-    'injection.baseskin.skin_sounds',
-    'injection.baseskin.steps',
-    'injection.baseskin.wad',
     'lcu',
     'lcu.core',
     'lcu.core.client',
@@ -252,8 +198,6 @@ hiddenimports = [
     'utils.download.repo_downloader',
     'utils.download.skin_downloader',
     'utils.download.smart_skin_downloader',
-    'utils.download.hashes_downloader',
-    'utils.download.hash_updater',
     'utils.integration',
     'utils.integration.tray_manager',
     'utils.integration.diagnostics_progress',
@@ -283,7 +227,6 @@ hiddenimports = [
     'launcher.core',
     'launcher.core.launcher',
     'launcher.sequences',
-    'launcher.sequences.hash_check_sequence',
     'launcher.sequences.skin_sync_sequence',
     'launcher.ui',
     'launcher.ui.update_dialog',
@@ -414,7 +357,7 @@ excludes = [
 a = Analysis(
     ['main.py'],
     pathex=[str(Path.cwd())],  # Add current directory to Python path
-    binaries=binaries,  # Include injection tool executables
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

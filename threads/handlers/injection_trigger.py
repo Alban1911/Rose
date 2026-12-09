@@ -1490,7 +1490,6 @@ class InjectionTrigger:
             
             # Clean mods directory first (before extracting base skin and custom mod)
             injector._clean_mods_dir()
-            injector._clean_overlay_dir()
 
             # LTK Manager takes seconds to start: bring it up now, while the
             # mods are extracted/linked (large mods can take seconds)
@@ -1720,8 +1719,8 @@ class InjectionTrigger:
             # Create callback to check if game ended
             game_ended_callback = make_game_ended_callback(self.state)
             
-            # All mods are already extracted, create and run overlay with all mods
-            result = injector.overlay_manager.mk_run_overlay(
+            # All mods are already prepared, apply them through the backend
+            result = injector._apply(
                 mod_folder_names,
                 timeout=120,
                 stop_callback=game_ended_callback,
