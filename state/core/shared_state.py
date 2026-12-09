@@ -30,7 +30,12 @@ class SelectedCustomMod(TypedDict, total=False):
 _SELECTION_FIELDS = frozenset({
     "last_hovered_skin_id", "locked_champ_id", "selected_custom_mod", "selected_map_mod",
     "selected_font_mod", "selected_announcer_mod", "selected_other_mods",
+    "selected_map_mods",  # one map mod per map
+    "current_map_id",  # the lobby's map: the selected mods are prepared for it first
 })
+
+# The map a game is on before a lobby says otherwise: Summoner's Rift
+DEFAULT_MAP_ID = 11
 
 
 @dataclass
@@ -40,6 +45,25 @@ class SharedState:
     def __setattr__(self, name, value):
         changed = name in _SELECTION_FIELDS and self.__dict__.get(name, None) != value
         object.__setattr__(self, name, value)
+        # One map mod is selected per map (selected_map_mods); selected_map_mod
+        # is the one of the map this game is on, which the injection reads.
+        # Setting it directly (None when its file is gone) changes that map's.
+        if name == "selected_map_mod":
+            picks = dict(self.__dict__.get("selected_map_mods") or {})
+            on_map = (value.get("map") if isinstance(value, dict) else None) or \
+                self.__dict__.get("current_map_id") or DEFAULT_MAP_ID
+            if value is None:
+                picks.pop(on_map, None)
+            else:
+                picks[on_map] = value
+            if picks != (self.__dict__.get("selected_map_mods") or {}):
+                object.__setattr__(self, "selected_map_mods", picks)
+                object.__setattr__(self, "selected_map_mod",
+                                   picks.get(self.__dict__.get("current_map_id") or DEFAULT_MAP_ID))
+        elif name in ("current_map_id", "selected_map_mods"):
+            picks = self.__dict__.get("selected_map_mods") or {}
+            object.__setattr__(self, "selected_map_mod",
+                               picks.get(self.__dict__.get("current_map_id") or DEFAULT_MAP_ID))
         if changed:
             listener = self.__dict__.get("selection_listener")
             if listener is not None:
@@ -140,6 +164,9 @@ class SharedState:
     own_champion_locked: bool = False
     
     selected_custom_mod: Optional[SelectedCustomMod] = None
+    # The map mod selected for each map ({map id: its selection}); the
+    # injection reads selected_map_mod, kept as the one of this game's map
+    selected_map_mods: dict = field(default_factory=dict, repr=False)
 
     # Party mode - P2P skin sharing with friends
     party_mode_enabled: bool = False

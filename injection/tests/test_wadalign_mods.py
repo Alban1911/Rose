@@ -11,7 +11,10 @@ from unittest.mock import patch
 from injection.tests.test_wadalign_build import make_wad, noise
 from injection.wadalign import mods as mods_module
 from injection.wadalign.build import PatchBuilder
-from injection.wadalign.mods import pad_payload, prop_strings
+from injection.wadalign.mods import (
+    _host_order, _is_sound_pack, hash_offsets, pad_payload, prop_strings, raw_slot_takes, tex_as_dds,
+    wanted_hashes,
+)
 from injection.wadalign.propbin import PropBin
 from injection.wadalign.wad import decompress, holds_patch, make_frame, path_hash
 
@@ -149,11 +152,12 @@ class BinTests(ModCase):
         self.assertEqual(real, PropBin.parse(big).objects)
 
     def test_two_mods_never_take_the_same_borrowed_slot(self):
-        make_wad(self.final / "Maps" / "Shipping" / "Map12.wad.client", {path_hash(MAP_BIN): make_frame(noise(1500, 10), 3)})
+        # Two WADs the same game loads (another map's would not be placed)
+        make_wad(self.final / "Maps" / "Shipping" / "Common.wad.client", {path_hash(MAP_BIN): make_frame(noise(1500, 10), 3)})
         b = PatchBuilder(self.final, 11)
         self.assertTrue(b.add(mod_package(self.root / "a.fantome", {"Map11.wad.client": {MAP_BIN: prop(size=5000)}})))
         hosts_taken = set(b.used_pool)
-        self.assertTrue(b.add(mod_package(self.root / "b.fantome", {"Map12.wad.client": {MAP_BIN: prop(size=5000)}})))
+        self.assertTrue(b.add(mod_package(self.root / "b.fantome", {"Common.wad.client": {MAP_BIN: prop(size=5000)}})))
         self.assertTrue(hosts_taken < b.used_pool)
 
 
@@ -177,6 +181,62 @@ class GameWadTests(ModCase):
         self.assertFalse(b.add(mod_package(self.root / "vo.fantome", {"Map11.ja_JP.wad.client": {wpk: noise(50, 7)}})))
 
 
+class OtherMapTests(ModCase):
+    """A mod made for several maps (an announcer): only this game's map is loaded."""
+
+    def setUp(self):
+        super().setUp()
+        make_wad(self.final / "Maps" / "Shipping" / "Map12.wad.client",
+                 {path_hash("assets/aram/banner.dds"): make_frame(noise(4000, 90), 3)})
+        self.rift = {"Map11.wad.client": {MAP_BIN: prop(size=300)}}
+        self.aram = {"Map12.wad.client": {"assets/aram/banner.dds": b"DDS " + noise(3000, 91)}}
+
+    def wads(self, mod, map_id):
+        b = PatchBuilder(self.final, map_id)
+        self.assertTrue(b.add(mod))
+        return sorted(Path(w.game).name for w in b.patch().wads)
+
+    def test_only_the_files_for_this_game_s_map_are_placed(self):
+        mod = mod_package(self.root / "both.fantome", {**self.rift, **self.aram})
+        self.assertEqual(self.wads(mod, 11), ["Map11.wad.client"])
+        self.assertEqual(self.wads(mod, 12), ["Map12.wad.client"])
+
+    def test_a_mod_for_another_map_only_is_placed_with_nothing_to_write(self):
+        # Not a mod the game rejects: there is just nothing of it on this map
+        self.assertEqual(self.wads(mod_package(self.root / "aram.fantome", self.aram), 11), [])
+
+
+class FileValueTests(unittest.TestCase):
+    """The file values of a BIN (a path's hash after its type byte) that are
+    among the hashes looked for."""
+
+    def bin_with(self, *hashes):
+        raw = b"PROP" + bytes(12)
+        for h in hashes:
+            raw += b"\x12" + struct.pack("<Q", h) + bytes(3)
+        # A list of two files: 0x80, item type 0x12, size, count, the items
+        return raw + b"\x80\x12" + struct.pack("<II", 20, 2) + struct.pack("<QQ", 0xAAAA, 0xBBBB) + bytes(8)
+
+    def test_the_hashes_looked_for_are_found_where_they_are(self):
+        raw = self.bin_with(5, 0xFFFFFFFFFFFFFFFF, 77)
+        found = hash_offsets(raw, {5, 77, 0xBBBB, 123456})
+        self.assertEqual(sorted(h for _at, h in found), [5, 77, 0xBBBB])
+        for at, h in found:
+            self.assertEqual(struct.unpack_from("<Q", raw, at)[0], h)
+
+    def test_a_value_above_every_hash_looked_for_is_not_one(self):
+        self.assertEqual(hash_offsets(self.bin_with(0xFFFFFFFFFFFFFFFF), {5, 77}), [])
+
+    def test_hashes_sorted_once_give_the_same(self):
+        raw = self.bin_with(5, 9, 77, 0)
+        for hashes in ({5, 77, 0xAAAA}, {0}, {0xFFFFFFFFFFFFFFFF}, set(range(1000))):
+            self.assertEqual(hash_offsets(raw, wanted_hashes(hashes)), hash_offsets(raw, hashes))
+
+    def test_nothing_looked_for_finds_nothing(self):
+        self.assertEqual(hash_offsets(self.bin_with(5), set()), [])
+        self.assertEqual(hash_offsets(self.bin_with(5), wanted_hashes(set())), [])
+
+
 class PaddingTests(unittest.TestCase):
     def test_each_kind_is_padded_the_way_its_reader_ignores(self):
         self.assertEqual(len(pad_payload(prop(size=40), 2000)), 2000)
@@ -193,3 +253,682 @@ class PaddingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LayerTests(ModCase):
+    def test_every_layer_applies_and_a_later_one_wins(self):
+        from injection.wadalign.mods import read_mod_files
+
+        path = self.root / "layers.fantome"
+        base = self.root / "base.wad"
+        train = self.root / "train.wad"
+        make_wad(base, {path_hash("a.tex"): make_frame(b"base a", 3), path_hash("b.tex"): make_frame(b"base b", 3)})
+        make_wad(train, {path_hash("b.tex"): make_frame(b"train b", 3)})
+        with zipfile.ZipFile(path, "w") as z:
+            z.write(base, "WAD/Map11.wad.client")
+            z.write(train, "WAD_train/Map11.wad.client")
+            z.writestr("META/info.json", json.dumps({"Layers": {"base": {"Priority": 0}, "train": {"Priority": 7}}}))
+        files = {f.ph: f.data for f in read_mod_files(path)}
+        self.assertEqual(files, {path_hash("a.tex"): b"base a", path_hash("b.tex"): b"train b"})
+
+
+MAP11_BIN = "data/maps/shipping/map11/map11.bin"
+
+
+class FolderTests(ModCase):
+    def test_an_unpacked_wad_folder_is_read_like_the_archive(self):
+        # Files named by their game path, or by its hash (0123456789abcdef.ext)
+        font = ttf(6000, 1)
+        mod = self.root / "folder.fantome"
+        with zipfile.ZipFile(mod, "w") as z:
+            z.writestr("META/info.json", "{}")
+            z.writestr(f"WAD/bootstrap.windows.wad.client/{FONT_BIG}", font)
+            z.writestr(f"WAD/bootstrap.windows.wad.client/{path_hash(FONT_SMALL):016x}.ttf", font)
+        files = {f.ph: f for f in mods_module.read_mod_files(mod)}
+        self.assertEqual(set(files), {path_hash(FONT_BIG), path_hash(FONT_SMALL)})
+        self.assertEqual(files[path_hash(FONT_SMALL)].data, font)
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        self.assertEqual(self.slot_bytes(b.patch(), "Bootstrap.windows.wad.client", FONT_BIG)[:len(font)], font)
+
+
+def map_bin() -> bytes:
+    """A map BIN: a map skin, and particle definitions most of its size (incompressible)."""
+    from injection.wadalign.bintree import STRING as S, BinObject, Field, encode_object, fnv1a, scalar
+    from injection.wadalign.mods import VFX_CLASS
+
+    skin = BinObject(fnv1a("Maps/MapSkins/Winter"), fnv1a("MapSkin"),
+                     [Field(fnv1a("mMapContainerLink"), scalar(S, "Maps/Winter"))])
+    vfx = [BinObject(fnv1a(f"Particles/{i}"), VFX_CLASS, [Field(fnv1a("name"), scalar(S, noise(2500, 40 + i)))])
+           for i in range(4)]
+    objs = [skin] + vfx
+    return PropBin(3, [], [o.class_hash for o in objs], [encode_object(o) for o in objs]).to_bytes()
+
+
+class MapBinTests(ModCase):
+    def test_gamedata_on_the_map_bin_keeps_its_map_skins_and_hosts_its_particles(self):
+        from injection.wadalign.bintree import decode_object, fnv1a
+
+        make_wad(self.final / "Maps" / "Shipping" / "Map11.wad.client", {path_hash(MAP11_BIN): make_frame(map_bin(), 3)})
+        info = {"Layers": {"base": {"Priority": 0, "GameData": {"version": 1, "modules": [
+            {"target": MAP11_BIN, "edits": [{"Maps/MapSkins/Winter": {"mMapContainerLink": "Maps/" + "Normal" * 200}}]}]}}}}
+        mod = self.root / "map.fantome"
+        with zipfile.ZipFile(mod, "w") as z:
+            z.writestr("META/info.json", json.dumps(info))
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        p = b.patch()
+
+        self.assertEqual([Path(w.game).name for w in p.wads], ["Global.wad.client", "Map11.wad.client"])
+        stub = PropBin.parse(self.slot_bytes(p, "Map11.wad.client", MAP11_BIN))
+        self.assertTrue(stub.dependencies and all(d.decode() in HOSTS for d in stub.dependencies))
+        own = {stub.object_path(i): decode_object(stub.classes[i], stub.objects[i]) for i in range(stub.object_count)}
+        skin = own[fnv1a("Maps/MapSkins/Winter")]  # the map skin stays in the map's own slot
+        self.assertEqual(skin.fields[0].value.data, ("Maps/" + "Normal" * 200).encode())
+        hosted = set()
+        for dep in stub.dependencies:
+            part = PropBin.parse(self.slot_bytes(p, "Global.wad.client", dep.decode()))
+            hosted |= {part.object_path(i) for i in range(part.object_count)}
+        self.assertTrue({fnv1a(f"Particles/{i}") for i in range(4)} <= hosted)
+        self.assertNotIn(fnv1a("Maps/MapSkins/Winter"), hosted)
+
+
+class NewFileTests(ModCase):
+    def test_a_file_new_to_the_game_is_hosted_and_the_bin_naming_it_points_there(self):
+        new_tex = "ASSETS/Characters/Custom/Skin/body.tex"
+        unnamed = "ASSETS/Characters/Custom/Skin/unused.tex"
+        make_wad(self.final / "Maps" / "Shipping" / "Map11.wad.client",
+                 {path_hash(MAP_BIN): make_frame(noise(1500, 9), 3)})
+        mod = mod_package(self.root / "custom.fantome", {"Map11.wad.client": {
+            MAP_BIN: noisy_prop([new_tex], seed=30),
+            new_tex: b"TEX\x00" + noise(3000, 31),
+            unnamed: b"TEX\x00" + noise(3000, 32),
+        }})
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        p = b.patch()
+
+        names = self.bin_strings(p, "Map11.wad.client", MAP_BIN)
+        self.assertNotIn(new_tex, names)
+        host = next(n for n in names if n in HOSTS)
+        self.assertEqual(self.slot_bytes(p, "Global.wad.client", host)[:3004], b"TEX\x00" + noise(3000, 31))
+        # The file nothing names is left out: nothing could load it
+        for w in p.wads:
+            for slot in w.slots:
+                self.assertNotIn(noise(3000, 32), decompress(slot.data))
+
+
+class TextureTests(unittest.TestCase):
+    def test_a_tex_becomes_the_same_image_as_a_dds_biggest_mipmap_first(self):
+        # 8x8 DXT5 with mipmaps: a TEX holds them smallest first (1x1, 2x2, 4x4, 8x8)
+        levels = [noise(16, 1), noise(16, 2), noise(16, 3), noise(64, 4)]
+        tex = b"TEX\x00" + struct.pack("<HHBBBB", 8, 8, 1, 12, 0, 1) + b"".join(levels)
+        dds = tex_as_dds(tex)
+        self.assertEqual(dds[:4], b"DDS ")
+        height, width, _pitch, _depth, mips = struct.unpack_from("<5I", dds, 12)
+        self.assertEqual((width, height, mips), (8, 8, 4))
+        self.assertEqual(dds[84:88], b"DXT5")
+        self.assertEqual(dds[128:], b"".join(reversed(levels)))
+
+    def test_a_tex_this_does_not_understand_stays_as_it_is(self):
+        self.assertIsNone(tex_as_dds(b"TEX\x00" + struct.pack("<HHBBBB", 8, 8, 1, 99, 0, 0) + noise(64, 1)))
+        self.assertIsNone(tex_as_dds(b"TEX\x00" + struct.pack("<HHBBBB", 8, 8, 1, 12, 0, 0) + noise(10, 1)))
+
+
+ATLAS = "ASSETS/UX/Lol/Hud_Atlas.tex"
+
+
+class InterfaceTextureTests(ModCase):
+    """A texture of the interface is named by nothing Rose can point
+    elsewhere: it goes in the slot the game has for it, or nowhere."""
+
+    def setUp(self):
+        super().setUp()
+        # The game's own: 64x64 in DXT5, a byte a pixel
+        self.header = b"TEX\x00" + struct.pack("<HHBBBB", 64, 64, 1, 12, 0, 0)
+        make_wad(self.final / "UI.wad.client", {path_hash(ATLAS): make_frame(self.header + noise(4096, 70), 3)})
+
+    def placed(self, texture):
+        mod = mod_package(self.root / "hud.fantome", {"UI.wad.client": {ATLAS: texture}})
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        return self.slot_bytes(b.patch(), "UI.wad.client", ATLAS)
+
+    def test_a_texture_the_size_of_its_slot_is_written_there_as_it_is(self):
+        """As a DDS (what a padded texture becomes) it would be too long for it"""
+        mine = self.header + bytes(2000) + noise(2096, 71)
+        self.assertEqual(self.placed(mine), mine)
+
+    def test_an_uncompressed_texture_takes_its_slot_in_the_games_format(self):
+        """Four bytes a pixel where the game's is one: the same image in DXT5"""
+        pixels = b"".join(bytes([40, 90, 200, 255]) if (i // 8) % 2 else bytes(4) for i in range(64 * 64))
+        mine = b"TEX\x00" + struct.pack("<HHBBBB", 64, 64, 1, 20, 0, 0) + pixels
+        written = self.placed(mine)
+        self.assertEqual(written[:12], self.header)
+        self.assertEqual(len(written), 12 + 4096)
+        self.assertNotEqual(written[12:], noise(4096, 70))  # the mod's image, not the game's
+
+
+class RawSlotTests(unittest.TestCase):
+    def test_a_file_fills_an_uncompressed_slot_which_keeps_its_checksum(self):
+        from injection.wadalign.build import ChunkMaker
+        from injection.wadalign.wad import xx3
+
+        game = noise(8192, 1)
+        slot = {"type": 0, "csz": len(game), "usz": len(game), "ck": xx3(game), "off": 0}
+        mesh = b'3"\x11\x00' + noise(3000, 2)
+        out = ChunkMaker().aligned_raw(mesh, slot, "test")
+        self.assertEqual(len(out), len(game))
+        self.assertEqual(xx3(out), xx3(game))
+        self.assertEqual(out[:len(mesh)], mesh)
+        self.assertEqual(out[len(mesh):len(mesh) + 1024], bytes(1024))
+        with self.assertRaises(ValueError):
+            ChunkMaker().aligned_raw(noise(7000, 3), slot, "test")
+
+    def test_a_bank_fills_an_uncompressed_slot_with_its_header_padded(self):
+        from injection.wadalign.build import ChunkMaker, wwise_hash
+        from injection.wadalign.wad import xx3
+
+        game = noise(8192, 1)
+        slot = {"type": 0, "csz": len(game), "usz": len(game), "ck": xx3(game), "off": 0}
+        body = noise(3000, 2)
+        mine = bank("Ekko_Skin01_SFX_audio", body)
+        out = ChunkMaker().aligned_raw_bnk(mine, slot, "ASSETS/Sounds/Ekko_Base_SFX_audio.bnk", "test")
+        self.assertEqual((len(out), xx3(out)), (len(game), xx3(game)))
+        # One section longer, the rest after it untouched: Wwise skips a header's padding
+        self.assertEqual(out[:4], b"BKHD")
+        self.assertEqual(8 + struct.unpack_from("<I", out, 4)[0], len(game) - (8 + len(body)))
+        self.assertEqual(out[-(8 + len(body)):], mine[-(8 + len(body)):])
+        # Under another name, the bank's ID is that name's hash
+        self.assertEqual(struct.unpack_from("<I", out, 12)[0], wwise_hash("Ekko_Base_SFX_audio"))
+        self.assertEqual(struct.unpack_from("<I", ChunkMaker().aligned_raw_bnk(mine, slot, None, "test"), 12)[0],
+                         wwise_hash("Ekko_Skin01_SFX_audio"))
+        with self.assertRaises(ValueError):  # no room for a header's padding to hold the solved bytes
+            ChunkMaker().aligned_raw_bnk(bank("Ekko_Skin01_SFX_audio", noise(7500, 3)), slot, None, "test")
+
+    def test_only_files_whose_reader_ignores_what_follows_go_raw(self):
+        self.assertTrue(raw_slot_takes(b'3"\x11\x00' + noise(100, 1), 10000))
+        self.assertTrue(raw_slot_takes(b"r3d2Mesh" + noise(100, 1), 10000))
+        for head in (b"PROP", b"BKHD", b"TEX\x00", b"DDS "):
+            self.assertFalse(raw_slot_takes(head + noise(100, 1), 10000))
+        self.assertFalse(raw_slot_takes(b'3"\x11\x00' + noise(9000, 1), 10000))  # no room after it
+
+
+EKKO = "Champions/Ekko.wad.client"
+SKIN0 = "data/characters/ekko/skins/skin0.bin"
+EKKO_BIN = "DATA/Characters/Ekko/Ekko.bin"
+GAME_MESH = "ASSETS/Characters/Ekko/Skins/Base/Ekko.skn"
+GAME_TEX = "ASSETS/Characters/Ekko/Skins/Base/Ekko_TX_CM.tex"
+MOD_MESH = "ASSETS/Custom/Ekko/Ekko.skn"
+MOD_TEX = "ASSETS/Custom/Ekko/Ekko_TX_CM.tex"
+MOD_DDS = "ASSETS/Custom/Ekko/Big.dds"
+
+
+def skin_prop(links, strings, seed):
+    """A skin BIN linking *links*, whose object names *strings* (path fields, as a skin's mesh and textures)."""
+    text = bytes(65 + b % 26 for b in noise(3000, seed))
+    fields = struct.pack("<IBH", 0x11112222, 0x10, len(text)) + text
+    for i, path in enumerate(strings):
+        fields += struct.pack("<IBH", 0x22220000 + i, 0x10, len(path)) + path.encode("latin1")
+    pb = PropBin(3, [p.encode("latin1") for p in links], [0x12345678],
+                 [struct.pack("<IH", 0x7F000002, 1 + len(strings)) + fields])
+    return pb.to_bytes()
+
+
+class CustomSkinTests(ModCase):
+    """A custom skin: copies of the game's files, and the slots its skin frees."""
+
+    def setUp(self):
+        super().setUp()
+        self.tex = b"TEX\x00" + struct.pack("<HHBBBB", 4, 4, 1, 12, 0, 0) + noise(16, 50)
+        make_wad(self.final / EKKO, {
+            path_hash(SKIN0): make_frame(skin_prop([EKKO_BIN], [GAME_MESH, GAME_TEX], 41), 3),
+            path_hash(EKKO_BIN): make_frame(prop(size=300), 3),
+            path_hash(GAME_MESH): ("raw", noise(40000, 51)),  # the game stores some files uncompressed
+            path_hash(GAME_TEX): make_frame(self.tex, 3),
+        })
+        self.mesh = b'3"\x11\x00' + noise(30000, 52)  # bigger than any borrowable slot
+        self.big = b"DDS " + noise(30000, 53)
+        self.mod = mod_package(self.root / "ekko.fantome", {"Ekko.wad.client": {
+            SKIN0: skin_prop([EKKO_BIN], [MOD_MESH, MOD_TEX, MOD_DDS], 40),
+            MOD_MESH: self.mesh,
+            MOD_TEX: self.tex,  # the game's texture, moved under the mod's folder
+            MOD_DDS: self.big,
+        }})
+
+    def placed(self):
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(self.mod))
+        return b.patch()
+
+    def test_a_copy_of_a_game_file_points_at_the_game_s_own(self):
+        p = self.placed()
+        names = self.bin_strings(p, "Ekko.wad.client", SKIN0)
+        self.assertIn(GAME_TEX, names)
+        self.assertNotIn(MOD_TEX, names)
+        for w in p.wads:
+            for slot in w.slots:
+                self.assertNotIn(self.tex[12:], slot.data)
+
+    def test_a_file_too_big_to_borrow_takes_the_slot_its_skin_frees_even_uncompressed(self):
+        from injection.wadalign.wad import wad_toc_file
+
+        p = self.placed()
+        self.assertIn(GAME_MESH, self.bin_strings(p, "Ekko.wad.client", SKIN0))
+        wad = next(w for w in p.wads if Path(w.game).name == "Ekko.wad.client")
+        off = wad_toc_file(wad.game)[1][path_hash(GAME_MESH)]["off"]
+        raw = next(s.data for s in wad.slots if s.off == off)
+        self.assertEqual(raw[:len(self.mesh)], self.mesh)  # written as it is: the slot is uncompressed
+        # A DDS never goes in an uncompressed slot: its bytes would be followed by others
+        self.assertNotIn(self.big[4:100], raw)
+
+
+GAME_VOICE = "ASSETS/Sounds/Wwise2016/VO/en_US/Characters/Ekko/Skins/Base/Ekko_Base_VO_audio.wpk"
+
+
+class LanguageWadTests(ModCase):
+    """The game keeps a champion's voices in its language's WAD; a mod often
+    packs them with the rest. A file goes where the game has its path."""
+
+    def setUp(self):
+        super().setUp()
+        make_wad(self.final / EKKO, {
+            path_hash(SKIN0): make_frame(skin_prop([EKKO_BIN], [GAME_MESH], 41), 3),
+            path_hash(EKKO_BIN): make_frame(prop(size=300), 3),
+        })
+        make_wad(self.final / "Champions" / "Ekko.fr_FR.wad.client", {
+            path_hash(GAME_VOICE): ("raw", noise(40000, 61)),  # stored as it is, as the game's packs are
+        })
+        self.voice = b"r3d2\x01\x00\x00\x00" + noise(30000, 62)
+
+    def test_a_voice_packed_in_the_main_wad_takes_its_slot_in_the_languages(self):
+        from injection.wadalign.wad import wad_toc_file
+
+        mod = mod_package(self.root / "ekko.fantome", {"Ekko.wad.client": {
+            SKIN0: skin_prop([EKKO_BIN], [GAME_MESH], 40),
+            GAME_VOICE: self.voice,
+        }})
+        b = PatchBuilder(self.final, 11)
+        with patch.object(mods_module.log, "warning") as warned:
+            self.assertTrue(b.add(mod))
+            p = b.patch()
+        self.assertEqual([c.args[0] for c in warned.call_args_list if "left out" in c.args[0]], [])
+        wad = next(w for w in p.wads if Path(w.game).name == "Ekko.fr_FR.wad.client")
+        off = wad_toc_file(wad.game)[1][path_hash(GAME_VOICE)]["off"]
+        raw = next(s.data for s in wad.slots if s.off == off)
+        self.assertEqual(raw[:len(self.voice)], self.voice)  # at its own path: nothing points elsewhere
+
+    def test_a_path_the_game_has_nowhere_is_still_a_new_file(self):
+        mod = mod_package(self.root / "ekko.fantome", {"Ekko.wad.client": {
+            SKIN0: skin_prop([EKKO_BIN], [GAME_MESH, MOD_DDS], 40),
+            MOD_DDS: b"DDS " + noise(3000, 63),
+        }})
+        dds = b"DDS " + noise(3000, 63)
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        p = b.patch()
+        # Hosted in a borrowed slot, and the skin pointed there
+        self.assertNotIn(MOD_DDS, self.bin_strings(p, "Ekko.wad.client", SKIN0))
+        hosted = [decompress(s.data) for w in p.wads if Path(w.game).name == "Global.wad.client" for s in w.slots]
+        self.assertTrue(any(data[:len(dds)] == dds for data in hosted))
+        self.assertFalse(any(Path(w.game).name == "Ekko.fr_FR.wad.client" for w in p.wads))
+
+
+class HostOrderTests(unittest.TestCase):
+    """Only a few slots hold a file of several MB: who is given one first."""
+
+    def test_what_the_model_shows_comes_before_packs_of_sounds(self):
+        texture, mesh = b"DDS " + bytes(4000), b'3"\x11\x00' + bytes(3000)
+        voice, animation = b"r3d2\x01\x00\x00\x00" + bytes(9000), b"r3d2anmd" + bytes(2000)
+        bank_ = b"BKHD" + bytes(100)
+        order = sorted([voice, texture, bank_, animation, mesh], key=_host_order)
+        self.assertEqual(order, [bank_, texture, mesh, animation, voice])
+
+    def test_the_biggest_goes_first_among_its_kind(self):
+        """It has the fewest slots that hold it"""
+        small, big = b"DDS " + bytes(100), b"DDS " + bytes(5000)
+        self.assertEqual(sorted([small, big], key=_host_order), [big, small])
+
+    def test_a_pack_of_sounds_is_told_from_an_animation(self):
+        self.assertTrue(_is_sound_pack(b"r3d2\x01\x00\x00\x00" + bytes(20)))
+        self.assertFalse(_is_sound_pack(b"r3d2anmd" + bytes(20)))
+        self.assertFalse(_is_sound_pack(b"r3d2sklt" + bytes(20)))
+        self.assertFalse(_is_sound_pack(b"DDS " + bytes(20)))
+
+
+class MapBinSlotTests(unittest.TestCase):
+    """The map's BIN keeps the slots it needs when a skin is placed after the
+    mods that edit it: the skin takes every big slot it finds."""
+
+    def builder(self):
+        b = object.__new__(PatchBuilder)
+        b.map_id, b.plans = 11, None
+        b.used_pool, b.used_slots = set(), set()
+        b._map_bin_reserved = (set(), set())
+        b.map_bin = ("Map11.wad.client", {"off": 0}, b"game's", b"edited")
+        b.map_rebuilt = True
+        return b
+
+    def placer(self):
+        """A placer whose only slot big enough for the BIN is "big"."""
+        test = self
+
+        class Placer:
+            def __init__(self, builder, used_pool, used_slots, label):
+                self.used_pool, self.used_slots, self.chunks = set(used_pool), set(used_slots), []
+
+            def place_hosted(self, wad, ph, slot, data):
+                if "big" in self.used_pool:
+                    return False
+                self.used_pool.add("big")
+                self.chunks = [("Global.wad.client", {"off": 1}, data)]
+                return True
+
+        return patch.object(mods_module, "ModPlacer", Placer)
+
+    def test_a_skin_placed_after_the_group_leaves_the_bin_its_slot(self):
+        b = self.builder()
+        with self.placer():
+            b.reserve_map_bin()
+            self.assertIn("big", b.used_pool)  # a package placed now does not take it
+            b.used_pool.add("the skin's")
+            b.map_bin = b.map_bin[:3] + (b"edited again by the skin",)
+            chunks = b._place_map_bin()
+        self.assertEqual([c[2] for c in chunks], [b"edited again by the skin"])
+        self.assertEqual(b.used_pool, {"big", "the skin's"})
+
+    def test_without_it_the_skin_takes_the_slot(self):
+        b = self.builder()
+        with self.placer():
+            b.used_pool.add("big")  # the skin was placed first
+            self.assertIsNone(b._place_map_bin())
+
+    def test_a_bin_nothing_edits_keeps_no_slot(self):
+        b = self.builder()
+        b.map_bin = b.map_bin[:3] + (b"game's",)
+        with self.placer():
+            b.reserve_map_bin()
+        self.assertEqual(b.used_pool, set())
+
+
+GAME_EVENTS = "ASSETS/Sounds/Wwise2016/SFX/Characters/Ekko/Skins/Base/Ekko_Base_SFX_events.bnk"
+GAME_EMPTY = "ASSETS/Sounds/Wwise2016/VO/en_US/Characters/Ekko/Skins/Base/Ekko_Base_VO_audio.bnk"
+MOD_EVENTS = "ASSETS/Custom/Sounds/Ekko_Base_SFX_events.bnk"
+MOD_EMPTY = "ASSETS/Custom/Sounds/Ekko_Base_VO_audio.bnk"
+
+
+def bank(stem: str, body: bytes = b"", language: int = 1) -> bytes:
+    """A Wwise bank named *stem* (its ID is the name's hash, as the game's are) holding *body*."""
+    from injection.wadalign.build import wwise_hash
+
+    header = struct.pack("<III", 0x91, wwise_hash(stem), language) + bytes(28)
+    data = b"BKHD" + struct.pack("<I", len(header)) + header
+    return data + (b"DATA" + struct.pack("<I", len(body)) + body if body else b"")
+
+
+class BankTests(ModCase):
+    """A custom skin's sound banks: the game loads a bank by its file's name."""
+
+    def setUp(self):
+        super().setUp()
+        make_wad(self.final / EKKO, {
+            path_hash(SKIN0): make_frame(skin_prop([EKKO_BIN], [GAME_EVENTS, GAME_EMPTY], 41), 3),
+            path_hash(EKKO_BIN): make_frame(prop(size=300), 3),
+            path_hash(GAME_EVENTS): make_frame(bank("Ekko_Base_SFX_events", noise(6000, 80)), 3),
+        })
+        make_wad(self.final / "Champions" / "Ekko.fr_FR.wad.client", {
+            path_hash(GAME_EMPTY): ("raw", bank("Ekko_Base_VO_audio", language=2)),  # too small to ever write
+        })
+        self.events = bank("Ekko_Base_SFX_events", noise(3000, 81))
+        self.mod = mod_package(self.root / "ekko.fantome", {"Ekko.wad.client": {
+            SKIN0: skin_prop([EKKO_BIN], [MOD_EVENTS, MOD_EMPTY], 40),
+            MOD_EVENTS: self.events,
+            MOD_EMPTY: bank("Ekko_Base_VO_audio", language=1),  # the same empty bank, made for another language
+        }})
+
+    def test_a_bank_takes_the_slot_of_the_same_name_its_skin_frees_never_another_kind_s(self):
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(self.mod))
+        p = b.patch()
+
+        names = self.bin_strings(p, "Ekko.wad.client", SKIN0)
+        self.assertIn(GAME_EVENTS, names)
+        self.assertNotIn(MOD_EVENTS, names)
+        placed = self.slot_bytes(p, "Ekko.wad.client", GAME_EVENTS)
+        self.assertEqual(placed[:4], b"BKHD")
+        self.assertEqual(placed[-3008:], self.events[-3008:])  # its content, after a header padded to the slot
+        for w in p.wads:
+            if Path(w.game).name == "Global.wad.client":
+                for slot in w.slots:
+                    self.assertNotEqual(decompress(slot.data)[:4], b"BKHD")
+
+    def test_an_audio_bank_goes_to_another_skin_s_audio_slot_never_to_a_slot_of_another_kind(self):
+        from injection.wadalign.build import wwise_hash
+        from injection.wadalign.wad import wad_toc_file
+
+        game_audio = "ASSETS/Sounds/Wwise2016/SFX/Characters/Ekko/Skins/Base/Ekko_Base_SFX_audio.bnk"
+        other_audio = "ASSETS/Sounds/Wwise2016/SFX/Characters/Ekko/Skins/Skin01/Ekko_Skin01_SFX_audio.bnk"
+        mod_audio = "ASSETS/Custom/Sounds/Ekko_Base_SFX_audio.bnk"
+        make_wad(self.final / EKKO, {
+            path_hash(SKIN0): make_frame(skin_prop([EKKO_BIN], [game_audio], 41), 3),
+            path_hash(EKKO_BIN): make_frame(prop(size=300), 3),
+            path_hash("data/characters/ekko/skins/skin1.bin"): make_frame(skin_prop([EKKO_BIN], [other_audio], 42), 3),
+            path_hash(game_audio): ("raw", bank("Ekko_Base_SFX_audio", noise(9000, 82))),  # its own size: no room
+            path_hash(other_audio): ("raw", bank("Ekko_Skin01_SFX_audio", noise(30000, 83))),
+        })
+        mine = bank("Ekko_Base_SFX_audio", noise(9000, 84))
+        mod = mod_package(self.root / "audio.fantome", {"Ekko.wad.client": {
+            SKIN0: skin_prop([EKKO_BIN], [mod_audio], 40), mod_audio: mine}})
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        p = b.patch()
+
+        self.assertIn(other_audio, self.bin_strings(p, "Ekko.wad.client", SKIN0))
+        wad = next(w for w in p.wads if Path(w.game).name == "Ekko.wad.client")
+        off = wad_toc_file(wad.game)[1][path_hash(other_audio)]["off"]
+        raw = next(s.data for s in wad.slots if s.off == off)
+        self.assertEqual(raw[-9008:], mine[-9008:])  # written as it is, its header padded
+        self.assertEqual(struct.unpack_from("<I", raw, 12)[0], wwise_hash("Ekko_Skin01_SFX_audio"))
+        for w in p.wads:  # nowhere else: a bank outside a bank slot plays nothing
+            for slot in w.slots:
+                if not (Path(w.game).name == "Ekko.wad.client" and slot.off == off):
+                    self.assertNotIn(mine[-200:], slot.data)
+
+    def test_an_empty_bank_at_its_own_path_is_the_game_s_own_and_is_not_written(self):
+        # An announcer made for another language ships it: its 48 raw bytes can never be written
+        mod = mod_package(self.root / "own.fantome", {
+            "Ekko.wad.client": {SKIN0: skin_prop([EKKO_BIN], [GAME_EVENTS, GAME_EMPTY], 44)},
+            "Ekko.fr_FR.wad.client": {GAME_EMPTY: bank("Ekko_Base_VO_audio", language=1)},
+        })
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        self.assertNotIn("Ekko.fr_FR.wad.client", [Path(w.game).name for w in b.patch().wads])
+
+    def test_a_bank_holding_nothing_is_the_game_s_own_of_the_same_id(self):
+        self.assertTrue(mods_module._same_empty_bank(bank("A_audio", language=1), bank("A_audio", language=2)))
+        self.assertFalse(mods_module._same_empty_bank(bank("A_audio"), bank("B_audio")))
+        self.assertFalse(mods_module._same_empty_bank(bank("A_audio", b"xxxx"), bank("A_audio", b"yyyy")))
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(self.mod))
+        names = self.bin_strings(b.patch(), "Ekko.wad.client", SKIN0)
+        self.assertIn(GAME_EMPTY, names)
+        self.assertNotIn(MOD_EMPTY, names)
+
+
+F_DEFAULT = "ASSETS/UX/Fonts/Spiegel-Regular.otf"
+F_JA = "ASSETS/UX/Fonts/SpiegelJa-Regular.ttf"
+F_KO = "ASSETS/UX/Fonts/UttumDotum.ttf"
+F_FR = "ASSETS/UX/Fonts/SpiegelFr-Regular.ttf"
+F_FALLBACK = "ASSETS/UX/Fonts/arialuni.ttf"
+
+
+def fonts_bin() -> bytes:
+    """The game's description of its fonts: a font type with a default font and
+    one per language, and a family naming a font some languages also use."""
+    from injection.wadalign.bintree import EMBED, LIST2, STRING, BinObject, Field, Struct, Value, encode_object, fnv1a
+
+    def entry(font, locale=None):
+        fields = [Field(fnv1a("localeName"), Value(STRING, locale.encode()))] if locale else []
+        fields.append(Field(fnv1a("mFontFilePath"), Value(STRING, font.encode())))
+        return Value(EMBED, Struct(fnv1a("FontLocaleType"), fields))
+    font_type = BinObject(1, fnv1a("FontType"), [Field(fnv1a("localeTypes"), Value(LIST2, (EMBED, [
+        entry(F_DEFAULT), entry(F_JA, "ja_jp"), entry(F_KO, "ko_kr"), entry(F_FR, "fr_fr"), entry(F_FALLBACK, "zh_cn"),
+    ])))])
+    family = BinObject(2, fnv1a("FontFamily"), [Field(fnv1a("FilePath"), Value(STRING, F_FALLBACK.encode()))])
+    pb = PropBin(3, [], [o.class_hash for o in (font_type, family)], [encode_object(o) for o in (font_type, family)])
+    return pb.to_bytes()
+
+
+class FontHostTests(ModCase):
+    """The fonts of languages the client is not in lend their slots (several MB each in the game)."""
+
+    def setUp(self):
+        super().setUp()
+        fonts = {
+            path_hash("ux/fonts"): make_frame(fonts_bin(), 3),
+            path_hash(F_DEFAULT): make_frame(noise(900, 60), 3),
+            path_hash(F_JA): make_frame(noise(50000, 61), 3),
+            path_hash(F_KO): make_frame(noise(45000, 62), 3),
+            path_hash(F_FR): make_frame(noise(60000, 63), 3),
+            path_hash(F_FALLBACK): make_frame(noise(70000, 64), 3),
+        }
+        make_wad(self.final / "UI.wad.client", fonts)
+        make_wad(self.final / "UI.fr_FR.wad.client", {path_hash("x.txt"): make_frame(noise(300, 65), 3)})
+        fonts[path_hash(F_KO)] = make_frame(noise(45000, 66), 3)  # this copy differs from UI.wad's
+        fonts[path_hash(FONT_SMALL)] = make_frame(noise(3000, 2), 3)
+        fonts[path_hash(FONT_BIG)] = make_frame(noise(9000, 3), 3)
+        fonts[path_hash(FONT_CONFIG)] = make_frame(noisy_prop([FONT_SMALL, FONT_BIG], seed=11), 3)
+        make_wad(self.final / "Bootstrap.windows.wad.client", fonts)
+
+    def test_only_fonts_no_default_family_or_client_language_names_are_other_languages(self):
+        self.assertEqual(mods_module.other_language_fonts(fonts_bin(), {"fr_fr"}), sorted([F_JA, F_KO]))
+        self.assertEqual(mods_module.other_language_fonts(fonts_bin(), {"ja_jp"}), sorted([F_FR, F_KO]))
+
+    def test_a_big_file_goes_in_such_a_font_s_slot_in_both_wads_shipping_it(self):
+        mesh = b'3"\x11\x00' + noise(40000, 70)  # bigger than any slot of Global
+        new_mesh = "ASSETS/Characters/Custom/Skin/body.skn"
+        make_wad(self.final / "Maps" / "Shipping" / "Map11.wad.client",
+                 {path_hash(MAP_BIN): make_frame(noise(1500, 9), 3)})
+        mod = mod_package(self.root / "custom.fantome", {"Map11.wad.client": {
+            MAP_BIN: noisy_prop([new_mesh], seed=30), new_mesh: mesh}})
+        b = PatchBuilder(self.final, 11)
+        self.assertEqual(b.client_locales(), {"fr_fr"})
+        # The Korean font's two copies differ: only the Japanese one is borrowed
+        self.assertEqual([row[0] for row in b.host_pool().slots if row[0].endswith((".ttf", ".otf"))], [F_JA])
+        self.assertTrue(b.add(mod))
+        p = b.patch()
+
+        names = set(prop_strings(self.slot_bytes(p, "Map11.wad.client", MAP_BIN)).values())
+        for host in [n for n in names if n in HOSTS]:
+            names |= set(prop_strings(self.slot_bytes(p, "Global.wad.client", host)).values())
+        self.assertIn(F_JA, names)
+        for wad in ("UI.wad.client", "Bootstrap.windows.wad.client"):
+            self.assertEqual(self.slot_bytes(p, wad, F_JA)[:len(mesh)], mesh)
+
+    def test_a_font_slot_whose_twin_another_mod_wrote_is_not_borrowed(self):
+        # A font mod replaces that font in one of the two WADs: both copies go together or not at all
+        mesh = b'3"\x11\x00' + noise(40000, 70)
+        new_mesh = "ASSETS/Characters/Custom/Skin/body.skn"
+        make_wad(self.final / "Maps" / "Shipping" / "Map11.wad.client",
+                 {path_hash(MAP_BIN): make_frame(noise(1500, 9), 3)})
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod_package(self.root / "font.fantome",
+                                          {"Bootstrap.windows.wad.client": {F_JA: ttf(30000, 71)}})))
+        b.add(mod_package(self.root / "custom.fantome", {"Map11.wad.client": {
+            MAP_BIN: noisy_prop([new_mesh], seed=30), new_mesh: mesh}}))
+        p = b.patch()  # two chunks on one slot would not pass
+        self.assertEqual(self.slot_bytes(p, "Bootstrap.windows.wad.client", F_JA)[:30000], ttf(30000, 71))
+        self.assertNotIn("UI.wad.client", [Path(w.game).name for w in p.wads])
+
+
+class GroupTests(ModCase):
+    """The mods every game shares are placed as one group, kept and read back."""
+
+    def test_a_group_is_read_back_and_a_package_after_it_keeps_its_own_plan(self):
+        plans = self.root / "plans"
+        font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 1)}})
+        rift = mod_package(self.root / "rift.fantome", {"Map11.wad.client": {MAP_BIN: prop(size=5000)}})
+
+        def build(packages):
+            b = PatchBuilder(self.final, 11, plan_dir=plans)
+            self.assertEqual(b.add_base(packages), [True] * len(packages))
+            return b, [(Path(w.game).name, [(s.off, s.data) for s in w.slots]) for w in b.patch().wads]
+        _b, first = build([font, rift])
+        with patch.object(mods_module.ModPlacer, "place", side_effect=AssertionError("placed again")):
+            b, again = build([font, rift])
+        self.assertEqual(again, first)
+        self.assertEqual(b.skins, ["font.fantome", "rift.fantome"])
+        # Another order or another set is another group
+        with patch.object(PatchBuilder, "_load_group", side_effect=AssertionError("read back")):
+            build([rift, font])
+
+    def test_the_shared_slots_have_two_sides_so_placements_made_apart_do_not_meet(self):
+        hosts = [f"assets/ux/tft/side_{i}.tex" for i in range(24)]
+        make_wad(self.final / "Global.wad.client", {path_hash(p): make_frame(noise(20000, i), 3) for i, p in enumerate(hosts)})
+        (self.root / "host_slots.json").write_text(json.dumps({"slots": hosts}))
+        pool = PatchBuilder(self.final, 11).host_pool()
+        taken = {side: [ph for _p, ph, _e, _w in pool.candidates(100, 100, lambda w, ph: True, side=side)]
+                 for side in (0, 1)}
+        own = {side: [ph for ph in taken[side] if (ph >> 3) & 1 == side] for side in (0, 1)}
+        self.assertTrue(own[0] and own[1], "the test's slots are on both sides")
+        for side in (0, 1):
+            self.assertEqual(taken[side][:len(own[side])], own[side])  # its own side first
+            self.assertEqual(len(taken[side]), len(hosts))  # then the other's, when its own has none left
+        self.assertFalse(set(own[0]) & set(own[1]))
+
+
+class PlanTests(ModCase):
+    """A package's placement is kept and reused while the game is the same."""
+
+    def build(self, mod, plans):
+        b = PatchBuilder(self.final, 11, plan_dir=plans)
+        self.assertTrue(b.add(mod))
+        return b.patch()
+
+    def test_a_placement_the_map_played_no_part_in_is_kept_for_every_map(self):
+        # The first game on another map found no plan and placed every package again
+        plans = self.root / "plans"
+        font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 1)}})
+        on_rift = self.build(font, plans)
+        with patch.object(mods_module.ModPlacer, "place", side_effect=AssertionError("placed again")):
+            b = PatchBuilder(self.final, 12, plan_dir=plans)
+            self.assertTrue(b.add(font))
+        self.assertEqual([(w.game, [s.data for s in w.slots]) for w in b.patch().wads],
+                         [(w.game, [s.data for s in w.slots]) for w in on_rift.wads])
+
+    def test_a_placement_that_used_the_map_is_kept_for_that_map_only(self):
+        plans = self.root / "plans"
+        rift = mod_package(self.root / "rift.fantome", {"Map11.wad.client": {MAP_BIN: prop(size=300)}})
+        self.build(rift, plans)
+        b = PatchBuilder(self.final, 12, plan_dir=plans)
+        self.assertTrue(b.add(rift))
+        self.assertEqual(b.patch().wads, [])  # placed anew for map 12: nothing of it is for that map
+
+    def test_a_kept_placement_gives_the_same_patch_and_a_game_update_drops_it(self):
+        import injection.wadalign.plans as plans_module
+
+        plans = self.root / "plans"
+        mod = mod_package(self.root / "font.fantome",
+                          {"Bootstrap.windows.wad.client": {FONT_SMALL: self.font, FONT_BIG: self.font}})
+        first = self.build(mod, plans)
+        self.assertEqual(len(list(plans.glob("*.plan"))), 1)
+        plans_module._CACHES.clear()  # a new session: read from disk
+        with patch.object(mods_module.ModPlacer, "place", side_effect=AssertionError("placed anew")):
+            again = self.build(mod, plans)
+        self.assertEqual([(w.game, [(s.off, s.data) for s in w.slots]) for w in again.wads],
+                         [(w.game, [(s.off, s.data) for s in w.slots]) for w in first.wads])
+
+        # The game updates: the kept placement no longer applies, the package is placed anew
+        import os
+        import time
+        boot = self.final / "Bootstrap.windows.wad.client"
+        os.utime(boot, ns=(time.time_ns(), time.time_ns() + 10**9))
+        make_wad(boot, {
+            path_hash(FONT_SMALL): make_frame(noise(3000, 2), 3),
+            path_hash(FONT_BIG): make_frame(noise(9001, 3), 3),
+            path_hash(FONT_CONFIG): make_frame(noisy_prop([FONT_SMALL, FONT_BIG], seed=11), 3),
+        })
+        updated = self.build(mod, plans)
+        self.assertTrue(updated.wads)
+        self.assertNotEqual([s.data for w in updated.wads for s in w.slots],
+                            [s.data for w in first.wads for s in w.slots])

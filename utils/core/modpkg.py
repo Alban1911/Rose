@@ -252,6 +252,31 @@ class ModPackage:
         source = self._layout()[relative_path]
         return len(source) if isinstance(source, bytes) else source.uncompressed_size
 
+    def layer_files(self) -> Iterator[tuple[str, int, str, int, "_Record"]]:
+        """(layer, layer priority, WAD file name, path hash, record) of every
+        game file of every layer, as the injection places them."""
+        for record in self.records:
+            if record.layer_index == _NONE:
+                continue  # metadata
+            name, priority = self.layers[record.layer_index]
+            if record.wad_index != _NONE:
+                folder, path_hash = self.wads[record.wad_index].lower(), record.path_hash
+            else:
+                folder, path_hash = _legacy_wad_path(self.paths[record.path_index])
+            if folder is None or not _WAD_FOLDER.fullmatch(folder):
+                continue
+            if not folder.endswith(".client"):
+                folder += ".client"
+            yield name, priority, folder, path_hash, record
+
+    def layer_game_data(self) -> dict:
+        """{layer name: its GameData document} from the package metadata."""
+        out = {}
+        for layer in self.metadata().get("layers") or []:
+            if isinstance(layer, dict) and layer.get("name") and layer.get("game_data"):
+                out[str(layer["name"])] = layer["game_data"]
+        return out
+
     def iter_files(self) -> Iterator[tuple[str, bytes]]:
         """(relative path, bytes) of every file in the unpacked mod, sorted by path"""
         for relative_path in self.file_paths():

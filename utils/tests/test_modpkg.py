@@ -374,8 +374,8 @@ class ModpkgModTests(unittest.TestCase):
         storage = ModStorageService(mods_root=self.root / "mods")
         archive, mod_name, _ = storage.import_mod_file(266, self.package, [266001])
         self.assertEqual(mod_name, "old-aatrox_1.2.0")
-        # Stored as a .fantome: the package's base layer, unpacked once
-        self.assertEqual(archive.name, "old-aatrox_1.2.0.fantome")
+        # Stored as it came: Rose reads the package from its table of contents
+        self.assertEqual(archive.name, "old-aatrox_1.2.0.modpkg")
         with ModFiles(archive) as files:
             self.assertEqual(files.read(f"WAD/aatrox.wad.client/{SKIN0_HASH:016x}.bin"), b"skin" * 1000)
         self.assertEqual(archive.with_suffix(".webp").read_bytes(), b"RIFF-webp")
@@ -400,14 +400,24 @@ class ModpkgModTests(unittest.TestCase):
         mod = storage.saved_mod(f"voiceover/{stored.name}")
         self.assertEqual((mod.identity, mod.source), (f"voiceover/{stored.name}", RoseFile.at(stored)))
 
-    def test_a_custom_skins_package_is_still_converted(self):
-        """The injection applies a custom skin as a .fantome package"""
+    def test_a_custom_skins_package_is_stored_as_it_came_too(self):
+        """The injection reads a .modpkg's layers as they are: converting it lost them"""
+        storage = ModStorageService(mods_root=self.root / "mods")
+        with patch("injection.mods.storage.extract_mod_archive", side_effect=AssertionError("unpacked")):
+            archive, *_ = storage.import_mod_file(266, self.package, [266001])
+
+        self.assertEqual(archive.suffix, ".modpkg")
+        self.assertEqual(archive.read_bytes(), self.package.read_bytes())
+
+    def test_a_renamed_skin_package_keeps_what_rose_knows_of_it(self):
+        """It has no ZIP index to be found by: the file the user picked is what is stored"""
+        storage = ModStorageService(mods_root=self.root / "mods")
+        archive, *_ = storage.import_mod_file(266, self.package, [266001])
+        renamed = archive.with_name("renamed.modpkg")
+        archive.rename(renamed)
         storage = ModStorageService(mods_root=self.root / "mods")
 
-        archive, *_ = storage.import_mod_file(266, self.package, [266001])
-
-        self.assertEqual(archive.suffix, ".fantome")
-        self.assertFalse(is_modpkg(archive))
+        self.assertEqual([entry.mod_name for entry in storage.list_mods_for_skin(266001)], ["renamed"])
 
     def test_a_package_dropped_in_storage_is_listed(self):
         storage = ModStorageService(mods_root=self.root / "mods")

@@ -4,8 +4,8 @@
 Mod storage service
 Handles mods organized by category: skins, maps, fonts, announcers, others
 
-A mod is stored as an archive, as it is: a .fantome or .zip is kept as it
-came, as is a category's .modpkg; a custom skin's .modpkg is converted once.
+A mod is stored as an archive, as it is: a .fantome, .zip or .modpkg is kept
+as it came (the injection reads each as it is).
 Its preview image and description sit beside it under its name (<name>.png / <name>.webp,
 <name>.txt). Mods stored as folders by an earlier Rose are packed into
 archives once, when Rose starts (convert_folder_mod).
@@ -224,6 +224,7 @@ class ModStorageService:
         parent_dir: Path,
         targets: tuple[int, ...] = (),
         skin: bool = True,
+        map_id: Optional[int] = None,
     ) -> AddedMod:
         """Store one user-selected mod archive in *parent_dir*
         (_write_stored_archive), its preview image beside it, and register it
@@ -249,13 +250,12 @@ class ModStorageService:
                 picked_file_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         parent_dir.mkdir(parents=True, exist_ok=True)
         mod_name, target = self._choose_archive_destination(parent_dir, base_name)
-        keeps_package = not skin and source.suffix.lower() == MODPKG_SUFFIX
-        if keeps_package:
+        if source.suffix.lower() == MODPKG_SUFFIX:
             target = target.with_suffix(MODPKG_SUFFIX)
         temporary = parent_dir / f"{self.IMPORT_TEMP_PREFIX}{uuid.uuid4().hex}.tmp"
         index_hash = None
         try:
-            self._write_stored_archive(source, temporary, mod_name, keep_package=keeps_package)
+            self._write_stored_archive(source, temporary, mod_name)
             if skin:
                 index_hash = archive_index_hash(temporary)
             temporary.replace(target)
@@ -264,7 +264,7 @@ class ModStorageService:
         image = self._write_image_sidecar(target)
         try:
             saved_manifest.add_saved_mod(self.mods_root, target, targets,
-                                         source_hash=picked_file_hash, index_hash=index_hash)
+                                         source_hash=picked_file_hash, index_hash=index_hash, map_id=map_id)
         except Exception:
             for written in (target, image):
                 if written is not None:
@@ -273,21 +273,17 @@ class ModStorageService:
         self._champion_listing_cache.clear()
         return AddedMod(target, mod_name)
 
-    def _write_stored_archive(self, source: Path, dest: Path, mod_name: str,
-                              keep_package: bool = False) -> None:
+    def _write_stored_archive(self, source: Path, dest: Path, mod_name: str) -> None:
         """Write at *dest* the archive stored for the mod archive *source*.
 
         A .fantome or .zip that names its mod (META/info.json) is stored as
         it came, after the checks an extraction makes, whatever its
-        compression. So is a .modpkg with *keep_package* (a category's: Rose
-        reads it from its table of contents, ModFiles), after the checks
-        unpacking it makes. A custom skin's .modpkg, or an archive without
-        META/info.json, is unpacked and packed into a .fantome.
+        compression. So is a .modpkg (Rose reads it from its table of
+        contents: ModFiles, and the injection its layers), after the checks
+        unpacking it makes. An archive without META/info.json is unpacked and
+        packed into a .fantome.
         """
         if source.suffix.lower() == MODPKG_SUFFIX:
-            if not keep_package:
-                self._repack(source, dest, mod_name, metadata=False)
-                return
             check_modpkg(source)
             shutil.copyfile(source, dest)
             return
@@ -296,11 +292,11 @@ class ModStorageService:
             raise ValueError("The selected mod archive contains no files")
         has_info = any(name.replace("\\", "/").lstrip("/").casefold() == _INFO_KEY for name in names)
         if not has_info:
-            self._repack(source, dest, mod_name, metadata=True)
+            self._repack(source, dest, mod_name)
         else:
             shutil.copyfile(source, dest)
 
-    def _repack(self, source: Path, dest: Path, mod_name: str, metadata: bool) -> None:
+    def _repack(self, source: Path, dest: Path, mod_name: str) -> None:
         with tempfile.TemporaryDirectory(
             prefix=self.IMPORT_TEMP_PREFIX, dir=str(dest.parent), ignore_cleanup_errors=True,
         ) as unpacked:
@@ -308,7 +304,7 @@ class ModStorageService:
             extract_mod_archive(source, unpacked_dir)
             if not any(unpacked_dir.iterdir()):
                 raise ValueError("The selected mod archive contains no files")
-            write_fantome_zip(unpacked_dir, dest, metadata=metadata, name=mod_name)
+            write_fantome_zip(unpacked_dir, dest, metadata=True, name=mod_name)
 
     # Larger previews are not copied out of an archive (a broken or odd mod)
     MAX_SIDECAR_IMAGE_BYTES = 32 * 1024 * 1024
@@ -734,11 +730,13 @@ class ModStorageService:
         self,
         category: str,
         source_path: str | Path,
+        map_id: Optional[int] = None,
     ) -> AddedMod:
-        """Add one user-selected mod archive to a category's folder (_add_archive)."""
+        """Add one user-selected mod archive to a category's folder (_add_archive).
+        *map_id*: the map a map mod is for."""
         if category not in self.MOD_CATEGORIES:
             raise ValueError(f"Unsupported mod category: {category}")
-        return self._add_archive(source_path, self.mods_root / category, skin=False)
+        return self._add_archive(source_path, self.mods_root / category, skin=False, map_id=map_id)
 
     def list_mods_for_skin(self, skin_id: int | str) -> List[SkinModEntry]:
         """Return mods for a skin, including champion-level target metadata."""
@@ -809,10 +807,28 @@ class ModStorageService:
                     "path": mod.identity,
                     "updatedAt": mod.updated_at,
                     "description": self._read_mod_description(mod),
+                    **({"map": self.map_of(mod)} if category == self.CATEGORY_MAPS else {}),
                     **mod.source.plugin_fields(),
                 }
                 for mod in saved_manifest.iter_saved_mods(self.mods_root, category)
             ]
+
+    @staticmethod
+    def map_of(mod: SavedMod) -> Optional[int]:
+        """The map a saved map mod is for: the one picked when it was added,
+        else the one its own files are for (a mod added by an older Rose, or
+        dropped in the folder), else None."""
+        picked = mod.metadata.get(saved_manifest.MAP_ID)
+        if isinstance(picked, int) and not isinstance(picked, bool):
+            return picked
+        copy = mod.rose_copy
+        if copy is not None and copy.is_file():
+            from injection.wadalign.mods import package_maps
+
+            maps = package_maps(copy)
+            if len(maps) == 1:
+                return maps[0]
+        return None
 
     @staticmethod
     def _to_int(value: int | str) -> Optional[int]:

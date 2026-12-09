@@ -465,6 +465,7 @@ def main() -> None:
                 run_launcher(
                     dev_mode=args.dev,
                     test_download_fail=getattr(args, 'test_download_fail', False),
+                    sync_skins=getattr(args, 'download_skins', True),
                 )
             except ModuleNotFoundError as err:
                 print(f"[Launcher] Unable to import launcher module: {err}")

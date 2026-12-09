@@ -40,6 +40,9 @@ from utils.system.admin_utils import (
 
 log = logging.getLogger(__name__)
 
+# The map a game is on before a lobby says otherwise: Summoner's Rift
+DEFAULT_MAP_ID = 11
+
 
 def _is_unc_path(path_value: str) -> bool:
     """Return True for UNC/device paths that can trigger network auth/probing."""
@@ -103,6 +106,13 @@ def _mod_thumbnail_details(
     quoted_path = quote(relative_path, safe="/")
     version = thumbnail_path.stat().st_mtime_ns
     return relative_path, f"http://127.0.0.1:{port}/mod-asset/{quoted_path}?v={version}"
+
+
+# What the user is told of a mod prepared for another game version
+NEEDS_REFRESH = "This mod needs a refresh for this game version"
+
+# The phases in which no mod is refreshed (champion select builds the selection, a game holds the files)
+_NO_REFRESH_PHASES = ("ChampSelect", "GameStart", "InProgress", "Reconnect")
 
 
 def _unavailable(source: ModSource) -> Optional[str]:
@@ -347,6 +357,8 @@ class MessageHandler:
             self._handle_request_manage_category_mods(payload)
         elif payload_type == "request-maps":
             self._handle_request_maps(payload)
+        elif payload_type == "request-game-maps":
+            self._send_response(json.dumps({"type": "game-maps-response", "maps": self._game_maps()}))
         elif payload_type == "request-fonts":
             self._handle_request_fonts(payload)
         elif payload_type == "request-announcers":
@@ -356,6 +368,10 @@ class MessageHandler:
         elif payload_type == "request-others":
             # Backwards compatible: treat as a request for the "others" category only
             self._handle_request_category_mods({"category": self.mod_storage.CATEGORY_OTHERS})
+        elif payload_type == "request-mods-refresh-state":
+            self._send_response(json.dumps(self._refresh_state()))
+        elif payload_type == "refresh-mods":
+            self._handle_refresh_mods(payload)
         elif payload_type == "select-skin-mod":
             self._handle_select_skin_mod(payload)
         elif payload_type in ("select-map", "select-font", "select-announcer"):
@@ -814,9 +830,20 @@ class MessageHandler:
                     entries.append({"ts": ts_part.strip(), "msg": msg.strip(), "fix": (fix or "").strip()})
                 i += 1
 
-            def _summarize(msg: str, fix: str) -> Optional[dict]:
+            # Reports the panel words itself, by their own code: what their
+            # advice mentions (the Injection Threshold) does not make them
+            # a base skin warning
+            own_texts = {
+                "INJECTION_GAME_RUNNING": "The game had already started",
+                "INJECTION_FILES_LOCKED": "A game file was in use by another program",
+                "GAME_FILES_NEED_REPAIR": "League's files could not be restored",
+            }
+
+            def _summarize(msg: str, fix: str, code: str = "") -> Optional[dict]:
                 ml = (msg or "").lower()
                 fl = (fix or "").lower()
+                if code in own_texts:
+                    return {"code": code, "text": own_texts[code]}
 
                 # Filter out "not actually an error" noise
                 if "injection skipped" in ml and "base skin selected" in ml:
@@ -891,23 +918,27 @@ class MessageHandler:
                     short = short[:57] + "..."
                 return {"code": "", "text": short or ""} if (short or "") else None
 
-            def _summary_key(msg: str, fix: str) -> str:
-                summary_obj = _summarize(msg, fix)
+            def _summary_key(msg: str, fix: str, code: str = "") -> str:
+                summary_obj = _summarize(msg, fix, code)
                 return (summary_obj.get("text") or "").strip() if summary_obj else ""
 
             if delete_keys:
                 # Drop older duplicates too, or they would take the deleted entry's place
                 remove_issues(
-                    lambda msg_line, fix_line: _summary_key(msg_line.split(" | ", 1)[1].strip(), fix_line.strip())
-                    in delete_keys
+                    lambda msg_line, fix_line: _summary_key(
+                        msg_line.split(" | ", 1)[1].strip(), fix_line.strip(),
+                        parse_stamp(msg_line.split(" | ", 1)[0]).code) in delete_keys
                 )
-                entries = [e for e in entries if _summary_key(e.get("msg", ""), e.get("fix", "")) not in delete_keys]
+                entries = [e for e in entries
+                           if _summary_key(e.get("msg", ""), e.get("fix", ""), parse_stamp(e.get("ts", "")).code)
+                           not in delete_keys]
 
             # Keep last N unique summaries (most recent occurrences), most recent first
             seen: set[str] = set()
             out: list[dict] = []
             for ent in reversed(entries):
-                summary_obj = _summarize(ent.get("msg", ""), ent.get("fix", ""))
+                stamp = parse_stamp(ent.get("ts", ""))
+                summary_obj = _summarize(ent.get("msg", ""), ent.get("fix", ""), stamp.code)
                 if not summary_obj:
                     continue
                 summary_text = (summary_obj.get("text") or "").strip()
@@ -916,7 +947,6 @@ class MessageHandler:
                 if summary_text in seen:
                     continue
                 seen.add(summary_text)
-                stamp = parse_stamp(ent.get("ts", ""))
                 when = stamp.when
                 payload = {
                     "ts": datetime.fromtimestamp(when).strftime("%d/%m/%y %H:%M") if when is not None else ent.get("ts", ""),
@@ -1080,7 +1110,121 @@ class MessageHandler:
             "thumbnailRelativePath": thumbnail_relative_path,
             "thumbnailUrl": thumbnail_url,
             "imageEditable": _image_editable(entry.path),
+            "needsRefresh": self._needs_refresh(entry.path),
         }
+
+    # -- mods to refresh
+
+    _refresh_running = False  # a refresh the plugins asked for is under way
+
+    def _backend(self):
+        injector = getattr(getattr(self, "injection_manager", None), "injector", None)
+        return getattr(injector, "backend", None)
+
+    def _needs_refresh(self, path) -> bool:
+        """Whether a saved mod has no placement for this game version (a game
+        or Rose update since it was prepared): it is refreshed before it can
+        be selected. False when it cannot be told (no game folder yet)."""
+        backend = self._backend()
+        try:
+            return backend is not None and backend.needs_refresh(Path(path)) is True
+        except Exception as e:  # noqa: BLE001 - not told as outdated on a doubt
+            log.debug(f"[SkinMonitor] Could not check whether {path} needs a refresh: {e}")
+            return False
+
+    def _listed_mods(self, category: str) -> list:
+        """A category's saved mods as the plugins list them, each saying
+        whether it needs a refresh."""
+        mods = self.mod_storage.list_mods_for_category(category)
+        root = self.mod_storage.mods_root
+        for listed in mods:
+            listed["needsRefresh"] = self._needs_refresh(root / str(listed.get("id") or ""))
+        return mods
+
+    def _cannot_select(self, source: ModSource) -> Optional[str]:
+        """Why a picked saved mod cannot be selected, as the user is told;
+        None when it can."""
+        error = _unavailable(source)
+        path = getattr(source, "path", None)
+        if error is None and path is not None and self._needs_refresh(path):
+            error = NEEDS_REFRESH
+        return error
+
+    def _refresh_state(self) -> dict:
+        """The saved mods that need a refresh, for the settings."""
+        from injection.core.backend import stored_mods
+
+        root = self.mod_storage.mods_root if self.mod_storage else None
+        stale = []
+        for path in stored_mods():
+            if self._needs_refresh(path):
+                try:
+                    identity = path.relative_to(root).as_posix() if root else path.name
+                except ValueError:
+                    identity = path.name
+                stale.append({"id": identity, "name": path.stem, "category": identity.split("/")[0]})
+        return {"type": "mods-refresh-state", "mods": stale, "running": self._refresh_running,
+                "allowed": self._refresh_allowed()}
+
+    def _refresh_allowed(self) -> bool:
+        """Mods are refreshed outside champion select and games: Rose builds
+        the selection there, and the game's files are not its own in a game."""
+        return getattr(self.shared_state, "phase", None) not in _NO_REFRESH_PHASES
+
+    def _handle_refresh_mods(self, payload: dict) -> None:
+        """Refresh the saved mods the plugin names (their ids), or every one
+        that needs it (all): each is placed again for this game version, as
+        when it was added. In the background, telling the plugins as it goes."""
+        backend = self._backend()
+        if backend is None or not self.mod_storage:
+            self._send_response(json.dumps({"type": "mods-refresh-result", "success": False,
+                                            "error": "The injector is not ready"}))
+            return
+        if not self._refresh_allowed():
+            self._send_response(json.dumps({"type": "mods-refresh-result", "success": False,
+                                            "error": "Mods are refreshed outside champion select and games"}))
+            return
+        if self._refresh_running:
+            return
+        root = self.mod_storage.mods_root
+        if payload.get("all"):
+            from injection.core.backend import stored_mods
+
+            paths = [p for p in stored_mods() if self._needs_refresh(p)]
+        else:
+            paths = []
+            for identity in payload.get("ids") or []:
+                relative = str(identity or "").replace("\\", "/").strip("/")
+                if _is_safe_relative_path(relative) and (root / relative).is_file():
+                    paths.append(root / relative)
+        self._refresh_running = True
+
+        def run() -> None:
+            refreshed, failed = 0, []
+            try:
+                for n, path in enumerate(paths):
+                    if not self._refresh_allowed():
+                        break  # a champion select began: the rest waits
+                    self._send_response(json.dumps({"type": "mods-refresh-progress", "done": n,
+                                                    "total": len(paths), "name": path.stem}))
+                    try:
+                        result = backend.place_now(path)
+                    except Exception as e:  # noqa: BLE001 - the others still go
+                        log.warning(f"[SkinMonitor] Could not refresh {path.name}: {e}")
+                        result = None
+                    if result is not None and not backend.needs_refresh(path):
+                        refreshed += 1
+                    else:
+                        failed.append(path.stem)
+            finally:
+                self._refresh_running = False
+            log.info(f"[SkinMonitor] Refreshed {refreshed} mod(s)" + (f"; not refreshed: {', '.join(failed)}" if failed else ""))
+            self._send_response(json.dumps({"type": "mods-refresh-result", "success": not failed,
+                                            "refreshed": refreshed, "failed": failed,
+                                            "stopped": refreshed + len(failed) < len(paths)}))
+            self._send_response(json.dumps(self._refresh_state()))
+
+        threading.Thread(target=run, daemon=True, name="RefreshMods").start()
 
     def _handle_request_manage_champion_mods(self, payload: dict) -> None:
         """List champion mods for the Settings manage UI without touching champ-select state."""
@@ -1125,7 +1269,7 @@ class MessageHandler:
             log.warning("[ManageMods] Invalid category: %s", category)
             return
         try:
-            mods = self.mod_storage.list_mods_for_category(category)
+            mods = self._listed_mods(category)
         except Exception as exc:
             log.error("[ManageMods] Failed to list category %s: %s", category, exc)
             mods = []
@@ -1236,44 +1380,111 @@ class MessageHandler:
             )
         self._send_response(json.dumps(result))
     
+    # The maps' names when the client gives none (it is asked first: it names them in its language)
+    _MAP_NAMES = {11: "Summoner's Rift", 12: "ARAM", 30: "Arena"}
+
+    def _game_maps(self) -> list:
+        """The maps a map mod can be for: those the game has files for, as the
+        client presents each one's own game mode ({"id", "name", "icon",
+        "iconHover"}: "ARAM" and its emblem for map 12); Summoner's Rift first.
+
+        The client lists a map once per game mode played on it (rotating modes
+        included, under their own names): a map's own is the row it marks as
+        the default."""
+        ids = []
+        try:
+            from injection.core.backend import game_maps
+
+            game_dir = getattr(getattr(self.injection_manager, "injector", None), "game_dir", None) \
+                or getattr(self.injection_manager, "game_dir", None)
+            if game_dir:
+                ids = game_maps(Path(game_dir) / "DATA" / "FINAL")
+        except Exception as e:  # noqa: BLE001 - the usual maps then
+            log.debug(f"[SkinMonitor] Could not list the game's maps: {e}")
+        ids = ids or sorted(self._MAP_NAMES)
+        own: dict = {}
+        try:
+            lcu = getattr(self.skin_scraper, "lcu", None)
+            if lcu is not None and getattr(lcu, "ok", False):
+                for row in lcu.get("/lol-maps/v2/maps", timeout=3.0) or []:
+                    if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+                        continue
+                    if row.get("isDefault") or row["id"] not in own:
+                        if row.get("isDefault") or not own.get(row["id"], {}).get("isDefault"):
+                            own[row["id"]] = row
+        except Exception as e:  # noqa: BLE001 - the names Rose knows then, without emblems
+            log.debug(f"[SkinMonitor] Could not read the maps from the client: {e}")
+
+        def asset(row: dict, key: str) -> str:
+            path = (row.get("assets") or {}).get(key) if isinstance(row.get("assets"), dict) else None
+            return "/" + str(path).lstrip("/") if path else ""
+
+        maps = []
+        for map_id in ids:
+            row = own.get(map_id) or {}
+            name = row.get("gameModeName") or row.get("gameModeShortName") or row.get("name") \
+                or self._MAP_NAMES.get(map_id) or f"Map {map_id}"
+            maps.append({"id": map_id, "name": str(name),
+                         "icon": asset(row, "game-select-icon-default"),
+                         "iconHover": asset(row, "game-select-icon-hover")})
+        return maps
+
     def _handle_request_maps(self, payload: dict) -> None:
-        """Return the list of maps"""
+        """Return the map mods, each with the map it is for, and which one is
+        selected for each map"""
         if not self.mod_storage:
             return
-        
+
         try:
-            maps = self.mod_storage.list_mods_for_category(self.mod_storage.CATEGORY_MAPS)
+            maps = self._listed_mods(self.mod_storage.CATEGORY_MAPS)
         except Exception as exc:
             log.error(f"[SkinMonitor] Failed to list maps: {exc}")
             maps = []
-        
-        # Get historic mod and add it to response
-        historic_map_path = None
+        game_maps = self._game_maps()
+        names = {row["id"]: row["name"] for row in game_maps}
+        for listed in maps:
+            listed["mapName"] = names.get(listed.get("map")) or ""
+
+        # The map mod remembered for each map (and the one an older Rose
+        # remembered for every map: it is its own map's now)
+        historic: dict = {}
         try:
-            from utils.core.mod_historic import get_historic_mod
-            historic_map_path = get_historic_mod("map")
+            from utils.core.mod_historic import get_historic_map_mods, get_historic_mod
+            historic = dict(get_historic_map_mods())
+            legacy = get_historic_mod("map")
+            if isinstance(legacy, str):
+                for listed in maps:
+                    if str(listed.get("id") or "").replace("\\", "/") == legacy.replace("\\", "/"):
+                        historic.setdefault(listed.get("map") or DEFAULT_MAP_ID, legacy)
         except Exception as e:
             log.warning('[SkinMonitor] Could not load saved map selection; it will not be restored: %s', e)
-        
+
+        picks = getattr(self.shared_state, "selected_map_mods", None) or {}
+        for map_id, path in historic.items():
+            if map_id not in picks:
+                self._auto_select_historic_mod("map", path, maps)
+        picks = getattr(self.shared_state, "selected_map_mods", None) or {}
         response_payload = {
             "type": "maps-response",
             "maps": maps,
-            "historicMod": historic_map_path,  # Add historic mod identifier
+            "gameMaps": game_maps,
+            # The map of the game being set up, when a lobby said it: the wheel
+            # lists that map's mods (it also hears it with each phase change)
+            "gameMapId": getattr(self.shared_state, "current_map_id", None),
+            # {map id: the id of the map mod selected for it}
+            "selected": {str(map_id): pick.get("relative_path") for map_id, pick in picks.items()
+                         if isinstance(pick, dict)},
             "timestamp": int(time.time() * 1000),
         }
         self._send_response(json.dumps(response_payload))
-        
-        # Auto-select historic mod if available and not already selected
-        if historic_map_path and not getattr(self.shared_state, 'selected_map_mod', None):
-            self._auto_select_historic_mod("map", historic_map_path, maps)
-    
+
     def _handle_request_fonts(self, payload: dict) -> None:
         """Return the list of fonts"""
         if not self.mod_storage:
             return
         
         try:
-            fonts = self.mod_storage.list_mods_for_category(self.mod_storage.CATEGORY_FONTS)
+            fonts = self._listed_mods(self.mod_storage.CATEGORY_FONTS)
         except Exception as exc:
             log.error(f"[SkinMonitor] Failed to list fonts: {exc}")
             fonts = []
@@ -1304,7 +1515,7 @@ class MessageHandler:
             return
         
         try:
-            announcers = self.mod_storage.list_mods_for_category(self.mod_storage.CATEGORY_ANNOUNCERS)
+            announcers = self._listed_mods(self.mod_storage.CATEGORY_ANNOUNCERS)
         except Exception as exc:
             log.error(f"[SkinMonitor] Failed to list announcers: {exc}")
             announcers = []
@@ -1335,7 +1546,7 @@ class MessageHandler:
             return
         
         try:
-            others = self.mod_storage.list_mods_for_category(self.mod_storage.CATEGORY_OTHERS)
+            others = self._listed_mods(self.mod_storage.CATEGORY_OTHERS)
         except Exception as exc:
             log.error(f"[SkinMonitor] Failed to list others: {exc}")
             others = []
@@ -1575,7 +1786,7 @@ class MessageHandler:
                 return
 
             source = selected_mod.source
-            error = _unavailable(source)
+            error = self._cannot_select(source)
             if error:
                 log.warning(f"[SkinMonitor] Cannot select {selected_mod.mod_name}: {error}")
                 self._send_custom_mod_selection_result(
@@ -2235,7 +2446,7 @@ class MessageHandler:
             log.warning(f"[SkinMonitor] Cannot prepare the {label} mod - injector not available")
             return None
         source = mod.source
-        error = _unavailable(source)
+        error = self._cannot_select(source)
         if error is None and source.put(injector.mods_dir) is None:
             error = "The mod could not be linked into the injection folder"
         if error:
@@ -2250,6 +2461,9 @@ class MessageHandler:
         pick = _ONE_MOD_CATEGORIES[kind]
         if not self.mod_storage:
             log.warning(f"[SkinMonitor] Cannot handle {kind} selection - mod storage not available")
+            return
+        if kind == "map":
+            self._handle_select_map_mod(payload)
             return
 
         mod_id = payload.get(pick.id_key)
@@ -2275,6 +2489,85 @@ class MessageHandler:
             return
         if selection is not None:
             setattr(self.shared_state, pick.state_attr, selection)
+
+    def _handle_select_map_mod(self, payload: dict) -> None:
+        """Select a map mod for the map it is for (one per map), or deselect the
+        one of a map (a null id, with gameMapId: this game's map without it)."""
+        state = self.shared_state
+        picks = dict(getattr(state, "selected_map_mods", None) or {})
+        this_map = getattr(state, "current_map_id", None) or DEFAULT_MAP_ID
+
+        def keep(new_picks: dict, changed_pick: Optional[dict]) -> None:
+            if hasattr(state, "selected_map_mods"):
+                state.selected_map_mods = new_picks
+            else:  # a state that holds one map mod only
+                state.selected_map_mod = changed_pick
+
+        mod_id = payload.get("mapId")
+        if mod_id is None:
+            try:
+                on_map = int(payload.get("gameMapId") or this_map)
+            except (TypeError, ValueError):
+                on_map = this_map
+            if picks.pop(on_map, None) is not None or getattr(state, "selected_map_mod", None):
+                keep(picks, None)
+                log.info(f"[SkinMonitor] Map mod deselected (map {on_map})")
+                try:
+                    from utils.core.mod_historic import clear_historic_map_mod
+                    clear_historic_map_mod(on_map)
+                except Exception as e:
+                    log.debug(f"[MOD_HISTORIC] Failed to clear the map mod of map {on_map}: {e}")
+            return
+
+        data: ListedMod = payload.get("mapData") or {}
+        try:
+            selection = self._prepare_saved_mod(data.get("id") or data.get("name") or mod_id, ("maps",), "map")
+        except Exception as e:
+            log.error(f"[SkinMonitor] Failed to handle map selection: {e}")
+            return
+        if selection is None:
+            return
+        on_map = None
+        try:
+            saved = self.mod_storage.saved_mod(selection["relative_path"])
+            on_map = self.mod_storage.map_of(saved) if saved is not None else None
+        except Exception as e:  # noqa: BLE001 - the map the plugin listed it under then
+            log.debug(f"[SkinMonitor] Could not read the map of {selection.get('mod_name')}: {e}")
+        if not isinstance(on_map, int):
+            listed_map = data.get("map")
+            on_map = listed_map if isinstance(listed_map, int) else DEFAULT_MAP_ID
+        selection["map"] = on_map
+        picks[on_map] = selection
+        keep(picks, selection)
+        try:
+            from utils.core.mod_historic import write_historic_map_mod
+            write_historic_map_mod(on_map, selection["relative_path"])
+        except Exception as e:
+            log.debug(f"[MOD_HISTORIC] Failed to store the map mod of map {on_map}: {e}")
+
+    def _prepare_added_mod(self, path) -> dict:
+        """A mod was added: place it now, so a game's build only reuses its
+        placement. The import's loading stays up meanwhile (it says so); the
+        notes are what will not be applied. Done in the background instead when
+        it cannot be now (in game)."""
+        try:
+            injector = getattr(self.injection_manager, "injector", None)
+            if injector is None or not Path(path).is_file():
+                return {}
+
+            def progress(_text: str) -> None:
+                self._send_response(json.dumps({"type": "mod-import-progress", "stage": "preparing",
+                                                "modName": Path(path).stem}))
+            result = injector.backend.place_now(Path(path), progress)
+            if result is None:
+                return {}
+            if not result.placed:
+                return {"unusable": True}
+            left_out = [line for line in result.left_out if "nothing names" not in line]
+            return {"leftOut": len(left_out)} if left_out else {}
+        except Exception as e:  # noqa: BLE001 - the game's build places it then
+            log.debug(f"[SkinMonitor] Could not prepare the mod {path}: {e}")
+            return {}
 
     def _prepare_selected_mods(self) -> None:
         """An other mod was picked (the list changes in place, which the shared
@@ -2377,7 +2670,7 @@ class MessageHandler:
             return
 
         try:
-            mods = self.mod_storage.list_mods_for_category(category)
+            mods = self._listed_mods(category)
         except Exception as exc:
             log.error(f"[SkinMonitor] Failed to list category {category}: {exc}")
             mods = []
@@ -2672,19 +2965,42 @@ class MessageHandler:
             self._send_mod_import_started(selected_mod_files)
             imported = []
             errors = []
+            picked_map = None
+            if category == self.mod_storage.CATEGORY_MAPS:
+                try:
+                    picked_map = int(payload.get("mapId"))
+                except (TypeError, ValueError):
+                    picked_map = None
+            map_names = {row["id"]: row["name"] for row in self._game_maps()} if picked_map is not None else {}
             for mod_file in selected_mod_files:
                 try:
-                    added = self.mod_storage.import_category_mod_file(category, mod_file)
+                    # A map mod is for the map picked, unless its own files are
+                    # for one other map: it could not do anything on the one picked
+                    map_id, made_for = picked_map, None
+                    if category == self.mod_storage.CATEGORY_MAPS:
+                        from injection.wadalign.mods import package_maps
+
+                        own = package_maps(mod_file)
+                        if len(own) == 1 and own[0] != picked_map:
+                            map_id = own[0]
+                            if picked_map is not None:  # told to the user: another map than picked
+                                made_for = map_names.get(map_id) or f"Map {map_id}"
+                    added = self.mod_storage.import_category_mod_file(category, mod_file, map_id=map_id)
+                    log.info(
+                        f"[SkinMonitor] Imported {category} mod {added.name} to {added.identity_path}"
+                        + (f" (map {map_id})" if map_id is not None else "")
+                    )
+                    notes = self._prepare_added_mod(added.identity_path)
+                    if made_for:
+                        notes = {**notes, "madeFor": made_for}
                     imported.append({
                         "fileName": mod_file.name,
                         "path": str(added.identity_path),
                         "relativePath": added.identity_path.relative_to(self.mod_storage.mods_root).as_posix(),
                         "modName": added.name,
                         "savedAlready": added.nothing_added,
+                        "notes": notes,
                     })
-                    log.info(
-                        f"[SkinMonitor] Imported {category} mod {added.name} to {added.identity_path}"
-                    )
                 except Exception as exc:
                     log.error(
                         f"[SkinMonitor] Failed to import {category} mod {mod_file.name}: {exc}"
@@ -3014,7 +3330,9 @@ class MessageHandler:
                             mod_file,
                             skin_ids,
                         )
+                        notes = self._prepare_added_mod(added.identity_path)
                         imported.append({
+                            "notes": notes,
                             "fileName": mod_file.name,
                             "path": str(added.identity_path),
                             "relativePath": added.identity_path.relative_to(self.mod_storage.mods_root).as_posix(),

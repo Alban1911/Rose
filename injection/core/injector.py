@@ -290,6 +290,10 @@ class SkinInjector:
         """Take any applied skin back out of the game's files (for ChampSelect cleanup)"""
         self.backend.restore()
 
+    def watch_game_exit(self):
+        """The game started: its files are restored as soon as its process exits"""
+        self.backend.watch_game()
+
     def shutdown(self):
         """Release the backend (for application shutdown)"""
         self.backend.shutdown()

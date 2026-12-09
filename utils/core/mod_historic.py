@@ -5,7 +5,7 @@
 Mod Historic utilities: persist and read last selected mods (map, font, announcer, other).
 File format: mod_historic.json with shape:
 {
-  "map": "<relative_path>",
+  "maps": {"<map id>": "<relative_path>", ...},   // one map mod per map
   "font": "<relative_path>",
   "announcer": "<relative_path>",
   // Category mods (multi-select, stored per category)
@@ -17,6 +17,7 @@ File format: mod_historic.json with shape:
   "others": ["others/<relative_path>", ...]
 
   // Legacy (backward compat):
+  // "map": "<relative_path>"   (one map mod, before each had a map)
   // "other": "<relative_path>" | ["<relative_path>", ...]
 }
 """
@@ -42,6 +43,9 @@ def _write_json(path: Path, data: dict) -> None:
     with atomic_write(path) as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
+
+# The map mod remembered for each map: {"11": relative path}
+_MAPS_KEY = "maps"
 
 _CATEGORY_KEYS = (
     "ui",
@@ -107,6 +111,12 @@ def _load_mod_historic(strict: bool = False) -> Dict[str, Union[str, List[str]]]
                 v = data.get(k)
                 if isinstance(v, str):
                     result[k] = v
+            # One map mod per map
+            maps = data.get(_MAPS_KEY)
+            if isinstance(maps, dict):
+                picks = {str(k): v for k, v in maps.items() if isinstance(v, str) and v and str(k).isdigit()}
+                if picks:
+                    result[_MAPS_KEY] = picks  # type: ignore[assignment]
 
             # New per-category lists (string accepted as convenience)
             any_new_category_key = False
@@ -139,6 +149,8 @@ def _load_mod_historic(strict: bool = False) -> Dict[str, Union[str, List[str]]]
                     for k in ("map", "font", "announcer"):
                         if isinstance(result.get(k), str):
                             compact[k] = result[k]  # type: ignore[assignment]
+                    if _MAPS_KEY in result:
+                        compact[_MAPS_KEY] = result[_MAPS_KEY]
                     for cat in _CATEGORY_KEYS:
                         items = result.get(cat, [])
                         if isinstance(items, list) and items:
@@ -150,7 +162,7 @@ def _load_mod_historic(strict: bool = False) -> Dict[str, Union[str, List[str]]]
 
             # Return compact (drop empty category lists)
             out: Dict[str, Union[str, List[str]]] = {}
-            for k in ("map", "font", "announcer"):
+            for k in ("map", "font", "announcer", _MAPS_KEY):
                 if k in result:
                     out[k] = result[k]
             for cat in _CATEGORY_KEYS:
@@ -273,13 +285,63 @@ def rename_mod_paths(renamed: Dict[str, str]) -> int:
         m = _load_mod_historic(strict=True)
         changed = 0
         for key, value in list(m.items()):
-            new_value = [rename(item) for item in value] if isinstance(value, list) else rename(value)
+            if isinstance(value, dict):
+                new_value = {k: rename(v) for k, v in value.items()}
+            else:
+                new_value = [rename(item) for item in value] if isinstance(value, list) else rename(value)
             if new_value != value:
                 m[key] = new_value
                 changed += 1
         if changed:
             _write_json(_mod_historic_file_path(), m)
     return changed
+
+
+def get_historic_map_mods() -> Dict[int, str]:
+    """The map mod remembered for each map: {map id: relative path}."""
+    picks = load_mod_historic().get(_MAPS_KEY)
+    return {int(k): v for k, v in picks.items()} if isinstance(picks, dict) else {}
+
+
+def write_historic_map_mod(map_id: int, relative_path: str) -> None:
+    """Remember *relative_path* as the map mod of *map_id*. The one map mod an
+    older Rose remembered for every map ("map") is dropped: each has its map now."""
+    with _write_lock:
+        try:
+            m = _load_mod_historic(strict=True)
+        except Exception as e:
+            log.warning(f"[HISTORIC] Could not save the map mod history, the saved file is unreadable: {e}")
+            return
+        picks = dict(m.get(_MAPS_KEY) or {}) if isinstance(m.get(_MAPS_KEY), dict) else {}
+        picks[str(int(map_id))] = str(relative_path)
+        m[_MAPS_KEY] = picks  # type: ignore[assignment]
+        m.pop("map", None)
+        try:
+            _write_json(_mod_historic_file_path(), m)
+        except Exception as e:
+            log.warning(f"[HISTORIC] Could not save the map mod history: {e}")
+
+
+def clear_historic_map_mod(map_id: int) -> None:
+    """Forget the map mod of *map_id* (and the one an older Rose remembered for every map)."""
+    with _write_lock:
+        try:
+            m = _load_mod_historic(strict=True)
+        except Exception as e:
+            log.warning(f"[HISTORIC] Could not clear the map mod history, the saved file is unreadable: {e}")
+            return
+        picks = dict(m.get(_MAPS_KEY) or {}) if isinstance(m.get(_MAPS_KEY), dict) else {}
+        had = picks.pop(str(int(map_id)), None) is not None or "map" in m
+        if picks:
+            m[_MAPS_KEY] = picks  # type: ignore[assignment]
+        else:
+            m.pop(_MAPS_KEY, None)
+        m.pop("map", None)
+        if had:
+            try:
+                _write_json(_mod_historic_file_path(), m)
+            except Exception as e:
+                log.warning(f"[HISTORIC] Could not clear the map mod history: {e}")
 
 
 def clear_historic_mod(mod_type: str) -> None:

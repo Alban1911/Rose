@@ -3,18 +3,26 @@
 """Write a patch into the game's WADs in place, and take it back out
 (WadAlign's tools/swap_wad.py --applied, made safe to run inside Rose).
 
-While a patch is applied, the original bytes of its slots are in
-<state dir>/applied.bin and applied.json says where they go back: the json's
-presence marks a patch as applied (the record). Both are written, flushed and
-renamed into place before the first byte of a game file changes, so a Rose that
+While a patch is applied, the original bytes of its slots are kept and
+applied.json says where they go back: the json's presence marks a patch as
+applied (the record). The originals are in <state dir>/originals.pack, where a
+patch built ahead puts them before the threshold (keep_originals: a store of
+slots' bytes by their digest, so the threshold copies nothing), else in
+<state dir>/applied.bin, written with the record. All of it is written and
+flushed to disk before the first byte of a game file changes, so a Rose that
 is killed or crashes leaves what the next restore needs (Rose restores at its
 next start). The record is only dropped once nothing of the patch is left in
 the game's files, or when it cannot be read at all (the build then refuses a
 game file that still holds a patch: see build.GameFilesPatched).
 
-Nothing is written unless every WAD is the version the patch was built for
-(same size, same header and table of contents) and every slot still holds the
-game's bytes. The patch's hosts (Global, the maps) are written first and the
+The game's files themselves are not flushed to disk when a patch is written
+(they are when it is taken out): the game reads what was written either way,
+and after a power cut the record and the originals, which are on disk, put
+back whatever the slots then hold.
+
+Nothing is written, nor recorded, unless every WAD can be opened for writing,
+is the version the patch was built for (same size, same header and table of
+contents) and every slot still holds the game's bytes. The patch's hosts (Global, the maps) are written first and the
 champions' WADs last, and taken back out in the reverse order, stopping at the
 first WAD that cannot be restored: the game never finds a champion's skin0.bin
 linking to files that are not there.
@@ -31,10 +39,12 @@ current folder.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -42,13 +52,18 @@ from typing import Callable, List, Optional
 from utils.core.logging import get_logger
 
 from .build import Patch
-from .wad import read_head_and_toc
+from .wad import content_digest, head_and_toc_of, read_head_and_toc
 
 log = get_logger()
 
-STATE_VERSION = 1
+# 2: slots are told by wad.content_digest (orig_digest, new_digest), where 1
+# kept a SHA-256 (orig_sha256, new_sha256), and an original can be in the pack
+STATE_VERSION = 2
 STATE_JSON = "applied.json"
 STATE_BIN = "applied.bin"
+STATE_PACK = "originals.pack"
+# The pack is started over above this size, when no patch is applied
+PACK_LIMIT = 512 * 1024 * 1024
 
 # A WAD another program holds (an antivirus scan, the game) is retried this
 # long before giving up
@@ -71,6 +86,155 @@ class PatchRecordLost(PatchError):
 def _sha256(data: bytes) -> str:
     # Not XXH3: a slot's original and patched bytes have the same XXH3_64 by design.
     return hashlib.sha256(data).hexdigest()
+
+
+def _same(row: dict, which: str, data: bytes) -> bool:
+    """Whether *data* is the bytes a record row names (*which*: "orig" or
+    "new"), by the digest the record was written with."""
+    if f"{which}_digest" in row:
+        return content_digest(data) == row[f"{which}_digest"]
+    return _sha256(data) == row.get(f"{which}_sha256")  # a record of version 1
+
+
+class OriginalsPack:
+    """Slots' original bytes, kept by their digest: one file, appended to.
+
+    A patch built ahead adds the bytes of its slots here before the threshold,
+    so applying it copies nothing. The same slot is kept once however many
+    patches use it. Each entry is [magic][digest: 16 bytes][size: u64][bytes]:
+    the file reads back alone, and what a crash left half-written at its end
+    is not an entry (the next entry is written over it).
+
+    An entry only counts (has) once this object has seen its bytes on disk:
+    it wrote and flushed them, or read them back and they match their digest.
+    One an earlier Rose left is read back by add, ahead of the threshold, so a
+    file damaged since (a power cut, a disk fault) is found before anything
+    relies on it, and written again. The file is what is true: when it is not
+    the size this object left it at, it is read again and nothing it holds
+    counts until seen again.
+    """
+
+    _MAGIC = b"RWO1"
+    _HEAD = 4 + 16 + 8
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._index: Optional[dict] = None  # digest -> (offset of the bytes, size)
+        self._end = 0  # where the last whole entry ends
+        self._size = 0  # the file's size when it was last read or written here
+        self._checked: set = set()  # the digests whose bytes this object saw on disk
+        # A build ahead adds to it while the injection may ask what it holds
+        self._lock = threading.RLock()
+
+    def size(self) -> int:
+        try:
+            return os.path.getsize(self.path)
+        except OSError:
+            return 0
+
+    def _scan(self) -> None:
+        """Read the entries the file holds (its headers); changes nothing in it."""
+        index: dict = {}
+        end = 0
+        size = self.size()
+        try:
+            with open(self.path, "rb") as f:
+                while end + self._HEAD <= size:
+                    f.seek(end)
+                    head = f.read(self._HEAD)
+                    n = struct.unpack_from("<Q", head, 20)[0] if len(head) == self._HEAD else 0
+                    if len(head) != self._HEAD or head[:4] != self._MAGIC or end + self._HEAD + n > size:
+                        break
+                    index[head[4:20].hex()] = (end + self._HEAD, n)
+                    end += self._HEAD + n
+        except FileNotFoundError:
+            size = 0
+        except OSError as e:
+            log.debug(f"[WADALIGN] The kept originals cannot be read: {e}")
+            index, end = {}, 0
+        self._index, self._end, self._size = index, end, size
+        self._checked = set()
+
+    def refresh(self) -> None:
+        """Read the file again if it is not as this object left it."""
+        with self._lock:
+            if self._index is None or self.size() != self._size:
+                self._scan()
+
+    def has(self, digest: str) -> bool:
+        """Whether the bytes under *digest* are kept, and were seen on disk
+        (as of the last refresh, add or read)."""
+        with self._lock:
+            return digest in self._checked
+
+    def _read(self, digest: str) -> Optional[bytes]:
+        where = (self._index or {}).get(digest)
+        if where is None:
+            return None
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(where[0])
+                data = f.read(where[1])
+        except OSError:
+            return None
+        return data if len(data) == where[1] and content_digest(data) == digest else None
+
+    def add(self, items: List[tuple]) -> None:
+        """Keep each (digest, bytes): on disk, and counted, before it returns."""
+        with self._lock:
+            self.refresh()
+            new = {}
+            for digest, data in items:
+                if digest in self._checked or digest in new:
+                    continue
+                if content_digest(data) != digest:
+                    continue  # never under a name that is not its own
+                if digest in self._index and self._read(digest) is not None:
+                    self._checked.add(digest)  # an earlier Rose kept it, and it reads back
+                    continue
+                new[digest] = data
+            if not new:
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            added = {}
+            at = self._end
+            with open(self.path, "r+b" if self.path.exists() else "w+b") as f:
+                f.truncate(at)  # what a crash left half-written goes
+                f.seek(at)
+                for digest, data in new.items():
+                    f.write(self._MAGIC + bytes.fromhex(digest) + struct.pack("<Q", len(data)))
+                    f.write(data)
+                    added[digest] = (at + self._HEAD, len(data))
+                    at += self._HEAD + len(data)
+                f.flush()
+                os.fsync(f.fileno())
+            # An entry counts once it is on disk
+            self._index.update(added)
+            self._checked.update(added)
+            self._end = self._size = at
+
+    def read(self, digest: str) -> Optional[bytes]:
+        """The bytes kept under *digest*, checked; None when they are not there."""
+        with self._lock:
+            self.refresh()
+            data = self._read(digest)
+            if data is None:
+                self._scan()  # the file is what is true, not what this object remembers of it
+                data = self._read(digest)
+            if data is not None:
+                self._checked.add(digest)
+            return data
+
+    def start_over(self) -> None:
+        with self._lock:
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.debug(f"[WADALIGN] The kept originals could not be cleared: {e}")
+                return
+            self._index, self._end, self._size, self._checked = {}, 0, 0, set()
 
 
 def _toc_id(path: str) -> str:
@@ -118,6 +282,10 @@ class PatchStore:
         self.state_dir = Path(state_dir)
         self._json = self.state_dir / STATE_JSON
         self._bin = self.state_dir / STATE_BIN
+        self.pack = OriginalsPack(self.state_dir / STATE_PACK)
+        # A patch is applied, taken out, or has its originals kept, one at a
+        # time: the pack is never started over under a patch that relies on it
+        self._lock = threading.RLock()
 
     def applied(self) -> bool:
         return self._json.exists()
@@ -127,6 +295,24 @@ class PatchStore:
             return list(json.loads(self._json.read_text(encoding="utf-8")).get("skins", []))
         except (OSError, ValueError):
             return []
+
+    # -- ahead of the threshold
+
+    def keep_originals(self, patch: Patch) -> None:
+        """Keep, ahead of the threshold, the game's own bytes of the slots a
+        patch built ahead changes (those it still carries), on disk: applying
+        it then has nothing to copy. The patch lets go of them."""
+        items = [(s.orig_digest, s.orig) for w in patch.wads for s in w.slots if s.orig is not None]
+        with self._lock:
+            try:
+                if not self.applied() and self.pack.size() > PACK_LIMIT:
+                    self.pack.start_over()  # nothing applied needs what it holds
+                self.pack.add(items)
+            except OSError as e:
+                log.debug(f"[WADALIGN] Could not keep the game's bytes ahead: {e} (the threshold saves them)")
+        for w in patch.wads:
+            for s in w.slots:
+                s.orig = None
 
     # -- apply
 
@@ -139,76 +325,55 @@ class PatchStore:
         Raises PatchError (nothing written, or everything taken back out) when
         it cannot.
         """
+        with self._lock:
+            self._apply(patch, lock_timeout, cancelled)
+
+    def _apply(self, patch: Patch, lock_timeout: float,
+               cancelled: Optional[Callable[[], bool]]) -> None:
         if self.applied():
             raise PatchError("a patch is already applied: restore it first")
 
-        originals = bytearray()
-        state_wads = []
-        final_dir = Path(patch.final_dir) if patch.final_dir else None
-        for w in patch.wads:
-            try:
-                if os.path.getsize(w.game) != w.size or _toc_id(w.game) != w.toc_sha256:
-                    raise PatchError(f"{os.path.basename(w.game)} is not the version the patch was built for "
-                                     "(did the game update?)")
-                rows = []
-                with open(w.game, "rb") as f:
-                    for s in w.slots:
-                        if len(s.data) != s.csz or _sha256(s.data) != s.new_sha256:
-                            raise PatchError(f"{os.path.basename(w.game)}: the patch's slot at {s.off} is damaged")
-                        f.seek(s.off)
-                        cur = f.read(s.csz)
-                        if _sha256(cur) != s.orig_sha256:
-                            raise PatchError(f"{os.path.basename(w.game)}: the slot at {s.off} no longer holds "
-                                             "the game's own bytes")
-                        rows.append({"off": s.off, "csz": s.csz, "orig_at": len(originals),
-                                     "orig_sha256": s.orig_sha256, "new_sha256": s.new_sha256})
-                        originals += cur
-                st = os.stat(w.game)
-            except PermissionError as e:
-                raise WadLocked(f"{os.path.basename(w.game)} is in use by another program") from e
-            except (OSError, ValueError, struct.error) as e:
-                raise PatchError(f"cannot read {os.path.basename(w.game)}: {e}") from e
-            row = {"game": w.game, "size": w.size, "toc_sha256": w.toc_sha256,
-                   "times_ns": [st.st_atime_ns, st.st_mtime_ns], "slots": rows}
-            if final_dir is not None:
+        recorded = False
+        try:
+            # Each WAD is opened once, for the checks and for the write: a WAD
+            # another program holds is found before anything is recorded
+            with contextlib.ExitStack() as opened:
+                files, state_wads, originals = self._checked(patch, opened, lock_timeout, cancelled)
                 try:
-                    row["rel"] = Path(w.game).relative_to(final_dir).as_posix()
-                except ValueError:
-                    pass
-            state_wads.append(row)
+                    self.state_dir.mkdir(parents=True, exist_ok=True)
+                    _write_durably(self._bin, originals)
+                    _write_durably(self._json, json.dumps({
+                        "version": STATE_VERSION,
+                        "bin_digest": content_digest(originals),
+                        "skins": patch.skins,
+                        "final_dir": patch.final_dir or "",
+                        "applied_at": time.time(),
+                        "wads": state_wads,
+                    }, indent=2).encode("utf-8"))
+                except OSError as e:
+                    # Nothing of the game's changed yet
+                    self.discard()
+                    raise PatchError(f"cannot save the game's original bytes: {e}") from e
+                recorded = True
 
-        try:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            _write_durably(self._bin, bytes(originals))
-            _write_durably(self._json, json.dumps({
-                "version": STATE_VERSION,
-                "bin_sha256": _sha256(bytes(originals)),
-                "skins": patch.skins,
-                "final_dir": str(final_dir) if final_dir else "",
-                "applied_at": time.time(),
-                "wads": state_wads,
-            }, indent=2).encode("utf-8"))
-        except OSError as e:
-            # Nothing of the game's changed yet
-            self.discard()
-            raise PatchError(f"cannot save the game's original bytes: {e}") from e
-
-        try:
-            for w, sw in zip(patch.wads, state_wads):
-                if cancelled and cancelled():
-                    raise PatchError("cancelled: the game started, or the injection was stopped")
-                with _open_rw(w.game, lock_timeout, cancelled) as f:
+                for w, sw, f in zip(patch.wads, state_wads, files):
+                    if cancelled and cancelled():
+                        raise PatchError("cancelled: the game started, or the injection was stopped")
                     for s in w.slots:
                         f.seek(s.off)
                         f.write(s.data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                    for s in w.slots:
-                        f.seek(s.off)
-                        if _sha256(f.read(s.csz)) != s.new_sha256:
-                            raise PatchError(f"{os.path.basename(w.game)}: the slot at {s.off} did not take the patch")
-                _keep_times(w.game, sw["times_ns"])
+                    # Handed to Windows, not flushed to disk: the game reads
+                    # what was written, and the record and the originals, which
+                    # are on disk, put back whatever the slots hold after a
+                    # power cut (see restore)
+                    f.close()
+                    _keep_times(w.game, sw["times_ns"])  # once closed: closing sets the time
+            for w in patch.wads:
+                for s in w.slots:
+                    s.orig = None  # saved: nothing holds them in memory
         except BaseException as e:
+            if not recorded:
+                raise  # nothing of the game's changed
             log.warning(f"[WADALIGN] Writing the patch failed ({e}): taking it back out")
             try:
                 self.restore(lock_timeout=max(lock_timeout, 10.0))
@@ -221,6 +386,55 @@ class PatchStore:
             if isinstance(e, OSError):
                 raise PatchError(f"writing the patch failed: {e}") from e
             raise
+
+    def _checked(self, patch: Patch, opened: contextlib.ExitStack, lock_timeout: float,
+                 cancelled: Optional[Callable[[], bool]]):
+        """The patch's WADs, open for writing (closed by *opened*), once each
+        is the version the patch was built for and each slot holds the game's
+        own bytes; the record's rows, and the originals no build kept ahead.
+
+        Raises PatchError: nothing was written."""
+        files, state_wads, originals = [], [], bytearray()
+        final_dir = Path(patch.final_dir) if patch.final_dir else None
+        self.pack.refresh()  # what is kept ahead, as the file is now
+        for w in patch.wads:
+            name = os.path.basename(w.game)
+            try:
+                f = _open_rw(w.game, lock_timeout, cancelled)
+                opened.callback(f.close)
+                st = os.fstat(f.fileno())
+                if st.st_size != w.size or _sha256(b"".join(head_and_toc_of(f, name))) != w.toc_sha256:
+                    raise PatchError(f"{name} is not the version the patch was built for (did the game update?)")
+                rows = []
+                for s in w.slots:
+                    if len(s.data) != s.csz or content_digest(s.data) != s.new_digest:
+                        raise PatchError(f"{name}: the patch's slot at {s.off} is damaged")
+                    f.seek(s.off)
+                    cur = f.read(s.csz)
+                    if content_digest(cur) != s.orig_digest:
+                        raise PatchError(f"{name}: the slot at {s.off} no longer holds the game's own bytes")
+                    row = {"off": s.off, "csz": s.csz,
+                           "orig_digest": s.orig_digest, "new_digest": s.new_digest}
+                    if self.pack.has(s.orig_digest):
+                        row["packed"] = True  # kept ahead (keep_originals): nothing to copy
+                    else:
+                        row["orig_at"] = len(originals)
+                        originals += cur
+                    rows.append(row)
+            except PermissionError as e:
+                raise WadLocked(f"{name} is in use by another program") from e
+            except (OSError, ValueError, struct.error) as e:
+                raise PatchError(f"cannot read {name}: {e}") from e
+            row = {"game": w.game, "size": w.size, "toc_sha256": w.toc_sha256,
+                   "times_ns": [st.st_atime_ns, st.st_mtime_ns], "slots": rows}
+            if final_dir is not None:
+                try:
+                    row["rel"] = Path(w.game).relative_to(final_dir).as_posix()
+                except ValueError:
+                    pass
+            files.append(f)
+            state_wads.append(row)
+        return files, state_wads, bytes(originals)
 
     # -- restore
 
@@ -256,6 +470,11 @@ class PatchStore:
         Raises PatchRecordLost when the record cannot be used at all (it is
         dropped then: the game's files need a repair if it changed them).
         """
+        with self._lock:
+            return self._restore(lock_timeout, cancelled, final_dir)
+
+    def _restore(self, lock_timeout: float, cancelled: Optional[Callable[[], bool]],
+                 final_dir: Optional[Path]) -> bool:
         if not self.applied():
             return True
         try:
@@ -276,9 +495,26 @@ class PatchStore:
         if not isinstance(state, dict) or not isinstance(state.get("wads"), list):
             self.discard()
             raise PatchRecordLost("the record of the applied patch is not one this Rose knows")
-        if state.get("bin_sha256") != _sha256(originals):
+        bin_ok = (state["bin_digest"] == content_digest(originals) if "bin_digest" in state
+                  else state.get("bin_sha256") == _sha256(originals))
+        if not bin_ok:
             self.discard()
             raise PatchRecordLost("the saved original bytes are damaged")
+        # The originals kept ahead, read (and checked) before anything is put back
+        packed: dict = {}
+        for w in state["wads"]:
+            for row in w.get("slots", []) if isinstance(w, dict) else []:
+                if isinstance(row, dict) and row.get("packed") and row.get("orig_digest") not in packed:
+                    kept = self.pack.read(row.get("orig_digest", ""))
+                    if kept is None:
+                        self.discard()
+                        raise PatchRecordLost("the original bytes kept ahead are gone or damaged")
+                    packed[row["orig_digest"]] = kept
+
+        def original(row: dict) -> bytes:
+            if row.get("packed"):
+                return packed[row["orig_digest"]]
+            return originals[row["orig_at"]:row["orig_at"] + row["csz"]]
 
         wads = list(state["wads"])
         # Champions first, hosts last: a WAD that cannot be restored stops the
@@ -300,7 +536,7 @@ class PatchStore:
                     changed = False
                     for s in w["slots"]:
                         f.seek(s["off"])
-                        if _sha256(f.read(s["csz"])) != s["orig_sha256"]:
+                        if not _same(s, "orig", f.read(s["csz"])):
                             changed = True
                             break
                 if not changed:
@@ -310,9 +546,9 @@ class PatchStore:
                 put_back = 0
                 with _open_rw(game, lock_timeout, cancelled) as f:
                     for s in w["slots"]:
-                        orig = originals[s["orig_at"]:s["orig_at"] + s["csz"]]
+                        orig = original(s)
                         f.seek(s["off"])
-                        if _sha256(f.read(s["csz"])) == s["orig_sha256"]:
+                        if _same(s, "orig", f.read(s["csz"])):
                             continue
                         f.seek(s["off"])
                         f.write(orig)
@@ -321,7 +557,7 @@ class PatchStore:
                     os.fsync(f.fileno())
                     for s in w["slots"]:
                         f.seek(s["off"])
-                        if _sha256(f.read(s["csz"])) != s["orig_sha256"]:
+                        if not _same(s, "orig", f.read(s["csz"])):
                             raise PatchError(f"{name}: the slot at {s['off']} did not take its original bytes")
                 _keep_times(game, w.get("times_ns"))
                 log.debug(f"[WADALIGN] Restored {name} ({put_back} slot(s))")

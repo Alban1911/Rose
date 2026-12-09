@@ -18,6 +18,7 @@ from utils.system.win32_base import (
 from ..ui.update_dialog import UpdateDialog
 from ..update.update_sequence import UpdateSequence
 from ..sequences.skin_sync_sequence import SkinSyncSequence
+from ..sequences.game_index_sequence import GameIndexSequence
 
 log = get_logger()
 updater_log = get_named_logger("updater", prefix="log_updater")
@@ -172,12 +173,13 @@ def _perform_update(dialog: UpdateDialog, dev_mode: bool = False) -> bool:
     return False
 
 
-def run_launcher(dev_mode: bool = False, test_download_fail: bool = False) -> None:
+def run_launcher(dev_mode: bool = False, test_download_fail: bool = False, sync_skins: bool = True) -> None:
     """Display the Win32 update dialog and perform startup checks.
 
     Args:
         dev_mode: If True, skip hash checks (for development)
         test_download_fail: If True, force skin download to fail (for testing)
+        sync_skins: False skips the skin library check (--no-download-skins)
     """
     if sys.platform != "win32":
         log.debug("Win32 launcher skipped on non-Windows platform.")
@@ -189,10 +191,11 @@ def run_launcher(dev_mode: bool = False, test_download_fail: bool = False) -> No
         if not acquired:
             return
         with _route_logger(log, updater_log):
-            _run_launcher_dialog(dev_mode, test_download_fail, holds_instance_lock=True)
+            _run_launcher_dialog(dev_mode, test_download_fail, holds_instance_lock=True, sync_skins=sync_skins)
 
 
-def _run_launcher_dialog(dev_mode: bool, test_download_fail: bool, *, holds_instance_lock: bool = False) -> None:
+def _run_launcher_dialog(dev_mode: bool, test_download_fail: bool, *, holds_instance_lock: bool = False,
+                         sync_skins: bool = True) -> None:
     updater_log.info("Launcher sequence starting.")
     dialog = UpdateDialog()
     try:
@@ -207,8 +210,13 @@ def _run_launcher_dialog(dev_mode: bool, test_download_fail: bool, *, holds_inst
             try:
                 _perform_update(dialog, dev_mode=dev_mode)
 
-                skin_sequence = SkinSyncSequence()
-                skin_sequence.perform_skin_sync(dialog, test_fail=test_download_fail)
+                if sync_skins:
+                    skin_sequence = SkinSyncSequence()
+                    skin_sequence.perform_skin_sync(dialog, test_fail=test_download_fail)
+                else:
+                    updater_log.info("Skin library check skipped (--no-download-skins).")
+
+                GameIndexSequence().perform(dialog)
 
                 dialog.set_detail("All checks complete.")
                 dialog.set_status("Launching Rose…")

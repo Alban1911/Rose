@@ -35,13 +35,17 @@ PARTY_SKINS_LABEL = "party skins"
 _CHAMP_SELECT_PHASES = ("ChampSelect", "FINALIZATION")
 
 
-def selected_mod_paths(state) -> List[Path]:
+def selected_mod_paths(state, map_id: Optional[int] = None) -> List[Path]:
     """The files of the custom mods selected for the next game: the custom
-    skin, the map, font and announcer, and the other mods."""
+    skin, the map, font and announcer, and the other mods. With *map_id*,
+    those of a game on that map: the map mod selected for it (one per map)."""
     if state is None:
         return []
-    selected = [getattr(state, name, None) for name in
-                ("selected_custom_mod", "selected_map_mod", "selected_font_mod", "selected_announcer_mod")]
+    map_mod = getattr(state, "selected_map_mod", None)
+    if map_id is not None and isinstance(getattr(state, "selected_map_mods", None), dict):
+        map_mod = state.selected_map_mods.get(map_id)
+    selected = [getattr(state, "selected_custom_mod", None), map_mod,
+                getattr(state, "selected_font_mod", None), getattr(state, "selected_announcer_mod", None)]
     selected += list(getattr(state, "selected_other_mods", None) or [])
     paths = []
     for mod in selected:
@@ -99,6 +103,11 @@ class InjectionManager:
                     if self.injector.game_dir is not None:
                         self._initialized = True
                         log_success(log, "Injection system initialized successfully", "")
+                        # The mods selected before it was ready (those Rose
+                        # remembers from the last session): noted, and built
+                        # when the selection is next needed, not at startup
+                        self.injector.backend.plan_base(
+                            lambda map_id: selected_mod_paths(self.shared_state, map_id), start=False)
                     else:
                         log.error("[INJECT] Cannot initialize injection system - League game directory not found")
                         log.error("[INJECT] Please ensure League Client is running or manually set the path in config.ini")
@@ -116,6 +125,8 @@ class InjectionManager:
         injection at the threshold only writes it."""
         if not self._initialized or self.injector is None:
             return
+        # The mods every game shares: built for every map now, in the background
+        self.injector.backend.plan_base(lambda map_id: selected_mod_paths(self.shared_state, map_id))
         self.injector.backend.prepare(self._selection_packages)
 
     def _selection_packages(self) -> List[Path]:
@@ -418,6 +429,16 @@ class InjectionManager:
             self.injector.stop_injection()
         except Exception as e:
             log.warning(f"[INJECT] Failed to stop injection: {e}")
+
+    def watch_game_exit(self):
+        """The game started: its files are restored the moment its process
+        exits, whatever ends it (its end, a crash, Alt+F4)"""
+        if not self._initialized:
+            return
+        try:
+            self.injector.watch_game_exit()
+        except Exception as e:  # noqa: BLE001 - the next lobby restores them then
+            log.warning(f"[INJECT] Could not watch the game for its exit: {e}")
 
     def restore_game_files(self):
         """Take any applied skin back out of the game's files, on a background

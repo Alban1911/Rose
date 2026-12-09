@@ -1,0 +1,177 @@
+"""A mod's GameData: declared edits of the game's BINs (injection.wadalign.gamedata)."""
+import json
+import struct
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+import xxhash
+
+from injection.wadalign.bintree import (
+    EMBED, F32, FILE, HASH, LINK, LIST, MAP, POINTER, STRING, U32, VEC3,
+    BinObject, Field, Struct, Value, decode_object, encode_object, fnv1a, scalar,
+)
+from injection.wadalign.gamedata import apply_edits, parse_path, read_declarations
+from injection.wadalign.propbin import PropBin
+
+SKIN = "Maps/Shipping/Map11/MapSkins/Winter"
+SHOP = "Maps/Chunks/Shop"
+
+
+def item(n: int) -> Value:
+    return Value(POINTER, Struct(fnv1a("Item"), [Field(fnv1a("n"), scalar(U32, n))]))
+
+
+def game_bin() -> bytes:
+    skin = BinObject(fnv1a(SKIN), fnv1a("MapSkin"), [
+        Field(fnv1a("mMapContainerLink"), scalar(STRING, "Maps/Winter")),
+        Field(fnv1a("mGrassTintTexture"), scalar(FILE, 1)),
+        Field(fnv1a("container"), scalar(LINK, fnv1a("Maps/Winter"))),
+        Field(fnv1a("scale"), scalar(F32, 1.0)),
+        Field(fnv1a("tint"), scalar(VEC3, (0.0, 0.0, 0.0))),
+        Field(fnv1a("resolvers"), Value(LIST, (STRING, [scalar(STRING, "a"), scalar(STRING, "b")]))),
+        Field(fnv1a("settings"), Value(EMBED, Struct(fnv1a("Settings"), [
+            Field(fnv1a("count"), scalar(U32, 1)), Field(fnv1a("name"), scalar(STRING, "x"))]))),
+    ])
+    shop = BinObject(fnv1a(SHOP), fnv1a("Chunk"), [
+        Field(fnv1a("items"), Value(MAP, (HASH, POINTER, [(scalar(HASH, 1), item(1)), (scalar(HASH, 2), item(2))]))),
+    ])
+    objs = [skin, shop]
+    return PropBin(3, [b"DATA/Linked.bin"], [o.class_hash for o in objs], [encode_object(o) for o in objs]).to_bytes()
+
+
+def winter_shop() -> BinObject:
+    return BinObject(fnv1a("Maps/Chunks/WinterShop"), fnv1a("Chunk"), [
+        Field(fnv1a("items"), Value(MAP, (HASH, POINTER, [(scalar(HASH, 7), item(70)), (scalar(HASH, 8), item(80))]))),
+    ])
+
+
+def objects(data: bytes):
+    pb = PropBin.parse(data)
+    return {pb.object_path(i): decode_object(pb.classes[i], pb.objects[i]) for i in range(pb.object_count)}, pb
+
+
+def value(obj: BinObject, name: str) -> Value:
+    return next(f.value for f in obj.fields if f.name == fnv1a(name))
+
+
+def edit(body, read_entry=lambda h: None):
+    return apply_edits(game_bin(), [("test", body)], read_entry)
+
+
+class SetTests(unittest.TestCase):
+    def test_each_kind_takes_the_type_the_bin_holds(self):
+        out, report = edit({SKIN: {
+            "mMapContainerLink": "Maps/Normal",
+            "mGrassTintTexture": "assets/grass.tex",
+            "container": "Maps/Normal",
+            "scale": 2,
+            "tint": [1, 0.5, 0.25],
+        }})
+        self.assertEqual(report.skipped, [])
+        skin = objects(out)[0][fnv1a(SKIN)]
+        self.assertEqual(value(skin, "mMapContainerLink").data, b"Maps/Normal")
+        self.assertEqual(value(skin, "mGrassTintTexture").as_int(), xxhash.xxh64_intdigest(b"assets/grass.tex"))
+        self.assertEqual(value(skin, "container").as_int(), fnv1a("Maps/Normal"))
+        self.assertEqual(struct.unpack("<f", value(skin, "scale").data)[0], 2.0)
+        self.assertEqual(struct.unpack("<3f", value(skin, "tint").data), (1.0, 0.5, 0.25))
+
+    def test_a_block_descends_into_a_struct_and_a_dotted_path_does_the_same(self):
+        for body in ({"settings": {"count": 5}}, {"settings.count": 5}):
+            out, report = edit({SKIN: body})
+            self.assertEqual(report.skipped, [])
+            settings = value(objects(out)[0][fnv1a(SKIN)], "settings").data
+            self.assertEqual(settings.get(fnv1a("count")).value.as_int(), 5)
+            self.assertEqual(settings.get(fnv1a("name")).value.data, b"x")
+
+    def test_a_wrong_type_is_skipped_and_the_rest_applies(self):
+        out, report = edit({SKIN: {"scale": "big", "container": "Maps/Normal"}})
+        self.assertEqual(len(report.skipped), 1)
+        self.assertIn("KindMismatch", report.skipped[0])
+        self.assertEqual(value(objects(out)[0][fnv1a(SKIN)], "container").as_int(), fnv1a("Maps/Normal"))
+
+    def test_an_object_the_bin_lacks_is_skipped(self):
+        out, report = edit({"Maps/Nothing": {"scale": 1}})
+        self.assertIn("MissingObject", report.skipped[0])
+        self.assertEqual(out, game_bin())
+
+    def test_untouched_objects_keep_their_bytes(self):
+        out, _ = edit({SKIN: {"scale": 3}})
+        before, after = PropBin.parse(game_bin()), PropBin.parse(out)
+        self.assertEqual(before.objects[1], after.objects[1])
+
+
+class ContainerTests(unittest.TestCase):
+    def test_lists_add_and_remove(self):
+        out, report = edit({SKIN: {"+resolvers": ["c"], "-resolvers": ["a"]}})
+        self.assertEqual(report.skipped, [])
+        items = value(objects(out)[0][fnv1a(SKIN)], "resolvers").data[1]
+        self.assertEqual([v.data for v in items], [b"b", b"c"])
+
+    def test_maps_add_by_key_from_references_and_remove(self):
+        def read_entry(h):
+            return winter_shop() if h == fnv1a("Maps/Chunks/WinterShop") else None
+        out, report = edit({SHOP: {
+            "+items": {"0x00000007": {"ref": "Maps/Chunks/WinterShop:items{7}"},
+                       "0x00000002": {"ref": "Maps/Chunks/WinterShop:items{8}"}},
+            "-items": ["0x00000001"],
+        }}, read_entry)
+        self.assertEqual(report.skipped, [])
+        pairs = value(objects(out)[0][fnv1a(SHOP)], "items").data[2]
+        got = {k.as_int(): v.data.get(fnv1a("n")).value.as_int() for k, v in pairs}
+        self.assertEqual(got, {2: 80, 7: 70})
+
+    def test_a_map_item_is_reached_by_its_key(self):
+        out, report = edit({SHOP: {"items{2}": {"pointer": {"class": "Item", "set": {"n": 9}}}}})
+        self.assertEqual(report.skipped, [])
+        pairs = dict((k.as_int(), v) for k, v in value(objects(out)[0][fnv1a(SHOP)], "items").data[2])
+        self.assertEqual(pairs[2].data.get(fnv1a("n")).value.as_int(), 9)
+
+    def test_a_reference_to_an_entry_the_game_lacks_is_skipped(self):
+        _out, report = edit({SHOP: {"+items": {"0x00000009": {"ref": "Maps/None:items{1}"}}}})
+        self.assertIn("ReferenceMissingEntry", report.skipped[0])
+
+
+class LinkTests(unittest.TestCase):
+    def test_links_are_added_and_removed(self):
+        out, report = edit({"links": ["DATA/New.bin"], "-links": ["data/linked.bin"]})
+        self.assertEqual(report.skipped, [])
+        self.assertEqual(objects(out)[1].dependencies, [b"DATA/New.bin"])
+
+
+class PathTests(unittest.TestCase):
+    def test_paths(self):
+        self.assertEqual(parse_path("a.b[2].c{key.x}"),
+                         [(fnv1a("a"), []), (fnv1a("b"), [("index", 2)]), (fnv1a("c"), [("key", "key.x")])])
+        self.assertEqual(parse_path("0x0000abcd"), [(0xABCD, [])])
+
+
+class DeclarationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_every_layer_in_order_from_info_json_and_yaml(self):
+        info = {"Layers": {
+            "snow": {"Priority": 3, "GameData": {"version": 1, "modules": [
+                {"name": "No snow", "target": "data/x.bin", "edits": [{SKIN: {"scale": 1}}]}]}},
+            "base": {"Priority": 0, "GameData": {"version": 1, "modules": [
+                {"target": "data/x.bin", "edits": [{SKIN: {"scale": 2}}]}]}},
+            "lights": {"Priority": 2},
+        }}
+        yaml_text = "version: 1\nmodules:\n  - target: data/y.bin\n    edits:\n      - " + SKIN + ":\n" \
+                    "          scale: !f32 3\n          container: !ref Maps/Other:container\n"
+        path = self.root / "mod.fantome"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("META/info.json", json.dumps(info))
+            z.writestr("META/game_data/lights/game_data.yaml", yaml_text)
+        modules = read_declarations(path)
+        self.assertEqual([(m.layer, m.target) for m in modules],
+                         [("base", "data/x.bin"), ("lights", "data/y.bin"), ("snow", "data/x.bin")])
+        self.assertEqual(modules[1].edits[0][SKIN], {"scale": {"f32": 3}, "container": {"ref": "Maps/Other:container"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

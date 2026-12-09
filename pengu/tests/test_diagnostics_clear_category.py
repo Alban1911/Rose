@@ -52,6 +52,22 @@ class DiagnosticsClearCategoryTests(unittest.TestCase):
 
         self.assertEqual(self.path.read_text(encoding="utf-8").splitlines(), LINES[2:])
 
+    def test_a_late_injection_is_not_a_base_skin_warning(self):
+        """Its advice names the Injection Threshold; it is told by its own code"""
+        late = [
+            f"2026-12-09 21:35:01 [INJECTION_GAME_RUNNING] #{SESSION} | Injection failed: the game had already started.",
+            "Fix: Retry next game. If it keeps happening, raise the Injection Threshold in Settings.",
+        ]
+        self.path.write_text("\n".join(LINES + late) + "\n", encoding="utf-8")
+
+        errors = self.handler._compute_diagnostics_errors()
+        self.assertEqual(errors[0]["code"], "INJECTION_GAME_RUNNING")
+        self.assertEqual(errors[0]["text"], "The game had already started")
+
+        # Clearing the base skin warnings leaves it
+        self.handler._handle_diagnostics_clear_category({"categories": ["injection_threshold"]})
+        self.assertEqual(self.path.read_text(encoding="utf-8").splitlines(), LINES[2:] + late)
+
 
 if __name__ == "__main__":
     unittest.main()

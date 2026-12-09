@@ -1321,6 +1321,33 @@
     return entry.chromas.map((chroma) => ({ ...chroma }));
   }
 
+  // The preview of a skin's own look, the "Default" of its chroma panel: the
+  // path the client gives for it (chromaPath). Riot moved these previews
+  // (.../Skins/Skin02/ChromaPreview.ChromaAssetMigration.png), so the path once
+  // built from the ids (champion-chroma-images/{champion}/{skin}.png) answers
+  // 400 for them; it stays as the last resort, for a skin the client has not
+  // described yet.
+  function defaultChromaImagePath(skinData, championId, baseSkinId) {
+    const numericId = getNumericId(baseSkinId);
+    const describes = (skin) =>
+      skin && getNumericId(skin.id) === numericId && (skin.chromaPath || skin.chromaPreviewPath);
+    const own = describes(skinData);
+    if (own) {
+      return own;
+    }
+    const cachedChampionId = Number.isFinite(numericId) ? skinToChampionMap.get(numericId) : null;
+    const cached = championSkinCache.get(
+      Number.isFinite(cachedChampionId) ? cachedChampionId : championId
+    )?.get(numericId)?.rawSkin;
+    const known = describes(cached);
+    if (known) {
+      return known;
+    }
+    return championId && baseSkinId
+      ? `/lol-game-data/assets/v1/champion-chroma-images/${championId}/${baseSkinId}.png`
+      : null;
+  }
+
   function resolveBaseSkinId(skinId) {
     const numericId = getNumericId(skinId);
     if (!Number.isFinite(numericId)) {
@@ -2451,12 +2478,8 @@
       const baseSkinId = resolveBaseSkinId(extractSkinIdFromData(skinData));
       const championId = getChampionIdFromContext(skinData, baseSkinId, null);
 
-      // Include the base skin as the first option (default)
-      // Construct image path for default chroma: /lol-game-data/assets/v1/champion-chroma-images/{championId}/{skinId}.png
-      const defaultImagePath =
-        championId && baseSkinId
-          ? `/lol-game-data/assets/v1/champion-chroma-images/${championId}/${baseSkinId}.png`
-          : null;
+      // Include the base skin as the first option (default), with the client's own preview of it
+      const defaultImagePath = defaultChromaImagePath(skinData, championId, baseSkinId);
 
       const baseSkinChroma = {
         id: baseSkinId,
@@ -2506,12 +2529,8 @@
       const championId = getChampionIdFromContext(skinData, baseSkinId, null);
       registerChromaChildren(baseSkinId, childSkins);
 
-      // Include the base skin as the first option (default)
-      // Construct image path for default chroma: /lol-game-data/assets/v1/champion-chroma-images/{championId}/{skinId}.png
-      const defaultImagePath =
-        championId && baseSkinId
-          ? `/lol-game-data/assets/v1/champion-chroma-images/${championId}/${baseSkinId}.png`
-          : null;
+      // Include the base skin as the first option (default), with the client's own preview of it
+      const defaultImagePath = defaultChromaImagePath(skinData, championId, baseSkinId);
 
       const baseSkinChroma = {
         id: baseSkinId,
@@ -2557,12 +2576,8 @@
       );
       const championId = getChampionIdFromContext(skinData, baseSkinId, null);
 
-      // Include the base skin as the first option (default)
-      // Construct image path for default chroma: /lol-game-data/assets/v1/champion-chroma-images/{championId}/{skinId}.png
-      const defaultImagePath =
-        championId && baseSkinId
-          ? `/lol-game-data/assets/v1/champion-chroma-images/${championId}/${baseSkinId}.png`
-          : null;
+      // Include the base skin as the first option (default), with the client's own preview of it
+      const defaultImagePath = defaultChromaImagePath(skinData, championId, baseSkinId);
 
       const baseSkinChroma = {
         id: baseSkinId,

@@ -36,7 +36,25 @@
   let pendingSelectionRequest = null;
   let currentSkinMods = [];
   let activeTab = "skins"; // Current active tab: "skins", "maps", "fonts", "announcers", "others"
-  let selectedMapId = null;
+  // One map mod is selected per map: {the map's id: the mod's id}
+  let selectedMapIds = {};
+  const DEFAULT_GAME_MAP = 11; // Summoner's Rift: a map mod Rose knows no map of
+
+  function gameMapOf(map) {
+    return Number.isFinite(Number(map?.map)) && Number(map.map) > 0 ? Number(map.map) : DEFAULT_GAME_MAP;
+  }
+
+  // The map of the game being set up (the lobby's, from Rose's phase changes):
+  // the Maps tab shows that map's mods and that map's pick, no other map's
+  let currentGameMap = DEFAULT_GAME_MAP;
+
+  function mapsOfThisGame(mapsList) {
+    return (Array.isArray(mapsList) ? mapsList : []).filter((map) => gameMapOf(map) === currentGameMap);
+  }
+
+  function selectedMapIdOfThisGame() {
+    return selectedMapIds[currentGameMap] || null;
+  }
   let selectedFontId = null;
   let selectedAnnouncerId = null;
   let hideEmptyCategories = false;
@@ -115,6 +133,18 @@
     const phase = String(data?.phase || "");
     const previousPhase = currentPhase;
     currentPhase = phase;
+
+    // The lobby's map: a map mod of another map is neither listed nor counted
+    const gameMap = Number(data?.mapId);
+    const nextGameMap = Number.isFinite(gameMap) && gameMap > 0 ? gameMap : DEFAULT_GAME_MAP;
+    if (nextGameMap !== currentGameMap) {
+      currentGameMap = nextGameMap;
+      refreshSummaryValues();
+      applyVisibleCategoryState();
+      if (isOpen && rightPaneMode === "picker" && activeTab === "maps") {
+        updateMapsEntries(lastMapsList);
+      }
+    }
 
     if (
       phase === "ChampSelect" &&
@@ -243,7 +273,8 @@
       return visibleNameForId(currentSkinMods, selectedModId, ["relativePath", "modName"]);
     }
     if (tabId === "maps") {
-      return selectedMapId ? visibleNameForId(lastMapsList, selectedMapId, ["id", "name"]) : "None";
+      const picked = selectedMapIdOfThisGame();
+      return picked ? visibleNameForId(lastMapsList, picked, ["id", "name"]) : "None";
     }
     if (tabId === "fonts") {
       return selectedFontId ? visibleNameForId(lastFontsList, selectedFontId, ["id", "name"]) : "None";
@@ -293,23 +324,29 @@
     return cleanModName(wanted) || wanted;
   }
 
-  // A category's mod whose stored file is gone (missing) is listed greyed, so the user
-  // adds it again or deletes it, and is never picked: no click, never auto-selected
+  // A mod that cannot be picked is listed greyed and says why, with no click
+  // and never auto-selected: one whose stored file is gone (missing: the user
+  // adds it again or deletes it), and one prepared for another game version
+  // (needsRefresh: the user refreshes it in Rose's settings, outside champ select)
+  function cannotBePicked(mod) {
+    return Boolean(mod?.missing || mod?.needsRefresh);
+  }
+
   function bindPick(listItem, nameRow, mod, pick) {
-    if (!mod?.missing) {
+    if (!cannotBePicked(mod)) {
       listItem.addEventListener("click", pick);
       return;
     }
     listItem.classList.add("mod-missing");
     const note = document.createElement("div");
     note.className = "mod-missing-note";
-    note.textContent = tr("Missing - add it again");
+    note.textContent = mod.missing ? tr("Missing - add it again") : tr("Needs a refresh - see Settings");
     nameRow.appendChild(note);
   }
 
   function historicEntry(list, relativePath, relativePathOf = (mod) => mod?.id) {
     const wanted = String(relativePath || "").replace(/\\/g, "/");
-    return (list || []).find((mod) => !mod?.missing && String(relativePathOf(mod) || "").replace(/\\/g, "/") === wanted);
+    return (list || []).find((mod) => !cannotBePicked(mod) && String(relativePathOf(mod) || "").replace(/\\/g, "/") === wanted);
   }
 
   function historicModToAutoSelect(mods, historicMod, liveSkinId) {
@@ -338,7 +375,7 @@
 
   function tabHasInstalledMods(tabId) {
     if (tabId === "skins") return true;
-    if (tabId === "maps") return Array.isArray(lastMapsList) && lastMapsList.length > 0;
+    if (tabId === "maps") return mapsOfThisGame(lastMapsList).length > 0;
     if (tabId === "fonts") return Array.isArray(lastFontsList) && lastFontsList.length > 0;
     if (tabId === "announcers") return Array.isArray(lastAnnouncersList) && lastAnnouncersList.length > 0;
 
@@ -1540,12 +1577,13 @@
       modName.textContent = visibleModName(mod);
       modNameRow.appendChild(modName);
 
-      const isSelected = (
+      const isSelected = !cannotBePicked(mod) && (
         (selectedModId === modId && isSelectedModForSkin(currentSkinId)) ||
         (previousSelectedModId === modId && Number(previousSelectedModSkinId) === Number(currentSkinId))
       );
 
       if (
+        !cannotBePicked(mod) &&
         previousSelectedModId === modId &&
         Number(previousSelectedModSkinId) === Number(currentSkinId) &&
         !isSelectedModForSkin(currentSkinId)
@@ -1557,7 +1595,7 @@
       if (isSelected) {
         listItem.classList.add("selected-row");
       }
-      listItem.addEventListener("click", () => {
+      bindPick(listItem, modNameRow, mod, () => {
         handleModSelect(modId, listItem, mod);
       });
 
@@ -1587,6 +1625,9 @@
 
     mapsListEl.innerHTML = "";
 
+    // Only the map mods of the map this game is on
+    mapsList = mapsOfThisGame(mapsList);
+
     if (!mapsList || mapsList.length === 0) {
       loadingEl.textContent = tr("No maps found");
       loadingEl.style.display = "block";
@@ -1605,17 +1646,15 @@
       noneName.className = "mod-name none-label";
       noneName.textContent = tr("None");
       noneRow.appendChild(noneName);
-      const nothingSelected = !selectedMapId;
+      const nothingSelected = !selectedMapIdOfThisGame();
       if (nothingSelected) { noneItem.classList.add("selected-row"); }
       noneItem.addEventListener("click", () => {
-        if (selectedMapId) {
-          const prevLi = mapsListEl.querySelector(`[data-map-id="${selectedMapId}"]`);
-          if (prevLi) {
-            prevLi.classList.remove("selected-row");
-          }
-          selectedMapId = null;
-          if (bridge) bridge.send({ type: "select-map", mapId: null });
+        // This map's pick goes; another map's stays for its own games
+        if (selectedMapIdOfThisGame()) {
+          delete selectedMapIds[currentGameMap];
+          if (bridge) bridge.send({ type: "select-map", mapId: null, gameMapId: currentGameMap });
         }
+        mapsListEl.querySelectorAll("li.selected-row").forEach((li) => li.classList.remove("selected-row"));
         noneItem.classList.add("selected-row");
         refreshSummaryValues(); refreshButtonBadgeFromSelections();
       });
@@ -1638,7 +1677,7 @@
 
       listItem.setAttribute("data-map-id", mapId);
 
-      if (selectedMapId === mapId) {
+      if (selectedMapIdOfThisGame() === mapId) {
         listItem.classList.add("selected-row");
       }
 
@@ -1911,25 +1950,25 @@
   }
 
   function handleMapSelect(mapId, listItem, mapData) {
-    if (selectedMapId === mapId) {
-      selectedMapId = null;
+    // One per map: picking another mod of the same map replaces that map's
+    const gameMap = gameMapOf(mapData);
+    const previous = selectedMapIds[gameMap];
+    if (previous === mapId) {
+      delete selectedMapIds[gameMap];
       listItem.classList.remove("selected-row");
-      if (bridge) bridge.send({ type: "select-map", mapId: null });
+      if (bridge) bridge.send({ type: "select-map", mapId: null, gameMapId: gameMap });
     } else {
-      if (selectedMapId) {
-        const prevLi = panel?._mapsList?.querySelector(
-          `[data-map-id="${selectedMapId}"]`
-        );
-        if (prevLi) {
-          prevLi.classList.remove("selected-row");
-        }
+      if (previous) {
+        panel?._mapsList?.querySelectorAll("li[data-map-id]").forEach((li) => {
+          if (li.getAttribute("data-map-id") === previous) li.classList.remove("selected-row");
+        });
       }
-      selectedMapId = mapId;
+      selectedMapIds[gameMap] = mapId;
       listItem.classList.add("selected-row");
       if (bridge) bridge.send({ type: "select-map", mapId, mapData });
     }
 
-    updateNoneRow(panel?._mapsList, !selectedMapId);
+    updateNoneRow(panel?._mapsList, !selectedMapIdOfThisGame());
     refreshSummaryValues();
     refreshButtonBadgeFromSelections();
   }
@@ -2396,7 +2435,7 @@
     let count = 0;
     // Skins are only meaningful after champ lock.
     if (championLocked && isSelectedModForSkin()) count += 1;
-    if (selectedMapId) count += 1;
+    if (selectedMapIdOfThisGame()) count += 1;
     if (selectedFontId) count += 1;
     if (selectedAnnouncerId) count += 1;
     // Sum the unique selections per category (UI / VO / Loading Screen / VFX / SFX / Others).
@@ -2591,18 +2630,20 @@
 
     const mapsList = Array.isArray(detail.maps) ? detail.maps : [];
     lastMapsList = mapsList;
-    selectedMapId = pruneSingleSelection(selectedMapId, mapsList);
-
-    const historicMod = detail.historicMod;
-    if (historicMod && !selectedMapId) {
-      const historicMap = historicEntry(mapsList, historicMod);
-
-      if (historicMap) {
-        // Use the same ID format as updateMapsEntries uses
-        const mapId = historicMap.id || historicMap.name || `map-${Date.now()}-${Math.random()}`;
-        selectedMapId = mapId;
-      }
+    // The game's map, as Rose knows it now (a wheel loaded after the lobby
+    // began heard no phase change of it)
+    const gameMapNow = Number(detail.gameMapId);
+    if (Number.isFinite(gameMapNow) && gameMapNow > 0) {
+      currentGameMap = gameMapNow;
     }
+    // Rose says which map mod is selected for each map (those it remembers
+    // from the last session included): {the map's id: the mod's id}
+    const selected = detail.selected && typeof detail.selected === "object" ? detail.selected : {};
+    selectedMapIds = {};
+    Object.entries(selected).forEach(([gameMap, modId]) => {
+      const kept = pruneSingleSelection(modId, mapsList);
+      if (kept) selectedMapIds[Number(gameMap)] = kept;
+    });
 
     refreshSummaryValues();
     refreshButtonBadgeFromSelections();
@@ -2610,23 +2651,6 @@
 
     if (isOpen && rightPaneMode === "picker" && activeTab === "maps") {
       updateMapsEntries(mapsList);
-    }
-
-    // After UI is updated, emit selection to backend if historic mod was found
-    if (historicMod && selectedMapId) {
-      const historicMap = mapsList.find(map => {
-        const mapId = map.id || map.name || `map-${Date.now()}-${Math.random()}`;
-        return mapId === selectedMapId;
-      });
-      if (historicMap) {
-        const li = panel?._mapsList?.querySelector(
-          `[data-map-id="${selectedMapId}"]`
-        );
-        if (li) {
-          li.classList.add("selected-row");
-        }
-        if (bridge) bridge.send({ type: "select-map", mapId: selectedMapId, mapData: historicMap });
-      }
     }
   }
 
@@ -2855,7 +2879,9 @@
     const isDeleted = (id) => Boolean(id) && normalizePathLike(id) === target;
 
     if (category === "maps") {
-      if (isDeleted(selectedMapId)) selectedMapId = null;
+      Object.keys(selectedMapIds).forEach((gameMap) => {
+        if (isDeleted(selectedMapIds[gameMap])) delete selectedMapIds[gameMap];
+      });
       requestMaps();
     } else if (category === "fonts") {
       if (isDeleted(selectedFontId)) selectedFontId = null;

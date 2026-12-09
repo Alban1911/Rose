@@ -1312,6 +1312,20 @@ class InjectionTrigger:
             
             custom_source = custom_mod.get("source") if custom_mod else None
             custom_folder = None
+
+            def needs_refresh(source) -> bool:
+                """A mod prepared for another game version is not applied: its
+                placement would be made now, in seconds the game does not wait"""
+                path = getattr(source, "path", None)
+                try:
+                    return path is not None and injector.backend.needs_refresh(path) is True
+                except Exception:  # noqa: BLE001 - applied on a doubt
+                    return False
+
+            if custom_source is not None and needs_refresh(custom_source):
+                log.warning(f"[INJECT] {custom_mod.get('mod_name') or 'The custom mod'} needs a refresh for this "
+                            "game version: not applied")
+                custom_source = None
             if custom_source is not None:
                 mod_path = custom_mod.get("relative_path")
                 log.info(f"[INJECT] Preparing custom mod: {mod_path}")
@@ -1339,6 +1353,10 @@ class InjectionTrigger:
                 source's put (_current_source)"""
                 mod = self._current_source(mod_dict, mod_storage) if mod_dict else None
                 if mod is None:
+                    return None
+                if needs_refresh(mod):
+                    log.warning(f"[INJECT] {mod_type_name} mod {mod_dict.get('mod_name') or ''} needs a refresh "
+                                "for this game version: not applied")
                     return None
                 try:
                     folder = mod.put(injector.mods_dir)
@@ -1578,8 +1596,10 @@ class InjectionTrigger:
                     # Store map mod if selected
                     selected_map_mod = getattr(self.state, 'selected_map_mod', None)
                     if selected_map_mod and selected_map_mod.get("relative_path"):
-                        write_historic_mod("map", selected_map_mod["relative_path"])
-                        log.debug(f"[MOD_HISTORIC] Stored map mod: {selected_map_mod['relative_path']}")
+                        from utils.core.mod_historic import write_historic_map_mod
+                        on_map = selected_map_mod.get("map") or getattr(self.state, "current_map_id", None) or 11
+                        write_historic_map_mod(on_map, selected_map_mod["relative_path"])
+                        log.debug(f"[MOD_HISTORIC] Stored map mod (map {on_map}): {selected_map_mod['relative_path']}")
                     
                     # Store font mod if selected
                     selected_font_mod = getattr(self.state, 'selected_font_mod', None)

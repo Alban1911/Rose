@@ -19,11 +19,15 @@ import zstandard
 from injection.wadalign import build as build_module
 from injection.wadalign.build import GLOBAL_BORROW_SLOTS, GameFilesPatched, PatchBuilder, build_patch
 from injection.wadalign.propbin import PropBin
-from injection.wadalign.wad import decompress, holds_patch, make_frame, path_hash, xx3
+from injection.wadalign.wad import (
+    content_digest, decompress, holds_patch, make_frame, path_hash, xx3, zstd_frame_end,
+)
+from injection.wadalign.xxh3_align import solve_xxh3_64_suffix
 
 
 def make_wad(path: Path, files):
-    """A WAD v3 archive at *path* holding *files* ({path hash: stored chunk})."""
+    """A WAD v3 archive at *path* holding *files* ({path hash: stored chunk});
+    a chunk given as ("raw", bytes) is stored uncompressed (type 0)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     head = bytearray(272)
     head[:4] = b"RW\x03\x04"
@@ -31,8 +35,11 @@ def make_wad(path: Path, files):
     off = 272 + 32 * len(files)
     toc, data = bytearray(), bytearray()
     for ph, chunk in files.items():
-        usz = len(decompress(chunk))
-        toc += struct.pack("<QIIIBBHQ", ph, off, len(chunk), usz, 3, 0, 0, xx3(chunk))
+        kind = 3
+        if isinstance(chunk, tuple):
+            kind, chunk = 0, chunk[1]
+        usz = len(decompress(chunk)) if kind == 3 else len(chunk)
+        toc += struct.pack("<QIIIBBHQ", ph, off, len(chunk), usz, kind, 0, 0, xx3(chunk))
         data += chunk
         off += len(chunk)
     path.write_bytes(bytes(head) + bytes(toc) + bytes(data))
@@ -139,5 +146,126 @@ class GameFilesTests(BuildCase):
         self.assertFalse(holds_patch(b"not zstd"))
 
 
+class FrameTests(unittest.TestCase):
+    """A patched chunk is told from the game's by its shape, read from the
+    frame's and its blocks' headers: nothing is decompressed."""
+
+    SKIPPABLE = struct.pack("<II", 0x184D2A50, 4) + b"abcd" + bytes(32)
+
+    def frames(self):
+        text = (b"the quick brown fox jumps over the lazy dog " * 9000)[:300_000]
+        yield "compressed", make_frame(text, 3)
+        yield "several blocks", make_frame(noise(300_000, 1), 3)  # stored as it is, 128 KiB a block
+        yield "a repeated byte", make_frame(bytes(400_000), 19)
+        yield "small", make_frame(b"PROP", 3)
+        yield "empty", make_frame(b"", 3)
+        yield "with a checksum", zstandard.ZstdCompressor(level=3, write_checksum=True).compress(text)
+        yield "no size written", zstandard.ZstdCompressor(level=3, write_content_size=False).compress(text)
+        yield "sized for more", make_frame(text[:5000] + bytes(200_000), 19, size_hint=205_000)
+
+    def test_a_frame_ends_where_the_decompressor_says(self):
+        for name, frame in self.frames():
+            with self.subTest(name):
+                self.assertEqual(zstd_frame_end(frame), len(frame))
+                reader = zstandard.ZstdDecompressor().decompressobj()
+                reader.decompress(frame + self.SKIPPABLE)
+                self.assertEqual(zstd_frame_end(frame + self.SKIPPABLE), len(frame))
+                self.assertEqual(reader.unused_data, self.SKIPPABLE)
+
+    def test_what_follows_the_frame_tells_a_patch(self):
+        for name, frame in self.frames():
+            with self.subTest(name):
+                self.assertFalse(holds_patch(frame))
+                self.assertTrue(holds_patch(frame + self.SKIPPABLE))
+                self.assertFalse(holds_patch(frame + bytes(40)))  # not a skippable frame
+                self.assertFalse(holds_patch(frame + self.SKIPPABLE[:7]))  # too short to be one
+                self.assertFalse(holds_patch(frame + frame))  # a second frame
+
+    def test_a_frame_that_is_cut_short_or_is_not_one_has_no_end(self):
+        for name, frame in self.frames():
+            with self.subTest(name):
+                for cut in (0, 3, 5, 6, len(frame) // 2, len(frame) - 1):
+                    self.assertIsNone(zstd_frame_end(frame[:cut]))
+                    self.assertFalse(holds_patch(frame[:cut]))
+        self.assertIsNone(zstd_frame_end(b"RW\x03\x04" + bytes(64)))
+        self.assertIsNone(zstd_frame_end(self.SKIPPABLE))  # a skippable frame is not a zstd frame
+        reserved = bytearray(make_frame(noise(500, 2), 3))
+        reserved[4] |= 0x08
+        self.assertIsNone(zstd_frame_end(bytes(reserved)))
+
+
+class DigestTests(unittest.TestCase):
+    def test_bytes_aligned_to_the_same_checksum_have_another_digest(self):
+        """A slot's own bytes and a patch's have the same XXH3_64: the record
+        tells them apart by content_digest."""
+        own = noise(5000, 3)
+        patched = solve_xxh3_64_suffix(noise(3000, 4), 5000, xx3(own), filler=bytes(2000))
+        self.assertEqual(xx3(patched), xx3(own))
+        self.assertNotEqual(content_digest(patched), content_digest(own))
+        self.assertEqual(content_digest(own), content_digest(bytes(own)))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class SkinGameDataTests(BuildCase):
+    """A skin package's GameData applies too: to its own files and to the game's BINs."""
+
+    def test_a_skin_edits_its_own_bin_and_a_game_bin(self):
+        import json
+
+        from injection.wadalign.bintree import STRING, BinObject, Field, decode_object, encode_object, fnv1a, scalar
+
+        champ_bin = "data/characters/annie/annie.bin"
+        game_obj = BinObject(fnv1a("Characters/Annie"), fnv1a("CharacterRecord"),
+                             [Field(fnv1a("name"), scalar(STRING, "Annie")),
+                              Field(fnv1a("pad"), scalar(STRING, noise(1500, 7)))])
+        game = PropBin(3, [], [game_obj.class_hash], [encode_object(game_obj)]).to_bytes()
+        make_wad(self.final / "Champions" / "Annie.wad.client", {
+            path_hash(SKIN0): make_frame(noise(2000, 100), 3),
+            path_hash(champ_bin): make_frame(game, 3),
+        })
+        own_obj = BinObject(fnv1a("Characters/Annie/Skins/Skin0"), fnv1a("SkinCharacterDataProperties"),
+                            [Field(fnv1a("skinName"), scalar(STRING, "old"))])
+        own = PropBin(3, [], [own_obj.class_hash], [encode_object(own_obj)]).to_bytes()
+        pkg = package(self.root / "1004.fantome", "Annie", {SKIN0: own})
+        info = {"Layers": {"base": {"Priority": 0, "GameData": {"version": 1, "modules": [
+            {"target": SKIN0, "edits": [{"Characters/Annie/Skins/Skin0": {"skinName": "new"}}]},
+            {"target": champ_bin, "edits": [{"Characters/Annie": {"name": "Tib", "pad": "x"}}]},
+        ]}}}}
+        with zipfile.ZipFile(pkg, "a") as z:
+            z.writestr("META/info.json", json.dumps(info))
+        builder = PatchBuilder(self.final, 11)
+        self.assertTrue(builder.add(pkg))
+        p = builder.patch()
+
+        found = {}
+        for w in p.wads:
+            for s in w.slots:
+                pb = PropBin.parse(decompress(s.data))
+                for i in range(pb.object_count):
+                    obj = decode_object(pb.classes[i], pb.objects[i])
+                    for f in obj.fields:
+                        if f.name in (fnv1a("skinName"), fnv1a("name")):
+                            found[f.name] = f.value.data
+        self.assertEqual(found, {fnv1a("skinName"): b"new", fnv1a("name"): b"Tib"})
+
+    def test_a_game_bin_edit_that_fits_nowhere_leaves_the_skin_in(self):
+        import json
+
+        from injection.wadalign.bintree import STRING, BinObject, Field, encode_object, fnv1a, scalar
+
+        champ_bin = "data/characters/annie/annie.bin"
+        game_obj = BinObject(fnv1a("Characters/Annie"), fnv1a("CharacterRecord"), [Field(fnv1a("name"), scalar(STRING, "A"))])
+        make_wad(self.final / "Champions" / "Annie.wad.client", {
+            path_hash(SKIN0): make_frame(noise(2000, 100), 3),
+            path_hash(champ_bin): make_frame(PropBin(3, [], [game_obj.class_hash], [encode_object(game_obj)]).to_bytes(), 3),
+        })
+        info = {"Layers": {"base": {"GameData": {"version": 1, "modules": [
+            {"target": champ_bin, "edits": [{"Characters/Annie": {"name": "A much longer name"}}]}]}}}}
+        with zipfile.ZipFile(self.skin, "a") as z:
+            z.writestr("META/info.json", json.dumps(info))
+        builder = PatchBuilder(self.final, 11)
+        self.assertTrue(builder.add(self.skin))
+        self.assertEqual(builder.skins, ["1001.fantome"])

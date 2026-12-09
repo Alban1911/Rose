@@ -31,6 +31,7 @@ patch reads them as its source (see patch.py, which restores them first).
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FrameNotReady
 import os
 import re
 import struct
@@ -39,12 +40,13 @@ import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from utils.core.logging import get_logger
 
 from .propbin import PropBin, PropError, dummy_entry_cost
 from .wad import (
+    content_digest,
     HEADER_SIZE,
     ENTRY_SIZE,
     SKIP_MAGIC,
@@ -59,7 +61,7 @@ from .wad import (
     wad_toc_data,
     xx3,
 )
-from .xxh3_align import choose_construction, solve_xxh3_64_suffix
+from .xxh3_align import choose_construction, solve_xxh3_64_at_block, solve_xxh3_64_suffix
 
 log = get_logger()
 
@@ -133,6 +135,10 @@ class NotASkin(PackageError):
     """A package holding no champion's skin0.bin: a custom mod (see mods.py)."""
 
 
+class BuildCancelled(Exception):
+    """The build was called off (the injection at the threshold needs the files now)."""
+
+
 class GameFilesPatched(ValueError):
     """A game WAD still holds a patch nothing knows how to take out (its record
     was lost): building on it would save the patch's bytes as the game's."""
@@ -140,8 +146,12 @@ class GameFilesPatched(ValueError):
 
 # ------------------------------------------------------------ payload makers
 
-def pad_prop_exact(raw_bin: bytes, target_size: int) -> bytes:
-    """Pad a PROP v3 binary to exact target_size with valid dummy PROP objects."""
+def pad_prop_exact(raw_bin: bytes, target_size: int, dummy_index: int = 100) -> bytes:
+    """Pad a PROP v3 binary to exact target_size with valid dummy PROP objects.
+
+    The dummies' paths start at *dummy_index*: BINs loaded together (a stub
+    and the parts it links) take different ranges, so no two share an object.
+    """
     if len(raw_bin) == target_size:
         return raw_bin
     if len(raw_bin) > target_size:
@@ -158,7 +168,7 @@ def pad_prop_exact(raw_bin: bytes, target_size: int) -> bytes:
     for i in range(k):
         slen = min(max_str, rem)
         rem -= slen
-        pb.append_dummy(slen, path_index=100 + i)
+        pb.append_dummy(slen, path_index=dummy_index + i)
     out = pb.to_bytes()
     if len(out) != target_size:
         raise AssertionError(f"padded PROP is {len(out):,} B, expected {target_size:,} B")
@@ -452,9 +462,10 @@ _MEMORY_CACHE_LIMIT = 256 * 1024 * 1024
 _MEMORY_CACHE_LOCK = threading.Lock()
 
 
-def _memory_key(payload: bytes, slot: dict, key: str, min_level: int, zero_filler: bool) -> bytes:
+def _memory_key(payload: bytes, slot: dict, key: str, min_level: int, zero_filler: bool,
+                max_level: int = 22, size_hint: Optional[int] = None) -> bytes:
     h = hashlib.sha256()
-    for part in (key.encode(), str(min_level).encode(), b"z" if zero_filler else b"d",
+    for part in (key.encode(), f"{min_level}-{max_level}-{size_hint}".encode(), b"z" if zero_filler else b"d",
                  f"{slot['csz']}:{slot['usz']}:{slot['ck']:x}".encode(), hashlib.sha256(payload).digest()):
         h.update(len(part).to_bytes(4, "little") + part)
     return h.digest()
@@ -480,12 +491,34 @@ def _memory_put(k: bytes, value: Tuple[Optional[bytes], int, str]) -> None:
             _MEMORY_CACHE_BYTES -= len(aligned or b"")
 
 
+# Files from this size are compressed on a thread of their own (ChunkMaker._frame)
+_FRAME_ASIDE = 256 * 1024
+_FRAMES = ThreadPoolExecutor(max_workers=2, thread_name_prefix="WadAlignFrame")
+
+
 class ChunkMaker:
     """Aligned zstd chunks, kept in memory for the session, and on disk too
     when given a folder (WadAlign's cache)."""
 
     def __init__(self, cache_dir: Optional[Path] = None):
         self.cache_dir = Path(cache_dir) if cache_dir else None
+        # Called before each compression (a build's check: it raises when the
+        # build is called off)
+        self.check: Callable[[], None] = lambda: None
+
+    def _frame(self, payload: bytes, level: int, size_hint: Optional[int]) -> bytes:
+        """make_frame, called off with the build: compressing a file of
+        several MB takes tenths of a second in one call, which a build told to
+        stop (the injection waits for the game's files) cannot spend. It runs
+        on another thread, and this one asks meanwhile (check)."""
+        if len(payload) < _FRAME_ASIDE:
+            return make_frame(payload, level, size_hint)
+        frame = _FRAMES.submit(make_frame, payload, level, size_hint)
+        while True:
+            try:
+                return frame.result(timeout=0.02)
+            except FrameNotReady:
+                self.check()  # raises when the build is called off: the frame is dropped
 
     def _cache_path(self, payload: bytes, slot: dict, key: str, min_level: int) -> Optional[Path]:
         if self.cache_dir is None:
@@ -507,15 +540,17 @@ class ChunkMaker:
             log.debug(f"[WADALIGN] Could not cache a chunk: {e}")
 
     def aligned(self, payload: bytes, slot: dict, key: str, min_level: int = 3,
-                zero_filler: bool = False) -> Tuple[bytes, int, str]:
+                zero_filler: bool = False, max_level: int = 22,
+                size_hint: Optional[int] = None) -> Tuple[bytes, int, str]:
         """*payload* as a chunk of exactly the slot's size and checksum.
 
         The bytes after the zstd frame are a filler only the checksum reads:
         WadAlign's (a SHA-256 stream of *key*, so a skin gives its exact bytes)
-        or zeros (*zero_filler*: much faster for big slots). Raises ValueError
-        when the payload's compressed bytes do not fit the slot.
+        or zeros (*zero_filler*: much faster for big slots). Compression levels
+        from *min_level* to *max_level* are tried. Raises ValueError when the
+        payload's compressed bytes do not fit the slot.
         """
-        mkey = _memory_key(payload, slot, key, min_level, zero_filler)
+        mkey = _memory_key(payload, slot, key, min_level, zero_filler, max_level, size_hint)
         hit = _memory_get(mkey)
         if hit is not None:
             aligned, lv, text = hit
@@ -523,7 +558,7 @@ class ChunkMaker:
                 raise ValueError(text)
             return aligned, lv, f"{text}, in memory"
         try:
-            result = self._aligned(payload, slot, key, min_level, zero_filler)
+            result = self._aligned(payload, slot, key, min_level, zero_filler, max_level, size_hint)
         except ValueError as e:
             _memory_put(mkey, (None, 0, str(e)))
             raise
@@ -531,8 +566,10 @@ class ChunkMaker:
         return result
 
     def _aligned(self, payload: bytes, slot: dict, key: str, min_level: int,
-                 zero_filler: bool) -> Tuple[bytes, int, str]:
-        cache_path = self._cache_path(payload, slot, key, min_level) if not zero_filler else None
+                 zero_filler: bool, max_level: int = 22,
+                 size_hint: Optional[int] = None) -> Tuple[bytes, int, str]:
+        cache_path = (self._cache_path(payload, slot, key, min_level)
+                      if not zero_filler and max_level == 22 and size_hint is None else None)
         if cache_path is not None and cache_path.exists():
             try:
                 blob = cache_path.read_bytes()
@@ -552,13 +589,17 @@ class ChunkMaker:
         frame = None
         cand = b""
         used_lv = min_level
-        for lv in range(min_level, 23):
-            cand = make_frame(payload, lv)
+        # A mod's file (zero filler) tries a ladder of levels, a skin every level (WadAlign's bytes)
+        levels = (sorted({min_level} | {lv for lv in (6, 9, 14, 19, 22) if min_level < lv <= max_level})
+                  if zero_filler else range(min_level, max_level + 1))
+        for lv in levels:
+            self.check()
+            cand = self._frame(payload, lv, size_hint)
             if len(cand) + 8 <= budget:
                 frame, used_lv = cand, lv
                 break
         if frame is None:
-            msg = (f"{key}: compressed payload ({len(cand) + 8:,} B at lv22) "
+            msg = (f"{key}: compressed payload ({len(cand) + 8:,} B at lv{max_level}) "
                    f"exceeds slot budget {budget:,} B (csz {slot['csz']:,})")
             if cache_path is not None:
                 self._cache_put(cache_path, False, 0, msg)
@@ -577,6 +618,57 @@ class ChunkMaker:
         if cache_path is not None:
             self._cache_put(cache_path, True, used_lv, mode, aligned)
         return aligned, used_lv, mode
+
+    def aligned_raw(self, data: bytes, slot: dict, key: str) -> bytes:
+        """*data* as an uncompressed (type 0) slot's exact bytes: the file, zeros,
+        and 32 bytes solved so the slot keeps its checksum (in its last 1 KiB
+        block, after the file). Only for a file whose reader ignores what follows
+        it (mods.raw_slot_takes). ValueError when the slot cannot take it."""
+        size = slot["csz"]
+        if slot["type"] != 0 or slot["usz"] != size:
+            raise ValueError(f"{key}: not an uncompressed slot")
+        if len(data) + 2048 > size:
+            raise ValueError(f"{key}: {len(data):,} B leave no room in an uncompressed slot of {size:,} B")
+        out = solve_xxh3_64_suffix(data, size, slot["ck"], filler=bytes(size - len(data)))
+        if xx3(out) != slot["ck"] or out[:len(data)] != data:
+            raise AssertionError(f"{key}: uncompressed slot alignment mismatch")
+        return out
+
+    def aligned_raw_bnk(self, raw_bnk: bytes, slot: dict, target_path: Optional[str], key: str) -> bytes:
+        """A Wwise bank as an uncompressed (type 0) slot's exact bytes: the game
+        stores its audio banks that way. The bank's header (BKHD) is padded to
+        the slot's size, which Wwise skips, and the 32 bytes that keep the
+        slot's checksum are solved inside that padding (bytes after the bank
+        would be read as a section). In the slot named *target_path*, another
+        name than its own, the bank is renamed as aligned_bnk does; None keeps
+        its ID (its own slot). ValueError when the slot cannot take it."""
+        size = slot["csz"]
+        if slot["type"] != 0 or slot["usz"] != size:
+            raise ValueError(f"{key}: not an uncompressed slot")
+        bnk = bytearray(raw_bnk)
+        if bnk[:4] != b"BKHD" or len(bnk) < 16:
+            raise ValueError(f"{key}: invalid Wwise .bnk header")
+        bkhd_end = 8 + struct.unpack_from("<I", bnk, 4)[0]
+        if bkhd_end > len(bnk):
+            raise ValueError(f"{key}: truncated BKHD chunk ({bkhd_end} > {len(bnk)})")
+        if target_path is not None:
+            new_id = wwise_hash(os.path.splitext(os.path.basename(target_path))[0])
+            old_id = struct.unpack_from("<I", bnk, 12)[0]
+            if new_id != old_id:
+                struct.pack_into("<I", bnk, 12, new_id)
+                retarget_play_actions(bnk, bkhd_end, old_id, new_id)
+        # The padding is [bkhd_end, bkhd_end + need): the solved bytes take the
+        # start of the first 1 KiB block wholly inside it
+        need = size - len(bnk)
+        block = -(-bkhd_end // 1024)
+        if need < 0 or (block + 1) * 1024 > bkhd_end + need or block >= (size - 1) // 1024:
+            raise ValueError(f"{key}: {len(bnk):,} B leave no room in an uncompressed slot of {size:,} B")
+        padded = pad_bnk_exact(bytes(bnk), size)
+        out = solve_xxh3_64_at_block(padded, slot["ck"], block)
+        at = block * 1024
+        if xx3(out) != slot["ck"] or out[:at] != padded[:at] or out[at + 128:] != padded[at + 128:]:
+            raise AssertionError(f"{key}: uncompressed bank alignment mismatch")
+        return out
 
     def aligned_bnk(self, raw_bnk: bytes, slot: dict, target_path: str, key: str) -> Tuple[bytes, int, str]:
         """Host a Wwise .bnk in the zstd .bnk slot named `target_path`.
@@ -615,8 +707,11 @@ class SlotPatch:
     off: int
     csz: int
     data: bytes
-    orig_sha256: str
-    new_sha256: str
+    orig_digest: str  # wad.content_digest of the game's own bytes
+    new_digest: str  # and of the patch's
+    # The game's own bytes, while a patch built ahead waits: PatchStore keeps
+    # them (keep_originals) so the threshold has nothing to copy, then drops them
+    orig: Optional[bytes] = None
 
 
 @dataclass
@@ -666,13 +761,23 @@ def read_package(path: Path) -> _Package:
     Raises NotASkin before decompressing anything when no WAD in it holds a
     champion's skin0.bin (a custom mod: read by mods.read_mod_files).
     """
+    from .mods import _layer_order
+
     wads: List[Tuple[str, bytes, dict]] = []
     try:
+        rank = _layer_order(path)
         with zipfile.ZipFile(path) as zf:
+            found = []
             for zi in zf.infolist():
                 if zi.filename.lower().endswith(".wad.client"):
-                    raw = zf.read(zi.filename)
-                    wads.append((os.path.basename(zi.filename), raw, wad_toc_data(raw)))
+                    parts = zi.filename.replace("\\", "/").split("/")
+                    folder = parts[0].lower() if len(parts) > 1 else "wad"
+                    layer = "base" if folder == "wad" else folder[4:] if folder.startswith("wad_") else folder
+                    found.append((rank.get(layer, 0 if layer == "base" else len(rank) + 1), layer, zi.filename))
+            # The base layer first, then the others by priority: a later layer's file wins
+            for _rank, _layer, name in sorted(found):
+                raw = zf.read(name)
+                wads.append((os.path.basename(name), raw, wad_toc_data(raw)))
     except (zipfile.BadZipFile, ValueError, struct.error) as e:
         raise PackageError(f"{path.name}: not a readable skin package ({e})") from e
     hashes = set().union(*(toc.keys() for _w, _r, toc in wads)) if wads else set()
@@ -693,7 +798,23 @@ def read_package(path: Path) -> _Package:
 def read_entry(raw: bytes, e: dict) -> bytes:
     """The bytes of TOC entry *e* of the WAD *raw* (decompressed when zstd)."""
     chunk = raw[e["off"]:e["off"] + e["csz"]]
-    return decompress(chunk) if e["type"] == 3 else chunk
+    return decompress(chunk) if e["type"] in (3, 4) else chunk  # 4: several zstd frames
+
+
+# One object index per game folder and index folder, for the session
+_GAME_INDEXES: Dict[Tuple[str, str], object] = {}
+_GAME_INDEXES_LOCK = threading.Lock()
+
+
+def shared_game_index(final_dir: Path, index_dir: Optional[Path]):
+    """The object index of a game folder, shared by every builder for the session."""
+    from .objindex import GameIndex
+
+    key = (str(final_dir), str(index_dir))
+    with _GAME_INDEXES_LOCK:
+        if key not in _GAME_INDEXES:
+            _GAME_INDEXES[key] = GameIndex(Path(final_dir), index_dir)
+        return _GAME_INDEXES[key]
 
 
 class PatchBuilder:
@@ -704,11 +825,21 @@ class PatchBuilder:
     where aligned chunks are kept between builds (None: no cache).
     """
 
-    def __init__(self, final_dir: Path, map_id: Optional[int], cache_dir: Optional[Path] = None):
+    def __init__(self, final_dir: Path, map_id: Optional[int], cache_dir: Optional[Path] = None,
+                 index_dir: Optional[Path] = None, cancelled: Optional[Callable[[], bool]] = None,
+                 plan_dir: Optional[Path] = None):
         self.final_dir = Path(final_dir)
+        self.index_dir = index_dir
+        # Where packages' placements are kept (plans.py); None: every package is placed anew
+        self.plans = None
+        if plan_dir is not None:
+            from .plans import shared_plans
+            self.plans = shared_plans(plan_dir, self.final_dir)
+        self.cancelled = cancelled
         self.champions_dir = self.final_dir / "Champions"
         self.map_id = map_id
         self.chunks = ChunkMaker(cache_dir)
+        self.chunks.check = self.check
         self.global_wad = os.path.abspath(self.final_dir / "Global.wad.client")
         global_ents = cached_toc(self.global_wad)
         # Pool of Global.wad.client slots the BINs borrow
@@ -723,6 +854,19 @@ class PatchBuilder:
         self.used_slots: Set[Tuple[str, int]] = set()
         self.chunks_by_wad: Dict[str, Tuple[str, List[Tuple[dict, bytes]]]] = {}
         self.map_bin: Optional[Tuple[str, dict, bytes, bytes]] = None  # (map WAD, slot, game's BIN, current BIN)
+        self.map_rebuilt = False  # GameData rebuilt the map's BIN (not only same-length bank paths)
+        # The slots kept for the map's BIN (reserve_map_bin): (pool, slots)
+        self._map_bin_reserved: Tuple[Set, Set] = (set(), set())
+        # Whether the package being placed used the map: a file of its WADs, a
+        # slot it lends, a file left out for being another map's. Its plan is
+        # then kept for this map only (plans.package_keys)
+        self.map_dependent = False
+        # The group placed first (add_base), if any: a package after it whose
+        # own plan takes one of its slots is placed around it, and that
+        # placement kept for this group
+        self.context: Optional[str] = None
+        self._game_index = None
+        self._game_reader = None
         self.skins: List[str] = []
         self._wad_slots: Dict[str, Tuple[dict, Set[int]]] = {}
         self._game_wads: Optional[Dict[str, str]] = None
@@ -752,6 +896,17 @@ class PatchBuilder:
                     found = same_base[0]
         return found
 
+    def sibling_wads(self, wad: str) -> List[str]:
+        """The game's other WADs of the same champion or map as *wad*, in its
+        folder: its language's (Ezreal.fr_FR.wad.client for Ezreal.wad.client),
+        or its base."""
+        self.game_wad("global.wad.client")  # lists the game's WADs
+        base = os.path.basename(wad).split(".")[0].lower()
+        folder, me = os.path.normcase(os.path.dirname(wad)), os.path.normcase(wad)
+        return [p for n, p in sorted(self._game_wads.items())
+                if n.split(".")[0] == base and os.path.normcase(os.path.dirname(p)) == folder
+                and os.path.normcase(p) != me]
+
     def base_wad(self, wad: str) -> Optional[str]:
         """A language's WAD's base WAD (Map11.wad.client for Map11.fr_FR.wad.client)."""
         from .mods import _LOCALE
@@ -762,13 +917,54 @@ class PatchBuilder:
         base = os.path.join(os.path.dirname(wad), m.group("base") + ".wad.client")
         return base if os.path.exists(base) else None
 
+    def check(self) -> None:
+        """Raises BuildCancelled when the build was called off."""
+        if self.cancelled is not None and self.cancelled():
+            raise BuildCancelled()
+
+    def game_index(self):
+        """Which game BIN declares each object (objindex.GameIndex)."""
+        if self._game_index is None:
+            self._game_index = shared_game_index(self.final_dir, self.index_dir)
+        return self._game_index
+
+    def game_reader(self):
+        """The game's own copy of objects, for GameData references."""
+        from .objindex import GameReader
+
+        if self._game_reader is None:
+            self._game_reader = GameReader(self.game_index())
+        return self._game_reader
+
     def host_pool(self):
         """Global.wad.client's slots a custom mod's files may borrow."""
         from .mods import HostPool
 
         if self._host_pool is None:
-            self._host_pool = HostPool(*self._slots(self.global_wad))
+            from .mods import font_hosts
+
+            self._host_pool = HostPool(*self._slots(self.global_wad), wad=self.global_wad).with_slots(
+                *font_hosts(self), shared=True)
         return self._host_pool
+
+    def client_locales(self) -> Set[str]:
+        """The languages the client is in (lowercase: fr_fr), by its WADs' names."""
+        from .mods import _LOCALE
+
+        self.game_wad("global.wad.client")  # lists the game's WADs
+        return {m.group("locale").lower() for m in map(_LOCALE.match, self._game_wads) if m}
+
+    def champion_wads(self, champions) -> Dict[str, List[str]]:
+        """{champion: its WADs} (every language the client has) for these
+        champions (lowercase names), those the game has."""
+        self.game_wad("global.wad.client")  # lists the game's WADs
+        out: Dict[str, List[str]] = {}
+        for name, path in sorted(self._game_wads.items()):
+            parts = os.path.normcase(path).split(os.sep)
+            champion = name.split(".")[0]
+            if champion in champions and len(parts) > 1 and parts[-2] == "champions":
+                out.setdefault(champion, []).append(path)
+        return out
 
     # -- slots
 
@@ -787,35 +983,229 @@ class PatchBuilder:
     # -- placing one package
 
     def add(self, package_path: Path) -> bool:
-        """Place one package; False (and the patch unchanged) when it cannot be placed."""
+        """Place one package; False (and the patch unchanged) when it cannot be placed.
+        Raises BuildCancelled when the build is called off."""
+        self.check()
+        keys: List[str] = []
+        around: Optional[str] = None  # its key when it has to be placed around the group
+        if self.plans is not None:
+            from .plans import package_keys
+
+            keys = package_keys(Path(package_path), self.map_id)
+            lookup = list(keys)
+            if self.context and keys:
+                around = hashlib.sha1(f"{keys[0]}@{self.context}".encode()).hexdigest()[:24]
+                lookup.insert(0, around)
+            taken = False
+            for key in lookup:
+                done = self._place_planned(key, Path(package_path).name)
+                if done:
+                    return True
+                taken = taken or done is None
+            if not taken:
+                around = None  # no plan of it meets the group's slots: its own plan is kept
+        self.map_dependent = False
+        before = (set(self.used_pool), set(self.used_slots), self.map_bin, self.map_rebuilt)
         try:
+            from .mods import is_modpkg
+
             try:
-                skin = read_package(Path(package_path))
+                # A .modpkg goes by the general rules (its files are not a skin
+                # package's WAD archive)
+                skin = None if is_modpkg(Path(package_path)) else read_package(Path(package_path))
             except NotASkin:
                 skin = None
+            placed = None
             if skin is not None:
-                placed = self._place(skin, Path(package_path).name)
-            else:
+                try:
+                    placed = self._place_skin(skin, Path(package_path))
+                except (GameFilesPatched, BuildCancelled):
+                    raise
+                except Exception as e:  # noqa: BLE001 - the general rules place what the skin rules do not
+                    # A custom skin with its own meshes and textures, or one too big for
+                    # the skin rules' slots
+                    log.info(f"[WADALIGN] {Path(package_path).name}: not a skin the skin rules place ({e}): "
+                             "placed as a mod")
+            if placed is None:
                 placed = self._place_mod(Path(package_path))
+        except BuildCancelled:
+            raise
         except Exception as e:  # noqa: BLE001 - a broken package (zstd, zip, PROP...) leaves only itself out
             log.warning(f"[WADALIGN] Left out {Path(package_path).name}: {type(e).__name__}: {e}")
             return False
-        chunks, used_pool, used_slots, map_bin = placed
+        chunks, used_pool, used_slots, map_bin, *rebuilt = placed
         for wad_path, slot, data in chunks:
             self.chunks_by_wad.setdefault(_wkey(wad_path), (os.path.abspath(wad_path), []))[1].append((slot, data))
         self.used_pool = used_pool
         self.used_slots = used_slots
         self.map_bin = map_bin
+        self.map_rebuilt = self.map_rebuilt or bool(rebuilt and rebuilt[0])
         self.skins.append(Path(package_path).name)
+        # Kept for the next builds, unless it shares the map's BIN (that one is
+        # made with every package editing it, when the patch is made)
+        if keys and self.map_bin is before[2] and self.map_rebuilt == before[3]:
+            from .plans import Plan
+
+            try:
+                index = self.game_index()
+                # For any map, unless the map played a part in it; for this
+                # group only when it was placed around it
+                self.plans.put(around or (keys[0] if self.map_dependent else keys[-1]), Plan(
+                    list(chunks), used_pool - before[0], used_slots - before[1],
+                    {w: index.toc_id(w) for w in {os.path.abspath(w) for w, _s, _d in chunks}}))
+            except OSError as e:
+                log.debug(f"[WADALIGN] Could not keep {Path(package_path).name}'s placement: {e}")
         return True
+
+    def is_champion_package(self, package_path: Path) -> bool:
+        """Whether the package has files for a champion's WADs (a skin, a
+        champion's sounds or effects): read from its table of contents."""
+        from .mods import package_wads
+
+        for name in package_wads(Path(package_path)):
+            wad = self.game_wad(name)
+            if wad and "champions" in os.path.normcase(wad).split(os.sep):
+                return True
+        return False
+
+    def add_base(self, packages: List[Path]) -> List[bool]:
+        """Place, as one, the packages every game of a selection shares (the
+        map, font, announcer, interface mods: all but the champion's), and keep
+        their combined placement (plans.group_key) with the map's BIN as they
+        leave it: the next build with the same ones on this map only reads it
+        back, where each game placed anew those that edit the map's BIN.
+        Whether each was placed. Only on a builder nothing was added to."""
+        packages = [Path(p) for p in packages]
+        if not packages:
+            return []
+        key = None
+        if self.plans is not None and not self.chunks_by_wad and not self.skins and self.map_bin is None:
+            from .plans import group_key, package_key
+
+            keys = [package_key(p, self.map_id) for p in packages]
+            if all(keys):
+                key = group_key(keys, self.map_id)
+                plan = self.plans.get(key, self.game_index().toc_id)
+                if plan is not None and self._load_group(plan, packages):
+                    self.context = key
+                    log.debug(f"[WADALIGN] Placed {len(packages)} package(s) from their kept placement together: "
+                              f"{len(plan.chunks)} slot(s)")
+                    return [bool(ok) for ok in plan.meta["placed"]]
+        placed = [self.add(p) for p in packages]
+        if key is not None:
+            self._save_group(key, placed)
+            self.context = key
+        return placed
+
+    def _save_group(self, key: str, placed: List[bool]) -> None:
+        from .plans import Plan
+
+        try:
+            index = self.game_index()
+            chunks = [(path, slot, data) for path, rows in self.chunks_by_wad.values() for slot, data in rows]
+            wads = {os.path.abspath(w) for w, _s, _d in chunks}
+            meta: Dict[str, object] = {"group": True, "placed": [bool(ok) for ok in placed],
+                                       "map_rebuilt": bool(self.map_rebuilt)}
+            attachment = b""
+            if self.map_bin is not None and self.map_bin[3] != self.map_bin[2]:
+                attachment = self.map_bin[3]
+                meta["map_wad"] = os.path.relpath(self.map_bin[0], self.final_dir).replace(os.sep, "/")
+                wads.add(os.path.abspath(self.map_bin[0]))
+            wads.add(self.global_wad)  # a group with nothing to write is still of this game version
+            self.plans.put(key, Plan(chunks, set(self.used_pool), set(self.used_slots),
+                                     {w: index.toc_id(w) for w in wads}, meta, attachment))
+        except OSError as e:
+            log.debug(f"[WADALIGN] Could not keep the packages' placement together: {e}")
+
+    def _load_group(self, plan, packages: List[Path]) -> bool:
+        placed = plan.meta.get("placed")
+        if not plan.meta.get("group") or not isinstance(placed, list) or len(placed) != len(packages):
+            return False
+        map_bin = None
+        if plan.attachment:
+            if self.map_id is None or not plan.meta.get("map_wad"):
+                return False
+            map_wad = os.path.abspath(self.final_dir / str(plan.meta["map_wad"]))
+            slot = self._slots(map_wad)[0].get(path_hash(f"data/maps/shipping/map{self.map_id}/map{self.map_id}.bin"))
+            if slot is None:
+                return False
+            with open(map_wad, "rb") as fh:
+                fh.seek(slot["off"])
+                chunk = fh.read(slot["csz"])
+            if holds_patch(chunk):
+                return False  # the game's own BIN is not there to start from
+            map_bin = (map_wad, slot, decompress(chunk), plan.attachment)
+        for wad_path, slot, data in plan.chunks:
+            self.chunks_by_wad.setdefault(_wkey(wad_path), (os.path.abspath(wad_path), []))[1].append((slot, data))
+        self.used_pool |= plan.used_pool
+        self.used_slots |= plan.used_slots
+        self.skins += [p.name for p, ok in zip(packages, placed) if ok]
+        if map_bin is not None:
+            self.map_bin = map_bin
+        self.map_rebuilt = self.map_rebuilt or bool(plan.meta.get("map_rebuilt"))
+        return True
+
+    def _place_planned(self, key: str, label: str) -> Optional[bool]:
+        """Places a package from its kept placement: when it was made on this
+        game version and none of its slots is taken in this build. False when
+        it has none, None when it has one whose slots are taken."""
+        plan = self.plans.get(key, self.game_index().toc_id)
+        if plan is None or plan.meta.get("group"):
+            return False
+        if plan.used_pool & self.used_pool or plan.used_slots & self.used_slots:
+            return None
+        for wad_path, slot, data in plan.chunks:
+            self.chunks_by_wad.setdefault(_wkey(wad_path), (os.path.abspath(wad_path), []))[1].append((slot, data))
+        self.used_pool |= plan.used_pool
+        self.used_slots |= plan.used_slots
+        self.skins.append(label)
+        log.debug(f"[WADALIGN] Placed {label} from its kept placement: {len(plan.chunks)} slot(s)")
+        return True
+
+    def _place_skin(self, skin: _Package, path: Path):
+        """A skin package, with its GameData edits when it has any: those of its
+        own files before it is placed, those of the game's BINs after."""
+        from .gamedata import read_declarations
+        from .mods import ModFile, ModPlacer
+
+        try:
+            has_gamedata = bool(read_declarations(path))
+        except (ValueError, KeyError, zipfile.BadZipFile):
+            has_gamedata = False
+        if not has_gamedata:
+            return self._place(skin, path.name)
+        files = [ModFile(w, ph, d) for ph, (w, d) in skin.mod_files.items()]
+        before = ModPlacer(self, set(self.used_pool), set(self.used_slots), path.name)
+        for f in before.apply_gamedata(path, files, which="own"):
+            skin.mod_files[f.ph] = (f.wad, f.data)
+        chunks, used_pool, used_slots, map_bin = self._place(skin, path.name)
+        after = ModPlacer(self, set(used_pool), set(used_slots), path.name)
+        after.map_bin = map_bin
+        game_files = [f for f in after.apply_gamedata(path, files, which="game") if f.ph not in skin.mod_files]
+        if game_files:
+            written = len(after.chunks)
+            try:
+                after.place(game_files)
+            except ValueError as e:  # the skin goes in without them
+                del after.chunks[written:]
+                log.warning(f"[WADALIGN] {path.name}: its GameData edits of the game's BINs are left out: {e}")
+        return list(chunks) + after.chunks, after.used_pool, after.used_slots, after.map_bin, after.map_rebuilt
 
     def _place_mod(self, path: Path):
         """A custom mod (a map, a font...): see mods.py."""
         from .mods import ModPlacer, read_mod_files
 
-        placer = ModPlacer(self, set(self.used_pool), set(self.used_slots), path.name)
-        placer.place(read_mod_files(path))
-        return placer.chunks, placer.used_pool, placer.used_slots, self.map_bin
+        from .mods import DeferredMisfit
+
+        files = read_mod_files(path, self.check)
+        for defer in (True, False):
+            placer = ModPlacer(self, set(self.used_pool), set(self.used_slots), path.name, defer=defer)
+            try:
+                placer.place(placer.apply_gamedata(path, files))
+                break
+            except DeferredMisfit as e:
+                log.info(f"[WADALIGN] {path.name}: placed again file by file ({e})")
+        return placer.chunks, placer.used_pool, placer.used_slots, placer.map_bin, placer.map_rebuilt
 
     def _place(self, pkg: _Package, label: str):
         champion = pkg.champion
@@ -971,9 +1361,12 @@ class PatchBuilder:
                     continue  # the zstd frame does not fit this slot's budget
                 break
             else:
+                self.map_dependent = True  # another map may lend a slot that holds it
                 log.warning(f"[WADALIGN] {label}: left out bank {orig_path}: no _events.bnk slot holds its "
                             f"{len(dec):,} B on map {self.map_id} (the game's own sound plays)")
                 continue
+            if _wkey(wad_path) != _wkey(champ_wad):
+                self.map_dependent = True  # a slot the map lends
             used_slots.add((_wkey(wad_path), sph))
             chunks.append((wad_path, slot, aligned))
             if target.lower() != orig_path.lower():
@@ -989,6 +1382,7 @@ class PatchBuilder:
             log.warning(f"[WADALIGN] {label}: left out its shared banks: the game's map is not known")
             shared_banks = []
         if shared_banks:
+            self.map_dependent = True  # they go in the map's lent slots, by its BIN
             map_wad = os.path.abspath(self.final_dir / "Maps" / "Shipping" / f"Map{self.map_id}.wad.client")
             map_bin_name = f"data/maps/shipping/map{self.map_id}/map{self.map_id}.bin"
             if map_bin is None:
@@ -1152,10 +1546,69 @@ class PatchBuilder:
 
     # -- the patch
 
+    def _place_map_bin(self) -> Optional[List[Tuple[str, dict, bytes]]]:
+        """The chunks of the map's BIN as the packages placed so far leave it
+        (rebuilt: it is hosted like a mod's BIN), in the slots kept for it
+        (reserve_map_bin) or others; None when no slots hold it. The slots it
+        takes are the ones kept for it from then on."""
+        from .mods import ModPlacer
+
+        map_wad, slot, _, new_bin = self.map_bin
+        # What an earlier version of it took is its own to take again
+        self.used_pool = self.used_pool - self._map_bin_reserved[0]
+        self.used_slots = self.used_slots - self._map_bin_reserved[1]
+        self._map_bin_reserved = (set(), set())
+        # The same BIN was placed before (the same mods edit it every game):
+        # its chunks are kept by its bytes, and used again while their slots are free
+        kept_key, kept = None, None
+        if self.plans is not None:
+            from .plans import RULES, Plan
+
+            kept_key = "m" + hashlib.sha1(new_bin + f"|{self.map_id}|rules{RULES}".encode()).hexdigest()[:23]
+            kept = self.plans.get(kept_key, self.game_index().toc_id)
+            if kept is not None and (kept.used_pool & self.used_pool or kept.used_slots & self.used_slots):
+                kept = None
+        if kept is not None:
+            self._map_bin_reserved = (set(kept.used_pool), set(kept.used_slots))
+            self.used_pool = self.used_pool | kept.used_pool
+            self.used_slots = self.used_slots | kept.used_slots
+            return list(kept.chunks)
+        placer = ModPlacer(self, set(self.used_pool), set(self.used_slots), f"Map{self.map_id} BIN")
+        if not placer.place_hosted(map_wad, path_hash(f"data/maps/shipping/map{self.map_id}/map{self.map_id}.bin"),
+                                   slot, new_bin):
+            return None
+        took = (placer.used_pool - self.used_pool, placer.used_slots - self.used_slots)
+        if kept_key is not None:
+            try:
+                index = self.game_index()
+                self.plans.put(kept_key, Plan(
+                    list(placer.chunks), set(took[0]), set(took[1]),
+                    {os.path.abspath(w): index.toc_id(w) for w, _s, _d in placer.chunks}))
+            except OSError as e:
+                log.debug(f"[WADALIGN] Could not keep the map BIN's placement: {e}")
+        self._map_bin_reserved = took
+        self.used_pool, self.used_slots = placer.used_pool, placer.used_slots
+        return list(placer.chunks)
+
+    def reserve_map_bin(self) -> None:
+        """Keep now the slots the map's BIN needs, as the packages placed so
+        far leave it: a package placed after them (a champion's skin, which
+        takes every big slot it finds) leaves the BIN its place. The BIN is
+        placed again, in those slots or others, once everything is (patch)."""
+        if self.map_bin is None or self.map_bin[3] == self.map_bin[2] or not self.map_rebuilt:
+            return
+        self._place_map_bin()
+
     def patch(self) -> Patch:
         """The patch of everything placed, checked against the game's WADs."""
         chunks_by_wad = {k: (path, list(chunks)) for k, (path, chunks) in self.chunks_by_wad.items()}
-        if self.map_bin is not None and self.map_bin[3] != self.map_bin[2]:
+        if self.map_bin is not None and self.map_bin[3] != self.map_bin[2] and self.map_rebuilt:
+            placed = self._place_map_bin()
+            if placed is None:
+                log.warning("[WADALIGN] Left out the map BIN's edits: no slots hold it")
+            for wad_path, wslot, data in placed or []:
+                chunks_by_wad.setdefault(_wkey(wad_path), (os.path.abspath(wad_path), []))[1].append((wslot, data))
+        elif self.map_bin is not None and self.map_bin[3] != self.map_bin[2]:
             map_wad, slot, _, new_bin = self.map_bin
             assert len(new_bin) == len(self.map_bin[2])
             try:
@@ -1172,22 +1625,32 @@ class PatchBuilder:
             0 if _wkey(pc[0]) == global_key else 2 if _wkey(pc[0]).startswith(champions) else 1, _wkey(pc[0])))
         wads: List[WadPatch] = []
         for src, chunks in ordered:
+            self.check()
             head, toc = read_head_and_toc(src)
             wp = WadPatch(game=src, size=os.path.getsize(src), toc_sha256=sha256(head + toc))
+            rows = sorted(chunks, key=lambda c: c[0]["off"])
+            for (slot, _data), (after, _d) in zip(rows, rows[1:]):
+                if slot["off"] + slot["csz"] > after["off"]:
+                    raise AssertionError(f"{src}: two chunks overlap at {after['off']}")
             with open(src, "rb") as f:
-                for slot, data in sorted(chunks, key=lambda c: c[0]["off"]):
-                    if len(data) != slot["csz"] or xx3(data) != slot["ck"]:
-                        raise AssertionError(f"{src}: chunk at {slot['off']} does not match its slot")
-                    if wp.slots and wp.slots[-1].off + wp.slots[-1].csz > slot["off"]:
-                        raise AssertionError(f"{src}: two chunks overlap at {slot['off']}")
+                originals = []
+                for slot, _data in rows:
                     f.seek(slot["off"])
-                    orig = f.read(slot["csz"])
-                    if xx3(orig) != slot["ck"]:
-                        raise ValueError(f"{src}: the slot at {slot['off']} does not hold the game's data")
-                    # A patched slot keeps the slot's checksum: only its shape tells it from the game's
-                    if orig == data or holds_patch(orig):
-                        raise GameFilesPatched(f"{os.path.basename(src)} still holds a patch (slot at {slot['off']})")
-                    wp.slots.append(SlotPatch(slot["off"], slot["csz"], data, sha256(orig), sha256(data)))
+                    originals.append(f.read(slot["csz"]))
+
+            def checked(row) -> SlotPatch:
+                (slot, data), orig = row
+                if len(data) != slot["csz"] or xx3(data) != slot["ck"]:
+                    raise AssertionError(f"{src}: chunk at {slot['off']} does not match its slot")
+                if xx3(orig) != slot["ck"]:
+                    raise ValueError(f"{src}: the slot at {slot['off']} does not hold the game's data")
+                # A patched slot keeps the slot's checksum: only its shape tells it from the game's
+                if orig == data or holds_patch(orig):
+                    raise GameFilesPatched(f"{os.path.basename(src)} still holds a patch (slot at {slot['off']})")
+                return SlotPatch(slot["off"], slot["csz"], data, content_digest(orig), content_digest(data), orig)
+            # Tens of MB to hash twice: the hashes run outside the GIL
+            with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 2) - 1))) as pool:
+                wp.slots.extend(pool.map(checked, zip(rows, originals)))
             wads.append(wp)
         return Patch(wads=wads, skins=list(self.skins), final_dir=str(self.final_dir))
 

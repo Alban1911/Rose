@@ -14,7 +14,7 @@ import io
 import os
 import struct
 import threading
-from typing import Dict, Tuple
+from typing import Optional, Dict, Tuple
 
 import xxhash
 import zstandard
@@ -32,6 +32,21 @@ def xx3(b: bytes) -> int:
     return xxhash.xxh3_64_intdigest(b)
 
 
+# The seed of content_digest: any value, kept for good (records name bytes by it)
+_DIGEST_SEED = 0x526F7365
+
+
+def content_digest(data: bytes) -> str:
+    """What tells a slot's bytes from any others: a seeded XXH3_128, in hex.
+
+    A slot's original and patched bytes have the same XXH3_64 by design (the
+    slot's checksum, which the patch is aligned to): this one differs. It is
+    what the applied patch's record keeps of each slot, where it kept a
+    SHA-256: over a patch of tens of MB, read several times at the threshold,
+    it is an order of magnitude faster."""
+    return xxhash.xxh3_128(data, seed=_DIGEST_SEED).hexdigest()
+
+
 def path_hash(path: str) -> int:
     """The archive's key for a game path: XXH64 of the lowercased path."""
     return xxhash.xxh64_intdigest(path.lower().encode())
@@ -43,26 +58,60 @@ def decompress(buf: bytes) -> bytes:
     ).read()
 
 
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def zstd_frame_end(chunk: bytes) -> Optional[int]:
+    """Where the zstd frame *chunk* starts with ends, or None when it does not
+    start with a whole one. Nothing is decompressed: the frame's header says
+    how long it is, then each block's does (RFC 8878, 3.1.1)."""
+    n = len(chunk)
+    if n < 6 or chunk[:4] != _ZSTD_MAGIC:
+        return None
+    descriptor = chunk[4]
+    if descriptor & 0x08:  # the reserved bit
+        return None
+    single_segment = descriptor & 0x20
+    at = 5 + (0 if single_segment else 1) + (0, 1, 2, 4)[descriptor & 3]
+    at += (1 if single_segment else 0, 2, 4, 8)[descriptor >> 6]
+    while True:
+        if at + 3 > n:
+            return None
+        header = chunk[at] | chunk[at + 1] << 8 | chunk[at + 2] << 16
+        kind = header >> 1 & 3
+        if kind == 3:  # reserved
+            return None
+        at += 3 + (1 if kind == 1 else header >> 3)  # a repeated byte is stored once
+        if header & 1:  # the last block
+            break
+    if descriptor & 0x04:  # the content's checksum
+        at += 4
+    return at if at <= n else None
+
+
 def holds_patch(chunk: bytes) -> bool:
     """Whether a stored zstd chunk is one a patch wrote: a zstd frame followed by
     the skippable frame that carries the alignment. The game's own chunks are
     one zstd frame and nothing after it."""
-    try:
-        dobj = zstandard.ZstdDecompressor().decompressobj()
-        dobj.decompress(chunk)
-        rest = dobj.unused_data
-    except zstandard.ZstdError:
+    end = zstd_frame_end(chunk)
+    if end is None or len(chunk) - end < 8:
         return False
-    if len(rest) < 8:
-        return False
-    magic = struct.unpack_from("<I", rest, 0)[0]
+    magic = struct.unpack_from("<I", chunk, end)[0]
     return 0x184D2A50 <= magic <= 0x184D2A5F
 
 
-def make_frame(data: bytes, level: int = 3) -> bytes:
-    return zstandard.ZstdCompressor(
-        level=level, write_content_size=True, write_checksum=False
-    ).compress(data)
+def make_frame(data: bytes, level: int = 3, size_hint: Optional[int] = None) -> bytes:
+    """*data* as a zstd frame. With *size_hint*, the compression settings are
+    those for that many bytes: a file padded with zeros then compresses as the
+    file alone does, plus a few bytes per block of zeros."""
+    if size_hint is None:
+        return zstandard.ZstdCompressor(
+            level=level, write_content_size=True, write_checksum=False
+        ).compress(data)
+    # At least a 128 KiB window: the zeros after a small file then come in full blocks
+    params = zstandard.ZstdCompressionParameters.from_level(
+        level, source_size=max(128 * 1024, size_hint), write_content_size=1, write_checksum=0)
+    return zstandard.ZstdCompressor(compression_params=params).compress(data)
 
 
 def det_filler(key: str, n: int) -> bytes:
@@ -132,13 +181,19 @@ def wad_toc_data(data: bytes) -> Toc:
 def read_head_and_toc(path: str) -> Tuple[bytes, bytes]:
     """The archive's header and raw table of contents, as stored."""
     with open(path, "rb") as f:
-        head = f.read(HEADER_SIZE)
-        if head[:2] != b"RW":
-            raise ValueError(f"{path}: not a RW archive")
-        n = struct.unpack_from("<I", head, 268)[0]
-        toc = f.read(n * ENTRY_SIZE)
+        return head_and_toc_of(f, path)
+
+
+def head_and_toc_of(f, name: str) -> Tuple[bytes, bytes]:
+    """read_head_and_toc of an archive that is already open (*name* for errors)."""
+    f.seek(0)
+    head = f.read(HEADER_SIZE)
+    if head[:2] != b"RW":
+        raise ValueError(f"{name}: not a RW archive")
+    n = struct.unpack_from("<I", head, 268)[0]
+    toc = f.read(n * ENTRY_SIZE)
     if len(toc) != n * ENTRY_SIZE:
-        raise ValueError(f"{path}: truncated table of contents")
+        raise ValueError(f"{name}: truncated table of contents")
     return head, toc
 
 

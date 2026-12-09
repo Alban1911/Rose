@@ -54,7 +54,8 @@ def setup_arguments() -> argparse.Namespace:
     ap.add_argument("--download-skins", action="store_true", default=DEFAULT_DOWNLOAD_SKINS, 
                    help="Automatically download skins at startup")
     ap.add_argument("--no-download-skins", action="store_false", dest="download_skins", 
-                   help="Disable automatic skin downloading")
+                   help="Start without checking or downloading the skin library "
+                        "(the update check and the game index still run)")
     ap.add_argument("--force-update-skins", action="store_true", default=DEFAULT_FORCE_UPDATE_SKINS, 
                    help="Force update all skins (re-download existing ones)")
     ap.add_argument("--max-champions", type=int, default=None,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import zipfile
@@ -38,6 +39,8 @@ SOURCE_HASHES = "sourceHashes"
 # (mod_facts.archive_index_hash: a renamed skin is found by it)
 SOURCE_HASH = "sourceHash"
 INDEX_HASH = "indexHash"
+# A map mod's: the map it is for (the user picks it when adding the mod)
+MAP_ID = "map"
 
 _METADATA_NAMES = {TARGET_METADATA, LEGACY_TARGET_METADATA, CATEGORY_METADATA}
 
@@ -311,11 +314,19 @@ def _stored_candidates(directory: Path) -> List[tuple[Path, bool]]:
     return candidates
 
 
-def _unstored_modpkg(candidate: Path) -> bool:
-    """Whether *candidate* is a .modpkg file: never what Rose stores a custom
-    skin as (only a category's mod is kept as one), and hashing it would mean
-    unpacking it."""
-    return candidate.is_file() and candidate.suffix.lower() == MODPKG_SUFFIX
+def _modpkg_match(candidate: Path, entries: List[_Entry]) -> Optional[_Entry]:
+    """The entry a renamed stored .modpkg skin was registered as: it is stored
+    as the user picked it, so by that file's sha256 (sourceHash). It has no
+    ZIP index, and hashing its content would mean unpacking it."""
+    if not any(SOURCE_HASH in entry.metadata for entry in entries):
+        return None
+    try:
+        with candidate.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as e:
+        log.debug(f"[MODS] Could not read {candidate.name} to match it to its manifest entry: {e}")
+        return None
+    return next((entry for entry in entries if entry.metadata.get(SOURCE_HASH) == digest), None)
 
 
 def _content_match(candidate: Path, entries: List[_Entry]) -> Optional[_Entry]:
@@ -323,8 +334,8 @@ def _content_match(candidate: Path, entries: List[_Entry]) -> Optional[_Entry]:
     index (indexHash, read in a moment), or for an entry an older Rose wrote,
     by its content (the hashes it kept, which reads the whole mod): only files
     no entry names need it."""
-    if _unstored_modpkg(candidate):
-        return None
+    if candidate.is_file() and candidate.suffix.lower() == MODPKG_SUFFIX:
+        return _modpkg_match(candidate, entries)
     try:
         index_hash = archive_index_hash(candidate)
     except (OSError, zipfile.BadZipFile) as e:
@@ -675,7 +686,8 @@ def remove_saved_mod(mods_root: Path, mod: SavedMod) -> bool:
 
 
 def add_saved_mod(mods_root: Path, archive: Path, targets: Iterable[int] = (), *,
-                  source_hash: Optional[str] = None, index_hash: Optional[str] = None) -> None:
+                  source_hash: Optional[str] = None, index_hash: Optional[str] = None,
+                  map_id: Optional[int] = None) -> None:
     """Register the archive of a mod just added to its folder, keyed by its
     name, with its date and what Rose needs to know about it, read once: a
     custom skin its targets, the sha256 of the file the user picked
@@ -704,6 +716,8 @@ def add_saved_mod(mods_root: Path, archive: Path, targets: Iterable[int] = (), *
         entry["targets"] = list(targets)
     else:
         entry["path"] = name
+        if map_id is not None:
+            entry[MAP_ID] = int(map_id)  # the map a map mod is for
 
     def register(_payload: dict, mods: dict) -> bool:
         _drop_entries(mods, _named(directory, mods, name))

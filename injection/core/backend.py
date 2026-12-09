@@ -23,22 +23,24 @@ One lock (_FILES_LOCK) serializes everything that writes the game's files.
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import shutil
+import sys
 import threading
 import time
 import zipfile
 from ctypes import wintypes
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from config import GAME_EXECUTABLE_NAMES
 from utils.core.issue_reporter import report_issue
 from utils.core.logging import get_logger
 from utils.core.paths import get_user_data_dir
 
-from ..wadalign.build import GameFilesPatched, Patch, PatchBuilder
+from ..wadalign.build import BuildCancelled, GameFilesPatched, Patch, PatchBuilder, shared_game_index
 from ..wadalign.patch import PatchError, PatchRecordLost, PatchStore, WadLocked
 from ..wadalign.wad import cached_toc
 
@@ -58,6 +60,194 @@ def state_dir() -> Path:
     return get_user_data_dir() / "wadalign"
 
 
+def plan_dir() -> Path:
+    """Where each mod's placement is kept for the game version (plans.py)."""
+    return state_dir() / "plans"
+
+
+def stored_mods() -> List[Path]:
+    """The custom mods Rose stores (maps, fonts, announcers, custom skins...)."""
+    root = get_user_data_dir() / "mods"
+    if not root.is_dir():
+        return []
+    return sorted(p for p in root.rglob("*") if p.suffix.lower() in (".fantome", ".zip", ".modpkg") and p.is_file())
+
+
+@dataclass
+class KeptPlacement:
+    """What placing one mod alone gave: whether it placed, what it left out."""
+    placed: bool
+    kept: bool  # its placement is kept for this game version
+    left_out: List[str]  # what the build said it left out, as logged
+    seconds: float
+
+
+class _LeftOutNotes(logging.Handler):
+    """The 'left out' lines this thread logs while a mod is placed."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.thread = threading.get_ident()
+        self.lines: List[str] = []
+
+    def emit(self, record):
+        if record.thread == self.thread:
+            text = record.getMessage()
+            if "left out" in text.lower() or "not supported yet" in text:
+                self.lines.append(text.split("] ", 1)[-1])
+
+
+def place_and_keep(final_dir: Path, package: Path, map_id: Optional[int] = None,
+                   cancelled: Optional[Callable[[], bool]] = None) -> KeptPlacement:
+    """Places *package* alone and keeps its placement (plans.py) for the next
+    builds: for *map_id*, and when the map played a part in it (a file of its
+    WADs, a slot it lends), for every other map too, so no game is the first
+    to place it. What it reports is *map_id*'s. Raises BuildCancelled when
+    *cancelled* says so."""
+    from ..wadalign.plans import package_keys, shared_plans
+
+    t0 = time.perf_counter()
+    map_id = map_id or 11
+    plans = shared_plans(plan_dir(), final_dir)
+    index = shared_game_index(final_dir, index_dir())
+    global_wad = str(final_dir / "Global.wad.client")
+
+    def place(on_map: int) -> Tuple[bool, bool, bool]:
+        builder = PatchBuilder(final_dir, on_map, cache_dir=None, index_dir=index_dir(),
+                               cancelled=cancelled, plan_dir=plan_dir())
+        placed = builder.add(package)
+        keys = package_keys(package, on_map)
+        kept = any(plans.is_current(key, index.toc_id) for key in keys)
+        if keys and not kept:
+            # Nothing to keep (it edits the map's BIN, or none of it places): not
+            # tried again on this map before the game updates (its Global table stands for it)
+            plans.mark_done(keys[0], {global_wad: index.toc_id(global_wad)})
+        return placed, kept, builder.map_dependent
+
+    notes = _LeftOutNotes()
+    log.addHandler(notes)
+    try:
+        placed, kept, per_map = place(map_id)
+    finally:
+        log.removeHandler(notes)
+    if per_map:
+        for other in game_maps(final_dir):
+            if other != map_id and not planned_for(plans, index, package, other):
+                place(other)
+    return KeptPlacement(placed, kept, notes.lines, time.perf_counter() - t0)
+
+
+def place_around_selected(final_dir: Path, package: Path, selected_for: Callable[[int], List[Path]],
+                          cancelled: Optional[Callable[[], bool]] = None,
+                          maps: Optional[List[int]] = None) -> None:
+    """A champion's mod was just added: on each of *maps* (every map of the
+    game by default) where its own placement takes a slot of the mods selected
+    for every game (a font, an announcer, a map...), place it around them now
+    and keep that, so its first game only reads it back. Raises BuildCancelled
+    when *cancelled* says so."""
+    package = Path(package)
+    for map_id in (maps if maps is not None else game_maps(final_dir)):
+        def builder() -> PatchBuilder:
+            return PatchBuilder(final_dir, map_id, cache_dir=None, index_dir=index_dir(),
+                                cancelled=cancelled, plan_dir=plan_dir())
+        first = builder()
+        if not first.is_champion_package(package):
+            return  # one of the group itself: the group is built when it is selected
+        try:
+            wanted = [Path(p) for p in selected_for(map_id)]
+        except Exception as e:  # noqa: BLE001 - its first game places it then
+            log.debug(f"[BACKEND] Could not read the mods selected for map {map_id}: {e}")
+            continue
+        base = [p for p in wanted if p != package and is_package(p) and not first.is_champion_package(p)]
+        if not base or not any(first.add_base(base)):
+            continue
+        first.patch()  # the map's BIN as the group leaves it, kept by its bytes
+        around = builder()
+        around.add_base(base)  # read back
+        around.reserve_map_bin()
+        if around.add(package):  # its kept placement, or a new one around the group, kept
+            around.patch()  # the map's BIN as they all leave it, kept too
+
+
+def planned_for(plans, index, package: Path, map_id: int) -> bool:
+    """Whether *package* has a placement kept (or nothing to keep) for this map."""
+    from ..wadalign.plans import package_keys
+
+    return any(plans.is_current(key, index.toc_id) for key in package_keys(package, map_id))
+
+
+def planned_everywhere(plans, index, package: Path, final_dir: Path) -> bool:
+    """Whether no map's first game has *package* left to place: it has one
+    placement for every map, or one per map."""
+    from ..wadalign.plans import package_key
+
+    any_map = package_key(package, None)
+    if any_map and plans.is_current(any_map, index.toc_id):
+        return True
+    return all(planned_for(plans, index, package, map_id) for map_id in game_maps(final_dir) or [11])
+
+
+def prepare_game(game_dir: Optional[Path], status: Callable[[str, Optional[int]], None]) -> None:
+    """At startup: index the game's objects for this game version. *status* is
+    told (text, percent or None) as it goes. Does nothing while a patch is
+    applied or the game runs (the files are not the game's own then).
+
+    No stored mod is placed here: one whose kept placement is not for this
+    game version needs a refresh (WadAlignBackend.needs_refresh), which the
+    user asks for; a library of hundreds would take minutes at every patch."""
+    final = Path(game_dir) / "DATA" / "FINAL" if game_dir else None
+    if final is None or not (final / "Global.wad.client").is_file():
+        return
+    if PatchStore(state_dir()).applied() or _game_may_run():
+        return
+    index = shared_game_index(final, index_dir())
+    index.warm(progress=lambda done, total: status(
+        f"Indexing the game's files ({done}/{total})…", 100 * done // max(total, 1)))
+
+
+def game_maps(final_dir: Path) -> List[int]:
+    """The maps the game has WADs for (Maps/Shipping/Map11.wad.client...),
+    without Teamfight Tactics' (22)."""
+    maps = set()
+    try:
+        for wad in (Path(final_dir) / "Maps" / "Shipping").glob("*.wad.client"):
+            name = wad.name.lower()
+            number = name[3:].split(".", 1)[0] if name.startswith("map") else ""
+            if number.isdigit() and int(number) != 22:
+                maps.add(int(number))
+    except OSError:
+        pass
+    return sorted(maps)
+
+
+def add_all(builder: PatchBuilder, packages: List[Path]) -> List[int]:
+    """Adds *packages* to a new builder: first, as one kept group, those every
+    game of a selection shares (the map, font, announcer, interface mods:
+    PatchBuilder.add_base), then the champion's (its skin, each with its own
+    kept placement). The indexes of the packages placed."""
+    base = [i for i, package in enumerate(packages) if not builder.is_champion_package(package)]
+    shared = set(base)
+    placed = [i for i, ok in zip(base, builder.add_base([packages[i] for i in base])) if ok]
+    # The map's BIN as the group leaves it keeps its slots: the skin placed
+    # next would take every slot big enough for it
+    builder.reserve_map_bin()
+    placed += [i for i in range(len(packages)) if i not in shared and builder.add(packages[i])]
+    return sorted(placed)
+
+
+def index_dir() -> Path:
+    """Where the game's object index is kept (rebuilt once per game patch)."""
+    return state_dir() / "index"
+
+
+def _files_busy() -> bool:
+    """Whether a build, a write or a restore holds the game's files now."""
+    if not _FILES_LOCK.acquire(blocking=False):
+        return True
+    _FILES_LOCK.release()
+    return False
+
+
 def _game_pids() -> Optional[List[int]]:
     """The PIDs of running game processes (League of Legends.exe), or None
     when Windows gives no process list."""
@@ -69,6 +259,30 @@ def _game_pids() -> Optional[List[int]]:
     except OSError as e:
         log.warning(f"[BACKEND] Cannot list the running processes: {e}")
         return None
+
+
+# Python's thread switch interval while an injection runs (apply_mods)
+THRESHOLD_SWITCH_INTERVAL_S = 0.0005
+
+# How old an answer of the process list can be during one injection: asked
+# before each WAD is written, it takes about as long as writing one
+GAME_CHECK_EVERY_S = 0.05
+
+
+class _GameCheck:
+    """Whether the game runs, for one injection: the process list is read
+    again once its last answer is older than GAME_CHECK_EVERY_S, and a game
+    that was seen stays seen."""
+
+    def __init__(self):
+        self._at = 0.0
+        self._runs: Optional[bool] = None
+
+    def may_run(self) -> bool:
+        if self._runs is not True and (self._runs is None or time.monotonic() - self._at >= GAME_CHECK_EVERY_S):
+            self._runs = _game_may_run()
+            self._at = time.monotonic()
+        return bool(self._runs)
 
 
 @dataclass
@@ -165,16 +379,26 @@ def _restore_after_exit(store: PatchStore, pids: List[int], final_dir: Optional[
         log.info("[BACKEND] The game's files are back to their own")
 
 
+def is_package(path) -> bool:
+    """Whether *path* is a mod package the build reads: a .fantome or .zip
+    (a zip archive), or a .modpkg (by its first bytes: the injection's links
+    to stored mods have no extension)."""
+    from utils.core.modpkg import is_modpkg
+
+    path = Path(path)
+    return path.is_file() and (zipfile.is_zipfile(path) or is_modpkg(path))
+
+
 def _packages(mods_dir: Path, mod_names: List[str]) -> List[Path]:
-    """The prepared mods that are archives (.fantome, .zip): skins and custom mods.
-    Folders and .modpkg archives are left out (not supported yet)."""
+    """The prepared mods that are packages (.fantome, .zip, .modpkg): skins and custom mods.
+    Folders are left out (not supported yet)."""
     packages = []
     for name in mod_names:
         path = Path(mods_dir) / name
-        if path.is_file() and zipfile.is_zipfile(path):
+        if is_package(path):
             packages.append(path)
         else:
-            log.info(f"[BACKEND] {name} is not a .fantome or .zip archive: not applied (not supported yet)")
+            log.info(f"[BACKEND] {name} is not a .fantome, .zip or .modpkg package: not applied (not supported yet)")
     return packages
 
 
@@ -191,9 +415,28 @@ class WadAlignBackend:
         self._exit_watch: Optional[threading.Thread] = None
         # Building ahead: one worker, woken for the latest selection only
         self._prepared: Optional[_Prepared] = None
+        # Other patches built ahead in this champion select, newest last: an
+        # earlier selection's, and the champion's mods alone. When the
+        # selection changes too late for its own patch, the biggest of them
+        # holding only mods still selected is written (_take_ready_part)
+        self._ready_parts: List[_Prepared] = []
         self._prepare_wanted: Optional[Callable[[], List[Path]]] = None
         self._prepare_wake = threading.Condition()
         self._prepare_worker: Optional[threading.Thread] = None
+        # Set by the injection while it waits for the files: a build ahead stops then
+        self._prepare_cancel = threading.Event()
+        # A newer selection replaced the one being built ahead: that build stops
+        self._prepare_superseded = threading.Event()
+        self._preparing_key: Optional[Tuple] = None
+        self._planning: Optional[threading.Thread] = None
+        self._plan_queue: List[Path] = []
+        self._plan_lock = threading.Lock()
+        # The mods every game of the selection shares, to build as a group for
+        # every map in the background (plan_base), and the (map, files) done
+        self._base_wanted: Optional[Callable[[int], List[Path]]] = None
+        self._base_done: set = set()
+        # needs_refresh's answers, by (file, size, time)
+        self._refresh_memo: Dict[Tuple, bool] = {}
         if self.final_dir is not None:
             # Parsing Global.wad.client's table is most of a first build: do it now
             threading.Thread(target=self._warm_up, daemon=True, name="WadAlignWarmUp").start()
@@ -207,6 +450,26 @@ class WadAlignBackend:
             cached_toc(str(self.final_dir / "Global.wad.client"))
         except (OSError, ValueError) as e:
             log.debug(f"[BACKEND] Could not read Global.wad.client's table yet: {e}")
+        self.warm_index()
+
+    def warm_index(self) -> None:
+        """Index, in the background, the objects of the game WADs not indexed for
+        this game patch (GameData references read it). It stops while Rose
+        builds, writes or restores, and while a patch is applied: the next
+        startup or restore goes on."""
+        if self.final_dir is None or self._closing:
+            return
+
+        def run() -> None:
+            try:
+                if self.store.applied() or _game_may_run():
+                    return
+                shared_game_index(self.final_dir, index_dir()).warm(
+                    lambda: self._closing or _files_busy() or self.store.applied())
+            except Exception as e:  # noqa: BLE001 - the builds index what they need themselves
+                log.debug(f"[BACKEND] Indexing the game's objects stopped: {e}")
+
+        threading.Thread(target=run, daemon=True, name="WadAlignIndex").start()
 
     # -- apply
 
@@ -219,6 +482,18 @@ class WadAlignBackend:
         timeout: int = 120,
     ) -> bool:
         """Apply the prepared skin packages to the game. True when the patch is written."""
+        # The injection's thread makes hundreds of short file calls; each one
+        # hands Python's interpreter lock over, and a thread still computing (a
+        # build told to stop, the background planning) keeps it 5 ms a time by
+        # default. For the injection's time it is handed back ten times sooner
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(min(interval, THRESHOLD_SWITCH_INTERVAL_S))
+        try:
+            return self._apply_mods(mods_dir, mod_names, stop_callback)
+        finally:
+            sys.setswitchinterval(interval)
+
+    def _apply_mods(self, mods_dir: Path, mod_names: List[str], stop_callback) -> bool:
         t0 = time.perf_counter()
         self.last_injection_timing = None
         if self.final_dir is None:
@@ -228,6 +503,8 @@ class WadAlignBackend:
         if not packages:
             return False
 
+        game = _GameCheck()
+
         def cancelled() -> bool:
             """Whether to stop now: Rose closes, the injection was stopped, the game started."""
             try:
@@ -235,14 +512,23 @@ class WadAlignBackend:
                     return True
             except Exception:  # noqa: BLE001 - a broken callback does not stop the injection
                 pass
-            return _game_may_run()
+            return game.may_run()
 
+        # A build ahead of other packages stops now: the game starts soon. One of
+        # these very packages goes on (it is further along than a new build),
+        # unless a part of the selection is ready to write: a build still
+        # running at the threshold ends after the game has started
+        wanted_key = _packages_key(packages, self.map_id_source())
+        ready = self._prepared is not None and self._prepared.key == wanted_key
+        if (self._preparing_key is None or self._preparing_key != wanted_key
+                or (not ready and self._best_ready_part(packages)[0] is not None)):
+            self._prepare_cancel.set()
         with _FILES_LOCK:
+            self._prepare_cancel.clear()
             if self._closing:
                 log.info("[BACKEND] Rose is closing: nothing applied")
                 return False
-            pids = _game_pids()
-            if pids is None or pids:
+            if game.may_run():
                 log.warning("[BACKEND] The game is already running (or may be): its files cannot be changed now")
                 report_issue(
                     "INJECTION_GAME_RUNNING",
@@ -265,6 +551,15 @@ class WadAlignBackend:
 
             t_build = time.perf_counter()
             patch = self._take_prepared(packages)
+            if patch is None:
+                # Not built in time (the selection changed in the last seconds):
+                # what is ready of it goes, where a build would end after the
+                # game started and leave it with nothing
+                patch, missing = self._take_ready_part(packages)
+                if patch is not None:
+                    log.warning(f"[BACKEND] The selection was not ready in time: applying {', '.join(patch.skins)}; "
+                                f"not in this game: {', '.join(missing)}")
+            self._ready_parts = []
             if patch is None:
                 patch = self._build(packages)
                 if patch is None:
@@ -310,15 +605,15 @@ class WadAlignBackend:
         }
         built = "built ahead" if patch.prepared else f"build {t_apply - t_build:.2f}s"
         log.info(f"[BACKEND] Applied {', '.join(patch.skins)}: {patch.size:,} B in {len(patch.wads)} WAD(s) "
-                 f"({built}, write {t_end - t_apply:.2f}s)")
+                 f"({built}, write {(t_end - t_apply) * 1000:.0f} ms, {(t_end - t0) * 1000:.0f} ms in all)")
         return True
 
     def _build(self, packages: List[Path]) -> Optional[Patch]:
         """The patch for *packages*, or None (logged) when none can be applied."""
         try:
-            builder = PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None)
-            for package in packages:
-                builder.add(package)
+            builder = PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None, index_dir=index_dir(),
+                                   plan_dir=plan_dir())
+            add_all(builder, packages)
             if not builder.skins:
                 log.error("[BACKEND] None of the skins can be applied to this game")
                 return None
@@ -341,6 +636,17 @@ class WadAlignBackend:
         """
         with self._prepare_wake:
             self._prepare_wanted = packages
+            # A build under way for another selection stops now: it would hold
+            # the game's files for seconds, up to the threshold, for nothing
+            preparing = self._preparing_key
+            if preparing is not None:
+                try:
+                    wanted = [Path(p) for p in packages() if is_package(p)]
+                    same = _packages_key(wanted, self.map_id_source()) == preparing
+                except Exception:  # noqa: BLE001 - the worker reads it again
+                    same = False
+                if not same:
+                    self._prepare_superseded.set()
             self._prepare_wake.notify()
             if self._prepare_worker is None:
                 self._prepare_worker = threading.Thread(target=self._prepare_loop, daemon=True,
@@ -361,7 +667,7 @@ class WadAlignBackend:
                 log.debug(f"[BACKEND] Building ahead failed: {e}")
 
     def _prepare_now(self, packages: List[Path]) -> None:
-        packages = [Path(p) for p in packages if Path(p).is_file() and zipfile.is_zipfile(p)]
+        packages = [Path(p) for p in packages if is_package(p)]
         if self.final_dir is None or not packages:
             return
         key = _packages_key(packages, self.map_id_source())
@@ -372,19 +678,300 @@ class WadAlignBackend:
             # The build must read the game's own files
             if self._closing or self.store.applied():
                 return
-            builder = PatchBuilder(self.final_dir, key[0], cache_dir=None)
-            placed = [i for i, package in enumerate(packages) if builder.add(package)]
-            if not placed:
+            # What was asked for since the worker took this selection is newer
+            # still: it waits its turn (prepare sets this under _prepare_wake)
+            with self._prepare_wake:
+                if self._prepare_wanted is None:
+                    self._prepare_superseded.clear()
+            builder = PatchBuilder(
+                self.final_dir, key[0], cache_dir=None, index_dir=index_dir(), plan_dir=plan_dir(),
+                cancelled=lambda: self._prepare_cancel.is_set() or self._prepare_superseded.is_set())
+            self._preparing_key = key
+            try:
+                self._prepare_champions_alone(packages, key[0], builder)
+                placed = add_all(builder, packages)
+                if not placed:
+                    return
+                patch = builder.patch()
+                # The game's own bytes of its slots are kept now: the threshold
+                # then only writes the game's files (unless the injection waits)
+                if not self._prepare_cancel.is_set():
+                    self.store.keep_originals(patch)
+                if self._prepared is not None:
+                    self._keep_ready_part(self._prepared)  # the selection before this one
+                self._prepared = _Prepared(key, patch, placed)
+            except BuildCancelled:
+                why = "the selection changed" if self._prepare_superseded.is_set() else "the injection goes now"
+                log.info(f"[BACKEND] Building ahead stopped after {time.perf_counter() - t0:.2f}s: {why}")
                 return
-            self._prepared = _Prepared(key, builder.patch(), placed)
+            finally:
+                self._preparing_key = None
         log.info(f"[BACKEND] Built ahead: {', '.join(packages[i].name for i in placed)} "
                  f"in {time.perf_counter() - t0:.2f}s")
+
+    def plan(self, packages: List[Path]) -> None:
+        """Place each package alone in the background and keep the placement
+        (plans.py), so a game's build reuses it: a mod just added, or the stored
+        mods at startup. Stops while Rose builds, writes or restores, and while
+        a patch is applied; the next call goes on."""
+        if self.final_dir is None or self._closing:
+            return
+        with self._plan_lock:
+            self._plan_queue += [Path(p) for p in packages if Path(p) not in self._plan_queue]
+            self._start_planning()
+
+    def plan_base(self, packages: Callable[[int], List[Path]], start: bool = True) -> None:
+        """The mods selected for every game changed (the font, announcer and
+        interface mods, and each map's own map mod): *packages*(map id) gives
+        those of a game on that map. Build them as one group for every map in
+        the background and keep it (PatchBuilder.add_base), with the map's BIN
+        as they leave it. A game's build then only reads the group back,
+        whatever the map, where it placed anew each mod that edits the map's
+        BIN. Called when the selection changes; stops like plan, and goes on at
+        the next call. Without *start* (when Rose starts) the selection is only
+        noted: nothing is built at startup."""
+        if self.final_dir is None or self._closing:
+            return
+        with self._plan_lock:
+            self._base_wanted = packages
+            if start:
+                self._start_planning()
+
+    def _start_planning(self) -> None:
+        """Under _plan_lock: the planning thread runs."""
+        if self._planning is not None and self._planning.is_alive():
+            return
+        self._planning = threading.Thread(target=self._plan_loop, daemon=True, name="WadAlignPlan")
+        self._planning.start()
+
+    def _plan_bases(self, busy: Callable[[], bool]) -> None:
+        """Builds the selected mods' group for each map it is not built for yet
+        (this game's first): one build per map, checked like a game's."""
+        with self._plan_lock:
+            wanted_for = self._base_wanted
+        if wanted_for is None:
+            return
+        current = self.map_id_source() or 11
+        for map_id in sorted(game_maps(self.final_dir), key=lambda m: (m != current, m)):
+            if busy():
+                return
+            try:
+                wanted = [Path(p) for p in wanted_for(map_id)]
+            except Exception as e:  # noqa: BLE001 - a game's build does it then
+                log.debug(f"[BACKEND] Could not read the mods selected for map {map_id}: {e}")
+                continue
+            if not wanted:
+                continue
+            # (A champion's mod whose own placement takes a slot of the group's
+            # is placed around it when it is added or refreshed, or in its
+            # first champion select: not every stored one here)
+            done_key = _packages_key(wanted, map_id)
+            if done_key is None or done_key in self._base_done:
+                continue
+            t0 = time.perf_counter()
+            try:
+                def builder() -> PatchBuilder:
+                    return PatchBuilder(self.final_dir, map_id, cache_dir=None, index_dir=index_dir(),
+                                        cancelled=busy, plan_dir=plan_dir())
+                first = builder()
+                base = [p for p in wanted if is_package(p) and not first.is_champion_package(p)]
+                if base and any(first.add_base(base)):
+                    first.patch()  # places the map's BIN as they leave it, kept by its bytes
+                self._base_done.add(done_key)
+            except (BuildCancelled, GameFilesPatched):
+                return
+            except Exception as e:  # noqa: BLE001 - a game's build does it then
+                log.debug(f"[BACKEND] Could not prepare the selected mods for map {map_id}: {e}")
+                continue
+            if time.perf_counter() - t0 > 0.5:
+                log.info(f"[BACKEND] Prepared the selected mods for map {map_id} in {time.perf_counter() - t0:.1f}s")
+
+    def _plan_loop(self) -> None:
+        from ..wadalign.plans import shared_plans
+
+        plans = shared_plans(plan_dir(), self.final_dir)
+        done, t0 = 0, time.perf_counter()
+
+        def busy() -> bool:
+            return self._closing or _files_busy() or self.store.applied() or self._prepare_wanted is not None
+        while True:
+            with self._plan_lock:
+                if not self._plan_queue:
+                    break
+                package = self._plan_queue.pop(0)
+            if busy():
+                with self._plan_lock:
+                    self._plan_queue.insert(0, package)
+                break
+            map_id = self.map_id_source() or 11
+            index = shared_game_index(self.final_dir, index_dir())
+            if not is_package(package) or planned_everywhere(plans, index, package, self.final_dir):
+                continue
+            try:
+                place_and_keep(self.final_dir, package, map_id, busy)
+                self._refresh_memo.clear()
+                done += 1
+            except BuildCancelled:
+                with self._plan_lock:
+                    self._plan_queue.insert(0, package)
+                break
+            except Exception as e:  # noqa: BLE001 - the game's build places it then
+                log.debug(f"[BACKEND] Could not plan {package.name}: {e}")
+        if done:
+            log.info(f"[BACKEND] Kept the placement of {done} mod(s) in {time.perf_counter() - t0:.1f}s")
+        with self._plan_lock:
+            pending = bool(self._plan_queue)
+        if not pending:
+            self._plan_bases(busy)
+
+    def needs_refresh(self, package: Path) -> bool:
+        """Whether a stored mod has no placement kept for this game version
+        and these placement rules (a game update, a Rose update, an import cut
+        short): it is refreshed (place_now) before it can be selected. A cheap
+        check (the kept placements' headers), remembered until the mod is
+        placed."""
+        package = Path(package)
+        if self.final_dir is None:
+            return False
+        try:
+            st = package.stat()
+        except OSError:
+            return False
+        memo = (str(package), st.st_size, st.st_mtime_ns)
+        if memo not in self._refresh_memo:
+            from ..wadalign.plans import shared_plans
+
+            try:
+                self._refresh_memo[memo] = is_package(package) and not planned_everywhere(
+                    shared_plans(plan_dir(), self.final_dir), shared_game_index(self.final_dir, index_dir()),
+                    package, self.final_dir)
+            except Exception as e:  # noqa: BLE001 - not told as outdated on a doubt
+                log.debug(f"[BACKEND] Could not check {package.name}'s placement: {e}")
+                return False
+        return self._refresh_memo[memo]
+
+    def place_now(self, package: Path, progress: Optional[Callable[[str], None]] = None) -> Optional[KeptPlacement]:
+        """A mod was just added: place it now and keep the placement, so a
+        game's build only reuses it. None when it cannot be done now (a patch is
+        applied, the game runs, Rose builds): the background does it later."""
+        if self.final_dir is None or not is_package(package):
+            return None
+        self._refresh_memo.clear()  # what is placed now needs no refresh after
+        if self.store.applied() or _game_may_run() or _files_busy():
+            self.plan([Path(package)])
+            return None
+        if progress is not None:
+            progress(f"Preparing {Path(package).stem}…")
+        def busy() -> bool:
+            return self._closing or _files_busy() or self.store.applied()
+
+        try:
+            result = place_and_keep(self.final_dir, Path(package), self.map_id_source(), busy)
+        except BuildCancelled:
+            self.plan([Path(package)])
+            return None
+        # With the mods selected for every game too, so its first game places
+        # nothing: now on the map being played (the Rift by default), and on
+        # the other maps in the background, starting now
+        with self._plan_lock:
+            selected_for = self._base_wanted
+        if selected_for is not None and result.placed:
+            current = self.map_id_source() or 11
+            try:
+                t0 = time.perf_counter()
+                place_around_selected(self.final_dir, Path(package), selected_for, busy, [current])
+                result.seconds += time.perf_counter() - t0
+            except (BuildCancelled, GameFilesPatched):
+                pass
+            except Exception as e:  # noqa: BLE001 - its first game places it then
+                log.debug(f"[BACKEND] Could not place {Path(package).name} around the selected mods: {e}")
+
+            def other_maps() -> None:
+                try:
+                    place_around_selected(
+                        self.final_dir, Path(package), selected_for,
+                        lambda: busy() or self._prepare_wanted is not None,
+                        [m for m in game_maps(self.final_dir) if m != current])
+                except (BuildCancelled, GameFilesPatched):
+                    pass  # a champion select began: that map's first game places it
+                except Exception as e:  # noqa: BLE001
+                    log.debug(f"[BACKEND] Could not place {Path(package).name} for the other maps: {e}")
+
+            threading.Thread(target=other_maps, daemon=True, name="WadAlignOtherMaps").start()
+        log.info(f"[BACKEND] Prepared {Path(package).name} in {result.seconds:.1f}s"
+                 + (f", {len(result.left_out)} note(s)" if result.left_out else ""))
+        return result
+
+    def _keep_ready_part(self, prepared: _Prepared) -> None:
+        """Keep a patch built ahead as a part of a later selection (three at most)."""
+        self._ready_parts = [p for p in self._ready_parts if p.key != prepared.key][-2:] + [prepared]
+
+    def _prepare_champions_alone(self, packages: List[Path], map_id: Optional[int],
+                                 selection: PatchBuilder) -> None:
+        """Under the files lock, before a selection is built: the patch of its
+        champion's mods alone (the skin), read back from their kept placement.
+        Whatever is selected or deselected next to it in the last seconds, the
+        skin at least is ready to write. Nothing when it is not kept (a build
+        of seconds), or when a ready patch already holds no more than them."""
+        from ..wadalign.plans import shared_plans
+
+        champions = [p for p in packages if selection.is_champion_package(p)]
+        if not champions or len(champions) == len(packages):
+            return
+        key = _packages_key(champions, map_id)
+        if key is None or any(p.key == key for p in self._ready_parts + ([self._prepared] if self._prepared else [])):
+            return
+        plans = shared_plans(plan_dir(), self.final_dir)
+        index = shared_game_index(self.final_dir, index_dir())
+        if not all(planned_for(plans, index, p, map_id or 11) for p in champions):
+            return
+        builder = PatchBuilder(self.final_dir, map_id, cache_dir=None, index_dir=index_dir(),
+                               cancelled=selection.cancelled, plan_dir=plan_dir())
+        placed = [i for i, p in enumerate(champions) if builder.add(p)]
+        if not placed:
+            return
+        patch = builder.patch()
+        self.store.keep_originals(patch)
+        self._keep_ready_part(_Prepared(key, patch, placed))
+
+    def _best_ready_part(self, packages: List[Path]) -> Tuple[Optional[_Prepared], List[Tuple], Dict]:
+        """The biggest patch built ahead that holds only packages of
+        *packages* (the selection at the threshold), the files it holds and
+        the selection's names by file; (None, [], {}) when there is none.
+        Never one holding a package that is not selected any more."""
+        key = _packages_key(packages, self.map_id_source())
+        if key is None:
+            return None, [], {}
+        names = {pid: packages[i].name for i, pid in enumerate(key[1])}
+        best, best_ids = None, []
+        for candidate in list(self._ready_parts) + ([self._prepared] if self._prepared is not None else []):
+            ids = [candidate.key[1][i] for i in candidate.placed]
+            if candidate.key[0] == key[0] and ids and all(pid in names for pid in ids) and len(ids) > len(best_ids):
+                best, best_ids = candidate, ids
+        return best, best_ids, names
+
+    def _take_ready_part(self, packages: List[Path]) -> Tuple[Optional[Patch], List[str]]:
+        """The patch of _best_ready_part, taken (a patch is written once),
+        and the names of the selection's packages it does not hold."""
+        best, best_ids, names = self._best_ready_part(packages)
+        if best is None:
+            return None, []
+        self._ready_parts = [p for p in self._ready_parts if p is not best]
+        if self._prepared is best:
+            self._prepared = None
+        patch = best.patch
+        patch.skins = [names[pid] for pid in best_ids]
+        patch.prepared = True
+        return patch, [name for pid, name in names.items() if pid not in best_ids]
 
     def _take_prepared(self, packages: List[Path]) -> Optional[Patch]:
         """The patch built ahead for exactly *packages*, or None. Taken either way:
         a patch is written once."""
         prepared, self._prepared = self._prepared, None
-        if prepared is None or prepared.key != _packages_key(packages, self.map_id_source()):
+        if prepared is None:
+            return None
+        if prepared.key != _packages_key(packages, self.map_id_source()):
+            self._keep_ready_part(prepared)  # another selection's: a part of this one, maybe
             return None
         patch = prepared.patch
         patch.skins = [packages[i].name for i in prepared.placed]  # the injection's names
@@ -402,10 +989,30 @@ class WadAlignBackend:
             if not pids:  # none, or no process list: a held file is kept for later
                 if _restore(self.store, self.final_dir):
                     log.info("[BACKEND] The game's files are back to their own")
+                    self.warm_index()
                 return
             if self._exit_watch is not None and self._exit_watch.is_alive():
                 return
             log.info("[BACKEND] The game still runs: the skin is taken out when it exits")
+            self._exit_watch = threading.Thread(target=_restore_after_exit,
+                                                args=(self.store, pids, self.final_dir),
+                                                daemon=True, name="WadAlignRestoreAfterGame")
+            self._exit_watch.start()
+
+    def watch_game(self) -> None:
+        """The game has started: take the applied patch out the moment its
+        process exits, whatever ends it (the game's end, a crash, Alt+F4).
+        Nothing when no game process is found yet: a patch is never taken out
+        before a game that is still to load it (the next event asks again)."""
+        with _FILES_LOCK:
+            if not self.store.applied():
+                return
+            if self._exit_watch is not None and self._exit_watch.is_alive():
+                return
+            pids = _game_pids()
+            if not pids:
+                return
+            log.info("[BACKEND] The game runs: its files are restored when it exits")
             self._exit_watch = threading.Thread(target=_restore_after_exit,
                                                 args=(self.store, pids, self.final_dir),
                                                 daemon=True, name="WadAlignRestoreAfterGame")

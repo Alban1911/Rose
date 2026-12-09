@@ -279,6 +279,19 @@
       pointer-events: none !important;
     }
 
+    /* Until a champion is locked in, the client keeps the skin carousel in the
+       page, over the champion grid, invisible and inert: its wrapper is
+       ".champion-select .hidden" (opacity 0, pointer-events none). The rules
+       that make unowned skins clickable (above) and Rose's buttons on the tiles
+       force pointer-events back on, so the hidden tiles took the clicks meant
+       for the grid: nothing in a hidden carousel takes one. */
+    .champion-select .hidden .skin-select,
+    .champion-select .hidden .skin-select *,
+    .champion-select .hidden .skin-select .skin-selection-carousel .skin-selection-item,
+    .champion-select .hidden .skin-select .skin-selection-carousel .skin-selection-item * {
+      pointer-events: none !important;
+    }
+
     .champion-select .uikit-background-switcher.locked:after {
       background: none !important;
     }

@@ -17,6 +17,11 @@ log = get_logger()
 _SWIFTPLAY_ACTIVE_PHASES = {"Matchmaking", "ReadyCheck", "ChampSelect", "FINALIZATION", "GameStart"}
 
 
+# The phases in which the game process runs, and those the client is in once
+# the game was left: ended, or closed (it then offers to reconnect)
+_GAME_RUNS_PHASES = ("GameStart", "InProgress")
+_GAME_LEFT_PHASES = ("WaitingForStats", "PreEndOfGame", "EndOfGame", "Reconnect")
+
 class PhaseHandler:
     
     def __init__(
@@ -46,6 +51,16 @@ class PhaseHandler:
         from threads.handlers.champ_select_reset import note_phase_for_reset
         note_phase_for_reset(self.state, phase)
         log.info(f"[phase] Phase transition: {previous_phase} → {phase} (swiftplay={self.state.is_swiftplay_mode}, extracted={len(self.state.swiftplay_extracted_mods)}, queue={self.state.current_queue_id})")
+        if self.injection_manager:
+            if phase in _GAME_RUNS_PHASES:
+                # The game's files are restored the moment its process exits,
+                # whatever ends it: its end, a crash, Alt+F4
+                self.injection_manager.watch_game_exit()
+            elif phase in _GAME_LEFT_PHASES:
+                # Should the watch have missed it: the game was left (its end,
+                # or the client offering to reconnect): restored now, or as a
+                # game still running exits
+                self.injection_manager.restore_game_files()
         if phase == "Matchmaking":
             # A queue starts: a patch left by a game that never happened (a
             # dodge straight back into the queue) goes back now. Nothing is
