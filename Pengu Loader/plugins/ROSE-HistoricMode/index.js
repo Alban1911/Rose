@@ -28,21 +28,6 @@
     });
   }
 
-  /**
-   * Escape HTML special characters to prevent XSS (CWE-79)
-   * @param {string} str - String to escape
-   * @returns {string} Escaped string safe for innerHTML
-   */
-  function escapeHtml(str) {
-    if (typeof str !== 'string') return String(str);
-    return str
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
-  }
-
   let historicModeActive = false;
   let customModPopupActive = false; // Track if popup was shown by custom mod
   let currentRewardsElement = null;
@@ -496,6 +481,42 @@
     document.head.appendChild(style);
   }
 
+  const POPUP_THEME = [
+    ["--champion-preview-hover-animation-percentage", "0%"],
+    ["--column-height", "95px"],
+    ["--font-display", '"LoL Display","Times New Roman",Times,Baskerville,Georgia,serif'],
+    ["--font-body", '"LoL Body",Arial,"Helvetica Neue",Helvetica,sans-serif'],
+    ["--plug-transform1", "scale(1) rotate(0deg)"],
+    ["--plug-transform2", "scale(1.075) rotate(1deg)"],
+    ["--plug-filter1", "drop-shadow(0 0 0 rgb(66 60 40 / 0%))"],
+    ["--plug-filter2", "drop-shadow(0 0 12px rgb(66 59 40 / 80%))"],
+    ["--plug-color1", "#423828"],
+    ["--plug-color2", "#fcf0d7"],
+    ["--plug-box-shadow1", "0 0 0 rgb(66 58 40 / 0%)"],
+    ["--plug-box-shadow2", "0 0 12px rgb(66 55 40 / 80%), inset 0 0 12px rgb(66 56 40 / 40%)"],
+    ["--plug-color-button", "#857a72"],
+    ["--plug-color-buttonDisabled", "#72655a"],
+    ["--plug-color-buttonHover", "#a89d8f"],
+    ["--plug-selected-item-border", "2px solid #7d644b"],
+    ["--plug-selected-item-box-shadow", "0 0 10px rgb(194 129 68 / 50%)"],
+    ["--plug-smoothGlow-box-shadow0", "0 0 8px rgb(66 55 40 / 40%), 0 0 12px rgb(66 54 40 / 20%)"],
+    ["--plug-smoothGlow-box-shadow25", "0 0 10px rgb(66 55 40 / 50%), 0 0 16px rgb(66 57 40 / 10%), 0 0 30px rgb(66 55 40 / 20%)"],
+    ["--plug-smoothGlow-box-shadow50", "0 0 12px rgb(66 56 40 / 60%), 0 0 20px rgb(66 54 40 / 30%), 0 0 30px rgb(66 55 40 / 10%)"],
+    ["--plug-smoothGlow-box-shadow75", "0 0 10px rgb(66 55 40 / 50%), 0 0 16px rgb(66 56 40 / 10%), 0 0 30px rgb(66 54 40 / 20%)"],
+    ["--plug-smoothGlow-box-shadow100", "0 0 8px rgb(66 58 40 / 40%), 0 0 12px rgb(66 56 40 / 20%)"],
+    ["--plug-search-input-border", "1px solid #533e1c"],
+    ["--plug-search-inputFocus-border-color", "#81602b"],
+    ["--plug-search-inputFocus-box-shadow", "0 0 10px rgba(84, 58, 96, 0.3)"],
+    ["--plug-jsbutton-color", "#81602b"],
+    ["--plug-soft-text-glow-kda1", "rgb(255 155 0) 0px 0px 17px"],
+    ["--plug-soft-text-glow-kda2", "rgb(255 143 0 / 37%) 0px 0px 76px"],
+    ["--plug-scrollable-color", "#785a28"],
+  ];
+
+  function applyPopupTheme(style) {
+    for (const [name, value] of POPUP_THEME) style.setProperty(name, value);
+  }
+
   function showSkinName(skinName) {
     const id = SHOW_SKIN_NAME_ID;
     let text = skinName;
@@ -592,99 +613,7 @@
       contentBlock.setAttribute("type", "notification");
     }
 
-    // Set CSS custom properties
-    contentBlock.style.setProperty(
-      "--champion-preview-hover-animation-percentage",
-      "0%"
-    );
-    contentBlock.style.setProperty("--column-height", "95px");
-    contentBlock.style.setProperty(
-      "--font-display",
-      '"LoL Display","Times New Roman",Times,Baskerville,Georgia,serif'
-    );
-    contentBlock.style.setProperty(
-      "--font-body",
-      '"LoL Body",Arial,"Helvetica Neue",Helvetica,sans-serif'
-    );
-    contentBlock.style.setProperty(
-      "--plug-transform1",
-      "scale(1) rotate(0deg)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-transform2",
-      "scale(1.075) rotate(1deg)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-filter1",
-      "drop-shadow(0 0 0 rgb(66 60 40 / 0%))"
-    );
-    contentBlock.style.setProperty(
-      "--plug-filter2",
-      "drop-shadow(0 0 12px rgb(66 59 40 / 80%))"
-    );
-    contentBlock.style.setProperty("--plug-color1", "#423828");
-    contentBlock.style.setProperty("--plug-color2", "#fcf0d7");
-    contentBlock.style.setProperty(
-      "--plug-box-shadow1",
-      "0 0 0 rgb(66 58 40 / 0%)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-box-shadow2",
-      "0 0 12px rgb(66 55 40 / 80%), inset 0 0 12px rgb(66 56 40 / 40%)"
-    );
-    contentBlock.style.setProperty("--plug-color-button", "#857a72");
-    contentBlock.style.setProperty("--plug-color-buttonDisabled", "#72655a");
-    contentBlock.style.setProperty("--plug-color-buttonHover", "#a89d8f");
-    contentBlock.style.setProperty(
-      "--plug-selected-item-border",
-      "2px solid #7d644b"
-    );
-    contentBlock.style.setProperty(
-      "--plug-selected-item-box-shadow",
-      "0 0 10px rgb(194 129 68 / 50%)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-smoothGlow-box-shadow0",
-      "0 0 8px rgb(66 55 40 / 40%), 0 0 12px rgb(66 54 40 / 20%)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-smoothGlow-box-shadow25",
-      "0 0 10px rgb(66 55 40 / 50%), 0 0 16px rgb(66 57 40 / 10%), 0 0 30px rgb(66 55 40 / 20%)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-smoothGlow-box-shadow50",
-      "0 0 12px rgb(66 56 40 / 60%), 0 0 20px rgb(66 54 40 / 30%), 0 0 30px rgb(66 55 40 / 10%)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-smoothGlow-box-shadow75",
-      "0 0 10px rgb(66 55 40 / 50%), 0 0 16px rgb(66 56 40 / 10%), 0 0 30px rgb(66 54 40 / 20%)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-smoothGlow-box-shadow100",
-      "0 0 8px rgb(66 58 40 / 40%), 0 0 12px rgb(66 56 40 / 20%)"
-    );
-    contentBlock.style.setProperty(
-      "--plug-search-input-border",
-      "1px solid #533e1c"
-    );
-    contentBlock.style.setProperty(
-      "--plug-search-inputFocus-border-color",
-      "#81602b"
-    );
-    contentBlock.style.setProperty(
-      "--plug-search-inputFocus-box-shadow",
-      "0 0 10px rgba(84, 58, 96, 0.3)"
-    );
-    contentBlock.style.setProperty("--plug-jsbutton-color", "#81602b");
-    contentBlock.style.setProperty(
-      "--plug-soft-text-glow-kda1",
-      "rgb(255 155 0) 0px 0px 17px"
-    );
-    contentBlock.style.setProperty(
-      "--plug-soft-text-glow-kda2",
-      "rgb(255 143 0 / 37%) 0px 0px 76px"
-    );
-    contentBlock.style.setProperty("--plug-scrollable-color", "#785a28");
+    applyPopupTheme(contentBlock.style);
 
     // Set regular CSS properties
     Object.assign(contentBlock.style, {
@@ -706,96 +635,7 @@
     const subBorder = document.createElement("div");
     subBorder.className = "lol-uikit-dialog-frame-sub-border";
 
-    // Set CSS custom properties
-    subBorder.style.setProperty(
-      "--champion-preview-hover-animation-percentage",
-      "0%"
-    );
-    subBorder.style.setProperty("--column-height", "95px");
-    subBorder.style.setProperty(
-      "--font-display",
-      '"LoL Display","Times New Roman",Times,Baskerville,Georgia,serif'
-    );
-    subBorder.style.setProperty(
-      "--font-body",
-      '"LoL Body",Arial,"Helvetica Neue",Helvetica,sans-serif'
-    );
-    subBorder.style.setProperty("--plug-transform1", "scale(1) rotate(0deg)");
-    subBorder.style.setProperty(
-      "--plug-transform2",
-      "scale(1.075) rotate(1deg)"
-    );
-    subBorder.style.setProperty(
-      "--plug-filter1",
-      "drop-shadow(0 0 0 rgb(66 60 40 / 0%))"
-    );
-    subBorder.style.setProperty(
-      "--plug-filter2",
-      "drop-shadow(0 0 12px rgb(66 59 40 / 80%))"
-    );
-    subBorder.style.setProperty("--plug-color1", "#423828");
-    subBorder.style.setProperty("--plug-color2", "#fcf0d7");
-    subBorder.style.setProperty(
-      "--plug-box-shadow1",
-      "0 0 0 rgb(66 58 40 / 0%)"
-    );
-    subBorder.style.setProperty(
-      "--plug-box-shadow2",
-      "0 0 12px rgb(66 55 40 / 80%), inset 0 0 12px rgb(66 56 40 / 40%)"
-    );
-    subBorder.style.setProperty("--plug-color-button", "#857a72");
-    subBorder.style.setProperty("--plug-color-buttonDisabled", "#72655a");
-    subBorder.style.setProperty("--plug-color-buttonHover", "#a89d8f");
-    subBorder.style.setProperty(
-      "--plug-selected-item-border",
-      "2px solid #7d644b"
-    );
-    subBorder.style.setProperty(
-      "--plug-selected-item-box-shadow",
-      "0 0 10px rgb(194 129 68 / 50%)"
-    );
-    subBorder.style.setProperty(
-      "--plug-smoothGlow-box-shadow0",
-      "0 0 8px rgb(66 55 40 / 40%), 0 0 12px rgb(66 54 40 / 20%)"
-    );
-    subBorder.style.setProperty(
-      "--plug-smoothGlow-box-shadow25",
-      "0 0 10px rgb(66 55 40 / 50%), 0 0 16px rgb(66 57 40 / 10%), 0 0 30px rgb(66 55 40 / 20%)"
-    );
-    subBorder.style.setProperty(
-      "--plug-smoothGlow-box-shadow50",
-      "0 0 12px rgb(66 56 40 / 60%), 0 0 20px rgb(66 54 40 / 30%), 0 0 30px rgb(66 55 40 / 10%)"
-    );
-    subBorder.style.setProperty(
-      "--plug-smoothGlow-box-shadow75",
-      "0 0 10px rgb(66 55 40 / 50%), 0 0 16px rgb(66 56 40 / 10%), 0 0 30px rgb(66 54 40 / 20%)"
-    );
-    subBorder.style.setProperty(
-      "--plug-smoothGlow-box-shadow100",
-      "0 0 8px rgb(66 58 40 / 40%), 0 0 12px rgb(66 56 40 / 20%)"
-    );
-    subBorder.style.setProperty(
-      "--plug-search-input-border",
-      "1px solid #533e1c"
-    );
-    subBorder.style.setProperty(
-      "--plug-search-inputFocus-border-color",
-      "#81602b"
-    );
-    subBorder.style.setProperty(
-      "--plug-search-inputFocus-box-shadow",
-      "0 0 10px rgba(84, 58, 96, 0.3)"
-    );
-    subBorder.style.setProperty("--plug-jsbutton-color", "#81602b");
-    subBorder.style.setProperty(
-      "--plug-soft-text-glow-kda1",
-      "rgb(255 155 0) 0px 0px 17px"
-    );
-    subBorder.style.setProperty(
-      "--plug-soft-text-glow-kda2",
-      "rgb(255 143 0 / 37%) 0px 0px 76px"
-    );
-    subBorder.style.setProperty("--plug-scrollable-color", "#785a28");
+    applyPopupTheme(subBorder.style);
 
     // Set regular CSS properties (subBorder will be styled by CSS rules)
     Object.assign(subBorder.style, {

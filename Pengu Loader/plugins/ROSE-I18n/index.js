@@ -32,17 +32,12 @@
       .filter((key) => /\{\w+\}/.test(key) && key.replace(/\{\w+\}/g, "").length >= 12)
       .map((key) => {
         const names = [];
-        const source = key
-          .split(/(\{\w+\})/)
-          .map((part) => {
-            const name = /^\{(\w+)\}$/.exec(part);
-            if (name) {
-              names.push(name[1]);
-              return "(.+?)";
-            }
-            return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          })
-          .join("");
+        // Capture placeholders; quote every other regexp metacharacter literally.
+        const source = key.replace(/\{(\w+)\}|[.*+?^${}()|[\]\\]/g, (token, name) => {
+          if (name === undefined) return "\\" + token;
+          names.push(name);
+          return "(.+?)";
+        });
         return { key, names, regex: new RegExp(`^${source}$`) };
       });
   }
@@ -62,10 +57,11 @@
 
   function apply(next, announce) {
     if (!next || typeof next !== "object" || typeof next.strings !== "object") return;
+    const stringsChanged = JSON.stringify(next.strings) !== JSON.stringify(state.strings);
     const changed =
       next.language !== state.language ||
       (next.setting || "auto") !== state.setting ||
-      JSON.stringify(next.strings) !== JSON.stringify(state.strings);
+      stringsChanged;
     state = {
       language: next.language || "en",
       setting: next.setting || "auto",
@@ -73,7 +69,7 @@
       languages: next.languages || state.languages,
       strings: next.strings || {},
     };
-    compileTemplates();
+    if (stringsChanged) compileTemplates();
     if (changed && announce) {
       window.dispatchEvent(new CustomEvent(EVENT_CHANGED, { detail: { language: state.language } }));
     }

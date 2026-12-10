@@ -12,6 +12,7 @@ import re
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional
@@ -73,8 +74,6 @@ class SizeRotatingCompositeHandler(logging.Handler):
         self.current_path = self._compute_current_path()
         self.current_handler = self.create_handler_fn(self.current_path)
         self._stored_formatter = None
-        # Ensure the inner handler starts at the same level/filters
-        # as this composite handler once they are set by the caller
 
     def _compute_current_path(self) -> Path:
         if self._index == 0:
@@ -82,29 +81,26 @@ class SizeRotatingCompositeHandler(logging.Handler):
         return self.base_path.with_name(f"{self.base_path.name}.{self._index}")
 
     def _apply_stored_config(self):
-        try:
-            # Level
+        with suppress(Exception):
             self.current_handler.setLevel(self.level)
-            # Formatter
             if self._stored_formatter is not None:
                 self.current_handler.setFormatter(self._stored_formatter)
-            # Filters
             for flt in getattr(self, 'filters', []) or []:
-                try:
+                with suppress(Exception):
                     self.current_handler.addFilter(flt)
-                except Exception:
-                    pass
-        except Exception:
-            pass
 
     def _maybe_rotate(self):
         try:
-            current_size = self.current_path.stat().st_size if self.current_path.exists() else 0
+            try:
+                current_size = self.current_path.stat().st_size
+            except (OSError, ValueError):
+                # Only ask exists() on failure; a missing file counts as empty.
+                if self.current_path.exists():
+                    return
+                current_size = 0
             if current_size >= self.max_bytes:
-                try:
+                with suppress(Exception):
                     self.current_handler.close()
-                except Exception:
-                    pass
                 self._index += 1
                 self.current_path = self._compute_current_path()
                 self.current_handler = self.create_handler_fn(self.current_path)
@@ -123,44 +119,28 @@ class SizeRotatingCompositeHandler(logging.Handler):
 
     def setFormatter(self, fmt):
         self._stored_formatter = fmt
-        try:
+        with suppress(Exception):
             self.current_handler.setFormatter(fmt)
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             super().setFormatter(fmt)
-        except Exception:
-            pass
 
     def setLevel(self, level):
-        try:
+        with suppress(Exception):
             super().setLevel(level)
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             self.current_handler.setLevel(level)
-        except Exception:
-            pass
 
     def addFilter(self, filter):
-        try:
+        with suppress(Exception):
             super().addFilter(filter)
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             self.current_handler.addFilter(filter)
-        except Exception:
-            pass
 
     def close(self):
-        try:
+        with suppress(Exception):
             self.current_handler.close()
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             super().close()
-        except Exception:
-            pass
 
 def setup_logging(log_mode: str = 'customer', *, write_logs: bool = True):
     """
@@ -253,20 +233,12 @@ def setup_logging(log_mode: str = 'customer', *, write_logs: bool = True):
         
         def emit(self, record):
             try:
-                # Use non-blocking emit with timeout protection
                 msg = self.format(record)
                 stream = self.stream
-                
-                # Try to write without blocking (with signal-based timeout on Unix, best-effort on Windows)
-                try:
-                    stream.write(msg + self.terminator)
-                    stream.flush()
-                except (BlockingIOError, BrokenPipeError, OSError):
-                    # Stream is blocking or broken - skip this message
-                    pass
+                stream.write(msg + self.terminator)
+                stream.flush()
             except (AttributeError, OSError, ValueError):
-                # If the stream is broken, silently ignore
-                pass
+                pass  # Closed, broken or temporarily unwritable stream.
     
     # Use stderr if stdout is None or redirected to devnull (windowed mode), but make it safe
     if sys.stdout is not None and hasattr(sys.stdout, 'name') and sys.stdout.name == os.devnull:
@@ -277,24 +249,23 @@ def setup_logging(log_mode: str = 'customer', *, write_logs: bool = True):
     # Create a safe stream handler
     safe_handler = SafeStreamHandler(output_stream)
     
-    # Set up formatter based on log mode
     if log_mode == 'customer':
-        # Clean, minimal format for customer logs
         fmt = "%(_when)s | %(message)s"
+        output_level = logging.INFO
     elif log_mode == 'verbose':
-        # Detailed format for developer logs
         fmt = "%(_when)s | %(levelname)-7s | %(message)s"
-    else:  # debug mode
-        # Ultra-detailed format for debug logs
+        output_level = logging.DEBUG
+    else:
         fmt = "%(_when)s | %(levelname)-7s | %(name)-15s | %(funcName)-20s | %(message)s"
-    
+        output_level = TRACE if log_mode == 'debug' else logging.INFO
+
     class _Fmt(logging.Formatter):
         def format(self, record):
-            record._when = time.strftime("%H:%M:%S", time.localtime(record.created))
+            record._when = time.strftime(self.datefmt, time.localtime(record.created))
             return super().format(record)
-    
-    safe_handler.setFormatter(_Fmt(fmt))
-    
+
+    safe_handler.setFormatter(_Fmt(fmt, datefmt="%H:%M:%S"))
+
     # Wrap in queue handler to prevent blocking
     h = QueueHandler(safe_handler)
     
@@ -318,32 +289,9 @@ def setup_logging(log_mode: str = 'customer', *, write_logs: bool = True):
                 return logging.FileHandler(p, encoding='utf-8')
             file_handler = SizeRotatingCompositeHandler(log_file, _factory_plain, max_bytes)
             
-            # File formatter based on log mode
-            if log_mode == 'customer':
-                # Clean format for customer logs
-                file_fmt = "%(_when)s | %(message)s"
-            elif log_mode == 'verbose':
-                # Detailed format for developer logs
-                file_fmt = "%(_when)s | %(levelname)-7s | %(message)s"
-            else:  # debug mode
-                # Ultra-detailed format with logger name and function
-                file_fmt = "%(_when)s | %(levelname)-7s | %(name)-15s | %(funcName)-20s | %(message)s"
-            
-            class _FileFmt(logging.Formatter):
-                def format(self, record):
-                    record._when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.created))
-                    return super().format(record)
-            
-            file_handler.setFormatter(_FileFmt(file_fmt))
-            
-            # File handler logging level based on mode
-            if log_mode == 'debug':
-                file_handler.setLevel(TRACE)  # Show everything including TRACE
-            elif log_mode == 'verbose':
-                file_handler.setLevel(logging.DEBUG)  # Show DEBUG and above
-            else:  # customer mode
-                file_handler.setLevel(logging.INFO)  # Show INFO and above
-            
+            file_handler.setFormatter(_Fmt(fmt, datefmt="%Y-%m-%d %H:%M:%S"))
+            file_handler.setLevel(output_level)
+
         except Exception as e:
             # If file logging fails, continue without it
             file_handler = None
@@ -357,14 +305,8 @@ def setup_logging(log_mode: str = 'customer', *, write_logs: bool = True):
     
     # Add console handler
     root.addHandler(h)
-    # Console handler level based on log mode
-    if log_mode == 'debug':
-        h.setLevel(TRACE)  # Show everything including TRACE
-    elif log_mode == 'verbose':
-        h.setLevel(logging.DEBUG)  # Show DEBUG and above
-    else:  # customer mode
-        h.setLevel(logging.INFO)  # Show INFO and above (clean output)
-    
+    h.setLevel(output_level)
+
     # Always add file handler
     if file_handler:
         file_queue = QueueHandler(file_handler, thread_name="LogFileWorker")
