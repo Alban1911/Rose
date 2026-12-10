@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Dihentikan untuk pemilihan champion: {count} lagi perlu disegarkan",
   "Patch notes": "Catatan rilis",
   "Loading patch notes...": "Memuat catatan rilis...",
-  "Could not load the patch notes": "Tidak dapat memuat catatan rilis",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} belum punya catatan: ini catatan rilis terbaru"
+  "Could not load the patch notes": "Tidak dapat memuat catatan rilis"
 }

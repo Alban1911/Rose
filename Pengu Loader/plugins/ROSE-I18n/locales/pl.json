@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Zatrzymano z powodu wyboru bohaterów: pozostało do odświeżenia: {count}",
   "Patch notes": "Informacje o wersji",
   "Loading patch notes...": "Wczytywanie informacji o wersji...",
-  "Could not load the patch notes": "Nie udało się wczytać informacji o wersji",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} nie ma jeszcze informacji: to informacje o najnowszym wydaniu"
+  "Could not load the patch notes": "Nie udało się wczytać informacji o wersji"
 }

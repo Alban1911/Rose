@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Đã dừng để chọn tướng: còn {count} mod cần làm mới",
   "Patch notes": "Ghi chú bản vá",
   "Loading patch notes...": "Đang tải ghi chú bản vá...",
-  "Could not load the patch notes": "Không thể tải ghi chú bản vá",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} chưa có ghi chú: đây là ghi chú của bản phát hành mới nhất"
+  "Could not load the patch notes": "Không thể tải ghi chú bản vá"
 }

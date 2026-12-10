@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Διακόπηκε για την επιλογή ηρώων: απομένουν {count} για ανανέωση",
   "Patch notes": "Σημειώσεις έκδοσης",
   "Loading patch notes...": "Φόρτωση σημειώσεων έκδοσης...",
-  "Could not load the patch notes": "Δεν ήταν δυνατή η φόρτωση των σημειώσεων έκδοσης",
-  "Rose v{version} has no notes yet: these are the latest release's": "Το Rose v{version} δεν έχει ακόμη σημειώσεις: αυτές είναι της τελευταίας έκδοσης"
+  "Could not load the patch notes": "Δεν ήταν δυνατή η φόρτωση των σημειώσεων έκδοσης"
 }

@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "チャンピオン選択のため停止しました: 残り {count} 個",
   "Patch notes": "パッチノート",
   "Loading patch notes...": "パッチノートを読み込み中...",
-  "Could not load the patch notes": "パッチノートを読み込めませんでした",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} のノートはまだありません: 最新リリースのノートを表示しています"
+  "Could not load the patch notes": "パッチノートを読み込めませんでした"
 }

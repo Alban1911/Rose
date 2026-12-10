@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Oprit pentru selecția campionilor: {count} rămase de reîmprospătat",
   "Patch notes": "Note de versiune",
   "Loading patch notes...": "Se încarcă notele de versiune...",
-  "Could not load the patch notes": "Notele de versiune nu au putut fi încărcate",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} nu are încă note: acestea sunt ale celei mai recente versiuni"
+  "Could not load the patch notes": "Notele de versiune nu au putut fi încărcate"
 }

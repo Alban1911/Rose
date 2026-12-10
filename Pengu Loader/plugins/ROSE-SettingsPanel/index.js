@@ -1705,8 +1705,7 @@
       font-weight: 700;
       letter-spacing: 0.03em;
     }
-    .rose-notes-date,
-    .rose-notes-note {
+    .rose-notes-date {
       margin-top: 2px;
       color: #a09b8c;
       font-size: 12px;
@@ -4723,8 +4722,9 @@
     requestModsRefreshState();
   }
 
-  // -- Patch notes: the notes of this version's GitHub release, which Rose
-  // reads (and keeps for a day). Shown as text: nothing of them is run as HTML
+  // -- Patch notes: the notes of this version's GitHub release, or of the
+  // latest one while this version has none, which Rose reads (and keeps for
+  // a day). Shown as text: nothing of them is run as HTML
 
   function openReleaseNotes() {
     const { listContainer } = createModsListDialog("rose-release-notes-dialog", t("Patch notes"), null, null);
@@ -4763,12 +4763,6 @@
       date.className = "rose-notes-date";
       date.textContent = published.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
       listContainer.appendChild(date);
-    }
-    if (payload.ofThisVersion === false && payload.appVersion && payload.appVersion !== payload.version) {
-      const note = document.createElement("div");
-      note.className = "rose-notes-note";
-      note.textContent = t("Rose v{version} has no notes yet: these are the latest release's", { version: payload.appVersion });
-      listContainer.appendChild(note);
     }
 
     const text = document.createElement("div");

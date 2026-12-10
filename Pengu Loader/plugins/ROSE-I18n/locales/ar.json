@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "تم الإيقاف لاختيار الأبطال: بقي {count} للتحديث",
   "Patch notes": "ملاحظات الإصدار",
   "Loading patch notes...": "جارٍ تحميل ملاحظات الإصدار...",
-  "Could not load the patch notes": "تعذّر تحميل ملاحظات الإصدار",
-  "Rose v{version} has no notes yet: these are the latest release's": "لا توجد ملاحظات لـ Rose v{version} بعد: هذه ملاحظات أحدث إصدار"
+  "Could not load the patch notes": "تعذّر تحميل ملاحظات الإصدار"
 }

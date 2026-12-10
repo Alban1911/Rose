@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Остановлено из-за выбора чемпионов: осталось обновить {count}",
   "Patch notes": "Список изменений",
   "Loading patch notes...": "Загрузка списка изменений...",
-  "Could not load the patch notes": "Не удалось загрузить список изменений",
-  "Rose v{version} has no notes yet: these are the latest release's": "Для Rose v{version} пока нет списка изменений: показан список последнего релиза"
+  "Could not load the patch notes": "Не удалось загрузить список изменений"
 }

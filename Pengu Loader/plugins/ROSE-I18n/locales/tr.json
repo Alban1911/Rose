@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Şampiyon seçimi için durduruldu: yenilenecek {count} mod kaldı",
   "Patch notes": "Yama notları",
   "Loading patch notes...": "Yama notları yükleniyor...",
-  "Could not load the patch notes": "Yama notları yüklenemedi",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} için henüz not yok: bunlar en son sürümün notları"
+  "Could not load the patch notes": "Yama notları yüklenemedi"
 }

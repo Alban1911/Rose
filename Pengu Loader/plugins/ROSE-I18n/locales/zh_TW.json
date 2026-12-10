@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "因進入英雄選擇而停止：還有 {count} 個待重新整理",
   "Patch notes": "更新說明",
   "Loading patch notes...": "正在載入更新說明...",
-  "Could not load the patch notes": "無法載入更新說明",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} 尚無說明：以下是最新版本的說明"
+  "Could not load the patch notes": "無法載入更新說明"
 }

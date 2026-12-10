@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "หยุดเพราะเข้าสู่การเลือกแชมเปี้ยน: เหลืออีก {count} ที่ต้องรีเฟรช",
   "Patch notes": "บันทึกแพตช์",
   "Loading patch notes...": "กำลังโหลดบันทึกแพตช์...",
-  "Could not load the patch notes": "ไม่สามารถโหลดบันทึกแพตช์",
-  "Rose v{version} has no notes yet: these are the latest release's": "Rose v{version} ยังไม่มีบันทึก: นี่คือบันทึกของรุ่นล่าสุด"
+  "Could not load the patch notes": "ไม่สามารถโหลดบันทึกแพตช์"
 }

@@ -227,6 +227,5 @@
   "Stopped for champion select: {count} left to refresh": "Für die Championauswahl gestoppt: {count} noch zu aktualisieren",
   "Patch notes": "Patchnotizen",
   "Loading patch notes...": "Patchnotizen werden geladen...",
-  "Could not load the patch notes": "Die Patchnotizen konnten nicht geladen werden",
-  "Rose v{version} has no notes yet: these are the latest release's": "Für Rose v{version} gibt es noch keine Notizen: Dies sind die der neuesten Version"
+  "Could not load the patch notes": "Die Patchnotizen konnten nicht geladen werden"
 }
