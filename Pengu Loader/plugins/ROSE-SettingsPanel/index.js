@@ -2379,6 +2379,8 @@
     return path.trim().length > 0;
   }
 
+  let closeOpenLanguageMenu = null;
+
   // Language of Rose's menus: a code badge in the corner of Settings, applied as soon as it is picked
   function createLanguagePicker() {
     const i18n = window.RoseI18n;
@@ -2395,25 +2397,29 @@
     badge.title = `${t("Language:")} ${setting === "auto" ? t("Auto (client language)") : languages[setting] || setting}`;
     picker.appendChild(badge);
 
-    const menu = document.createElement("div");
-    menu.className = "rose-language-menu";
-    [["auto", t("Auto (client language)")], ...Object.entries(languages)].forEach(([value, name]) => {
-      const item = document.createElement("div");
-      item.className = "rose-language-item";
-      if (value === setting) item.classList.add("selected");
-      const code = document.createElement("span");
-      code.className = "rose-language-code";
-      code.textContent = value === "auto" ? "AUTO" : languageBadge(value);
-      const label = document.createElement("span");
-      label.textContent = name;
-      item.append(code, label);
-      item.addEventListener("click", (e) => {
-        e.stopPropagation();
-        close();
-        if (value !== setting && bridge) bridge.send({ type: "language-save", language: value });
+    let menu = null;
+    function buildMenu() {
+      const list = document.createElement("div");
+      list.className = "rose-language-menu";
+      [["auto", t("Auto (client language)")], ...Object.entries(languages)].forEach(([value, name]) => {
+        const item = document.createElement("div");
+        item.className = "rose-language-item";
+        if (value === setting) item.classList.add("selected");
+        const code = document.createElement("span");
+        code.className = "rose-language-code";
+        code.textContent = value === "auto" ? "AUTO" : languageBadge(value);
+        const label = document.createElement("span");
+        label.textContent = name;
+        item.append(code, label);
+        item.addEventListener("click", (e) => {
+          e.stopPropagation();
+          close();
+          if (value !== setting && bridge) bridge.send({ type: "language-save", language: value });
+        });
+        list.appendChild(item);
       });
-      menu.appendChild(item);
-    });
+      return list;
+    }
 
     const onOutside = (e) => {
       if (!picker.contains(e.target) && !menu.contains(e.target)) close();
@@ -2424,6 +2430,9 @@
     // The list opens in <body>, above the whole panel: League's dropdowns
     // further down the panel would cover it otherwise
     function open() {
+      closeLanguageMenu();
+      if (!menu) menu = buildMenu();
+      closeOpenLanguageMenu = close;
       const rect = badge.getBoundingClientRect();
       menu.style.top = `${Math.round(rect.bottom + 6)}px`;
       menu.style.right = `${Math.round(window.innerWidth - rect.right)}px`;
@@ -2441,6 +2450,7 @@
       document.removeEventListener("mousedown", onOutside, true);
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", close);
+      if (closeOpenLanguageMenu === close) closeOpenLanguageMenu = null;
     }
     badge.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2452,7 +2462,7 @@
 
   // The language list lives in <body>: it goes with the panel it was opened from
   function closeLanguageMenu() {
-    document.querySelectorAll(".rose-language-menu").forEach((menu) => menu.remove());
+    if (closeOpenLanguageMenu) closeOpenLanguageMenu();
   }
 
   // The (i) icon whose tooltip is shown. One listener pair for every panel
@@ -2842,44 +2852,26 @@
     checkboxRow.style.display = "flex";
     checkboxRow.style.gap = "12px";
 
-    const autostartSection = document.createElement("div");
-    autostartSection.style.flex = "1";
-    autostartSection.style.minWidth = "0";
-
-    const autostartWrapper = document.createElement("div");
-    autostartWrapper.className = "settings-checkbox-wrapper";
-
-    const autostartCheckbox = document.createElement("input");
-    autostartCheckbox.type = "checkbox";
-    autostartCheckbox.className = "settings-checkbox";
-    autostartCheckbox.id = "autostart-checkbox";
-    autostartWrapper.appendChild(autostartCheckbox);
-
-    const autostartText = document.createElement("span");
-    autostartText.textContent = t("Start with Windows");
-    autostartWrapper.appendChild(autostartText);
-    autostartSection.appendChild(autostartWrapper);
-    checkboxRow.appendChild(autostartSection);
-
-    const customWheelSection = document.createElement("div");
-    customWheelSection.style.flex = "1";
-    customWheelSection.style.minWidth = "0";
-
-    const hideEmptyCategoriesWrapper = document.createElement("div");
-    hideEmptyCategoriesWrapper.className = "settings-checkbox-wrapper";
-
-    const hideEmptyCategoriesCheckbox = document.createElement("input");
-    hideEmptyCategoriesCheckbox.type = "checkbox";
-    hideEmptyCategoriesCheckbox.className = "settings-checkbox";
-    hideEmptyCategoriesCheckbox.id = "hide-empty-categories-checkbox";
-    hideEmptyCategoriesWrapper.appendChild(hideEmptyCategoriesCheckbox);
-
-    const hideEmptyCategoriesText = document.createElement("span");
-    hideEmptyCategoriesText.textContent = t("Hide empty categories");
-    hideEmptyCategoriesWrapper.title = t("Hide empty categories in the custom mods wheel");
-    hideEmptyCategoriesWrapper.appendChild(hideEmptyCategoriesText);
-    customWheelSection.appendChild(hideEmptyCategoriesWrapper);
-    checkboxRow.appendChild(customWheelSection);
+    function appendSettingsCheckbox(id, label, title) {
+      const section = document.createElement("div");
+      section.style.flex = "1";
+      section.style.minWidth = "0";
+      const wrapper = document.createElement("div");
+      wrapper.className = "settings-checkbox-wrapper";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "settings-checkbox";
+      checkbox.id = id;
+      const text = document.createElement("span");
+      text.textContent = label;
+      if (title !== undefined) wrapper.title = title;
+      wrapper.append(checkbox, text);
+      section.appendChild(wrapper);
+      checkboxRow.appendChild(section);
+    }
+    appendSettingsCheckbox("autostart-checkbox", t("Start with Windows"));
+    appendSettingsCheckbox("hide-empty-categories-checkbox", t("Hide empty categories"),
+      t("Hide empty categories in the custom mods wheel"));
     form.appendChild(checkboxRow);
 
     // Game path section
@@ -3390,63 +3382,26 @@
     });
     manageActiveObserver.observe(manageDropdown, { attributes: true, attributeFilter: ['class'] });
 
-    // Open logs folder button
-    const logsButton = document.createElement("lol-uikit-flat-button-secondary");
-    logsButton.id = "logs-folder-button";
-    logsButton.textContent = t("Open Logs Folder");
-    logsButton.style.marginTop = "8px";
-    logsButton.style.width = "100%";
-    logsButton.addEventListener("click", () => {
-      openLogsFolder();
-    });
-    form.appendChild(logsButton);
-
-    // Troubleshooting button (opens a small dialog with compact errors)
-    const troubleshootButton = document.createElement("lol-uikit-flat-button-secondary");
-    troubleshootButton.id = "troubleshoot-button";
-    troubleshootButton.textContent = t("Troubleshooting");
-    troubleshootButton.style.marginTop = "8px";
-    troubleshootButton.style.width = "100%";
-    troubleshootButton.addEventListener("click", () => {
-      openDiagnosticsDialog();
-    });
-    form.appendChild(troubleshootButton);
-
-
-    // Patch notes: what changed in this version, from its GitHub release
-    const notesButton = document.createElement("lol-uikit-flat-button-secondary");
-    notesButton.id = "patch-notes-button";
-    notesButton.textContent = t("Patch notes");
-    notesButton.style.marginTop = "8px";
-    notesButton.style.width = "100%";
-    notesButton.addEventListener("click", () => {
-      openReleaseNotes();
-    });
-    form.appendChild(notesButton);
-
-    // Open Pengu Loader UI button
-    const penguUIButton = document.createElement("lol-uikit-flat-button-secondary");
-    penguUIButton.id = "pengu-ui-button";
-    penguUIButton.textContent = t("Open Pengu Loader UI");
-    penguUIButton.style.marginTop = "8px";
-    penguUIButton.style.width = "100%";
-    penguUIButton.addEventListener("click", () => {
-      openPenguLoaderUI();
-    });
-    form.appendChild(penguUIButton);
-
-    // Save button (moved to last position)
-    const saveButton = document.createElement("lol-uikit-flat-button-secondary");
-    saveButton.id = "save-button";
-    saveButton.textContent = t("Save");
-    saveButton.style.marginTop = "8px";
-    // At least its usual size, wider when the text is longer (other languages)
-    saveButton.style.minWidth = "21%";
-    saveButton.style.maxWidth = "100%";
-    saveButton.addEventListener("click", () => {
-      saveSettings();
-    });
-    form.appendChild(saveButton);
+    function appendActionButton(id, label, onClick, compact = false) {
+      const button = document.createElement("lol-uikit-flat-button-secondary");
+      button.id = id;
+      button.textContent = label;
+      button.style.marginTop = "8px";
+      if (compact) {
+        // Keep the save button compact, but let long translations fit.
+        button.style.minWidth = "21%";
+        button.style.maxWidth = "100%";
+      } else {
+        button.style.width = "100%";
+      }
+      button.addEventListener("click", () => { onClick(); });
+      form.appendChild(button);
+    }
+    appendActionButton("logs-folder-button", t("Open Logs Folder"), openLogsFolder);
+    appendActionButton("troubleshoot-button", t("Troubleshooting"), openDiagnosticsDialog);
+    appendActionButton("patch-notes-button", t("Patch notes"), openReleaseNotes);
+    appendActionButton("pengu-ui-button", t("Open Pengu Loader UI"), openPenguLoaderUI);
+    appendActionButton("save-button", t("Save"), saveSettings, true);
 
     // Links section
     const linksSection = document.createElement("div");
