@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import patch
 
@@ -95,6 +96,98 @@ class FakeGitHub:
 
     def downloads(self):
         return [url for url in self.calls if url != MANIFEST_URL]
+
+
+class DownloadConcurrencyTests(unittest.TestCase):
+    def test_only_large_default_downloads_probe(self):
+        for workers, count in [(4, 127), (2, 200), (8, 200)]:
+            with self.subTest(workers=workers, count=count):
+                pacing = skin_sync._DownloadConcurrency(workers, count, 0)
+                pacing.observe(8, 1000, 40, False, 120)
+                self.assertEqual(pacing.maximum, workers)
+                self.assertEqual(pacing.limit, workers)
+
+    def test_probes_once_and_falls_back_when_six_is_not_faster(self):
+        pacing = skin_sync._DownloadConcurrency(4, 200, 0)
+        pacing.observe(2, 200, 8, False, 192)
+        self.assertEqual(pacing.limit, 4)
+        pacing.observe(5, 800, 24, False, 168)
+        self.assertEqual(pacing.limit, 6)
+        pacing.observe(10, 1100, 40, False, 128)
+        self.assertEqual(pacing.limit, 4)
+        pacing.observe(15, 2000, 40, False, 88)
+        self.assertEqual(pacing.limit, 4)
+
+    def test_keeps_six_on_a_faster_connection_until_an_error_or_retry(self):
+        pacing = skin_sync._DownloadConcurrency(4, 200, 0)
+        pacing.observe(5, 1000, 32, False, 168)
+        pacing.observe(10, 1400, 32, False, 136)
+        self.assertEqual(pacing.limit, 6)
+        pacing.observe(10.1, 100, 1, True, 135)
+        self.assertEqual(pacing.limit, 4)
+
+    def test_slow_or_flaky_start_does_not_increase_concurrency(self):
+        pacing = skin_sync._DownloadConcurrency(4, 200, 0)
+        pacing.observe(8, 500, 4, False, 196)
+        self.assertEqual(pacing.limit, 4)
+        pacing.observe(9, 500, 32, True, 164)
+        pacing.observe(16, 2000, 32, False, 132)
+        self.assertEqual(pacing.limit, 4)
+
+    def test_scheduler_starts_four_probes_six_and_drains_before_refill(self):
+        clock = 0.0
+        widths = []
+        calls = 0
+
+        class Executor:
+            def __init__(self, *, max_workers, thread_name_prefix):
+                self.max_workers = max_workers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def submit(self, fn, *args):
+                future = Future()
+                future.set_result(fn(*args))
+                return future
+
+        def take_one(futures, *, return_when):
+            nonlocal clock
+            widths.append(len(futures))
+            clock += 0.2
+            first = next(iter(futures))
+            return {first}, set(futures) - {first}
+
+        def mock_download(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 40:
+                sync._local.download_retried = True
+            return "ok", None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sync = SkinSync(lambda _: None, [], root)
+            local = root / "cached"
+            local.touch()
+            todo = [(str(i), local, "test-sha", 100) for i in range(160)]
+            with patch.object(skin_sync, "ThreadPoolExecutor", Executor), \
+                    patch.object(skin_sync, "wait", take_one), \
+                    patch.object(skin_sync.time, "monotonic", lambda: clock), \
+                    patch.object(sync, "_download", side_effect=mock_download):
+                result = sync.download(skin_sync.Manifest(None, {}), {"files": {}}, todo)
+
+        first_six = widths.index(6)
+        self.assertEqual(widths[0], 4)
+        self.assertTrue(all(n == 4 for n in widths[:first_six]))
+        self.assertEqual(max(widths), 6)
+        drop = widths.index(5, first_six)
+        self.assertTrue(all(n <= 4 for n in widths[drop + 1:]))
+        self.assertTrue(result.complete)
+        self.assertEqual(result.downloaded, 160)
 
 
 class SkinSyncTests(unittest.TestCase):
