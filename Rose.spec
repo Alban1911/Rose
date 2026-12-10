@@ -303,6 +303,8 @@ hiddenimports = [
     'psutil',
     'xxhash',  # .modpkg checksums
     'zstandard',  # .modpkg compression
+    'numpy',  # the injection solves the slots' checksums with it
+    'yaml',  # a mod's GameData edits
     
     # Top-level modules
     'config',
@@ -322,7 +324,6 @@ excludes = [
     'torch',
     'torchvision',
     'cv2',
-    'numpy',
     'scipy',
     'mss',
     # Exclude heavy data science packages we don't use

@@ -14,7 +14,11 @@ Pillow==10.4.0
 pystray==0.19.5
 xxhash==4.0.1
 zstandard==0.25.0
+# The injection: the slots' checksums are solved with numpy, and a mod's
+# GameData edits are read as YAML
+numpy==2.5.4; python_version >= "3.12"
+numpy==2.4.6; python_version < "3.12"
+PyYAML==6.0.3
 
 # Build requirements
 pyinstaller==6.3.0
-PyYAML==6.0.3
