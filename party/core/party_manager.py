@@ -646,3 +646,11 @@ class PartyManager:
     def _notify_state_change(self):
         if self._on_state_change:
             self._on_state_change(self.party_state)
+        # A friend's skin changed, or a friend came or left: the selection the
+        # injection builds ahead holds their skins
+        listener = getattr(self.state, "selection_listener", None)
+        if listener is not None:
+            try:
+                listener("party")
+            except Exception as e:  # noqa: BLE001 - the threshold builds it then
+                log.debug(f"[PARTY] Could not prepare the selection: {e}")

@@ -825,6 +825,58 @@ class InjectionHookTests(unittest.TestCase):
         # Missing chroma: the base skin is used, its archive linked as it is
         self.assertEqual(self._wad(name), b"skin")
 
+    def party_of(self, *skins):
+        manager = Mock(enabled=True)
+        manager.party_state.peers = {2: object()}
+        manager.get_party_skins.return_value = list(skins)
+        return PartyInjectionHook(manager, make_state())
+
+    def test_the_files_built_ahead_are_those_the_injection_links(self):
+        """The same files in the same order: the patch built ahead is the one
+        the threshold asks for, friends' skins included"""
+        from injection.core.backend import _packages, _packages_key
+
+        other_zip = self.root / "zips" / "22003.zip"
+        with zipfile.ZipFile(other_zip, "w") as archive:
+            archive.writestr("WAD/Ashe.wad.client", b"another skin")
+        mine = PartySkinData(1, "Me", 99, 99001, is_local=True)
+        friends = [PartySkinData(2, "B", 11, 11002), PartySkinData(3, "C", 22, 22003)]
+        hook = self.party_of(mine, *friends)
+        injector = self.injector()
+        injector._resolve_zip.side_effect = lambda zip_arg, chroma_id=None, **_: (
+            other_zip if zip_arg == "skin_22003" else self.skin_zip)
+
+        with self.assertNoLogs("party.integration.injection_hook", level="INFO"):
+            ahead = hook.party_packages(injector)
+        self.assertEqual(ahead, [self.skin_zip, other_zip])  # not our own skin
+
+        linked = _packages(self.mods_dir, hook.prepare_party_mods(injector))
+        self.assertEqual(len(linked), 2)
+        self.assertEqual(_packages_key(linked, 11), _packages_key(ahead, 11))
+
+    def test_a_friend_whose_skin_is_not_in_the_library_is_left_out_ahead(self):
+        hook = self.party_of(PartySkinData(2, "B", 11, 11002))
+        injector = self.injector()
+        injector._resolve_zip.side_effect = None
+        injector._resolve_zip.return_value = None
+        self.assertEqual(hook.party_packages(injector), [])
+
+    def test_nothing_is_built_ahead_without_a_party(self):
+        manager = Mock(enabled=True)
+        manager.party_state.peers = {}
+        self.assertEqual(PartyInjectionHook(manager, make_state()).party_packages(self.injector()), [])
+
+    def test_a_change_in_the_party_wakes_the_selection_built_ahead(self):
+        woken = []
+        manager = PartyManager.__new__(PartyManager)
+        manager._on_state_change = None
+        manager.party_state = object()
+        manager.state = SimpleNamespace(selection_listener=woken.append)
+        manager._notify_state_change()
+        self.assertEqual(woken, ["party"])
+        manager.state = SimpleNamespace(selection_listener=None)
+        manager._notify_state_change()  # no injection yet: nothing to wake
+
     def test_custom_mod_folder_is_used(self):
         mod = self.root / "mods" / "skins" / "11000" / "Custom Yi"
         (mod / "WAD").mkdir(parents=True)

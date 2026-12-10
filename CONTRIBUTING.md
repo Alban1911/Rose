@@ -214,7 +214,7 @@ Rose applies a skin or a mod by writing it into the game's own archives on disk,
 
 One lock serializes everything that writes the game's files. When a restore can't be done (the saved record is lost, or the game's files still hold an old patch), Troubleshooting asks the user to repair the game from the Riot Client.
 
-Friends' skins in Party Mode go through the same patch, but they are not built ahead yet: they are placed at the threshold.
+Friends' skins in Party Mode are part of the same patch: the selection built ahead holds them after our own, and is built again when a friend changes skin.
 
 ## A game, step by step
 

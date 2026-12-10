@@ -83,6 +83,26 @@ class PartyInjectionHook:
 
         return peer_skins
 
+    def party_packages(self, injector) -> List[Path]:
+        """The files of the party members' skins, as prepare_party_mods links
+        them and in its order: what the injection adds after our own skin.
+        The selection built ahead holds them, so the threshold only writes."""
+        if not self.is_enabled():
+            return []
+        classic = is_classic_game_mode(getattr(self.state, "current_game_mode", None))
+        packages = []
+        for skin_data in self.party_manager.get_party_skins():
+            if skin_data.is_local:
+                continue
+            try:
+                source = peer_skin_source(skin_data, injector, classic=classic, quiet=True)
+            except Exception as e:  # noqa: BLE001 - the injection reports it
+                log.debug(f"[PARTY_INJECT] Could not resolve {skin_data.summoner_name}'s skin ahead: {e}")
+                continue
+            if source is not None and source[0].path.exists():
+                packages.append(Path(source[0].path))
+        return packages
+
     def prepare_party_mods(self, injector) -> List[str]:
         """Prepare party member skin mods for injection
 
@@ -189,18 +209,42 @@ def prepare_peer_skin(
     """
     mods_dir = Path(injector.mods_dir)
     mod_folder_name = f"{PARTY_FOLDER_PREFIX}{skin_data.summoner_id}"
+    source = peer_skin_source(skin_data, injector, classic=classic)
+    if source is None:
+        return None
+    mod, label = source
+
+    name = mod.put(mods_dir)
+    if name is None:
+        log.warning(f"[PARTY_INJECT] Mod folder missing after extraction: {mods_dir / mod_folder_name}")
+        return None
+
+    log.info(f"[PARTY_INJECT] Prepared {skin_data.summoner_name}'s skin: {label}")
+    return name
+
+
+def peer_skin_source(skin_data: PartySkinData, injector, classic: bool = False,
+                     quiet: bool = False) -> Optional[tuple]:
+    """The file a party member's skin is applied from, and its label for the
+    logs: our own copy of their custom mod when we have it, else the skin (or
+    chroma) of the library. None when there is none. *quiet*: nothing logged
+    (asked ahead, each time the selection changes)."""
+    mod_folder_name = f"{PARTY_FOLDER_PREFIX}{skin_data.summoner_id}"
     mod = None
     label = skin_data.custom_mod_path
 
     if skin_data.custom_mod_path and classic:
         # Custom mods target the regular characters, which Classic doesn't load
-        log.info(
-            f"[PARTY_INJECT] Rift Classic: {skin_data.summoner_name}'s custom mod "
-            f"does not apply, using the Classic skin"
-        )
+        if not quiet:
+            log.info(
+                f"[PARTY_INJECT] Rift Classic: {skin_data.summoner_name}'s custom mod "
+                f"does not apply, using the Classic skin"
+            )
     elif skin_data.custom_mod_path:
         mod = _local_custom_mod(skin_data.custom_mod_path, mod_folder_name)
-        if mod is not None:
+        if quiet:
+            pass
+        elif mod is not None:
             log.info(
                 f"[PARTY_INJECT] {skin_data.summoner_name} has custom mod, "
                 f"using local match: {skin_data.custom_mod_path}"
@@ -211,18 +255,11 @@ def prepare_peer_skin(
             )
 
     if mod is None:
-        skin_zip = _resolve_skin_zip(skin_data, injector, classic)
+        skin_zip = _resolve_skin_zip(skin_data, injector, classic, quiet=quiet)
         if skin_zip is None:
             return None
         mod, label = RoseFile(skin_zip, mod_folder_name), skin_zip.name
-
-    name = mod.put(mods_dir)
-    if name is None:
-        log.warning(f"[PARTY_INJECT] Mod folder missing after extraction: {mods_dir / mod_folder_name}")
-        return None
-
-    log.info(f"[PARTY_INJECT] Prepared {skin_data.summoner_name}'s skin: {label}")
-    return name
+    return mod, label
 
 
 def _local_custom_mod(relative_path: str, folder_name: str) -> Optional[RoseFile]:
@@ -237,7 +274,8 @@ def _local_custom_mod(relative_path: str, folder_name: str) -> Optional[RoseFile
     return RoseFile(local_mod, folder_name) if local_mod.exists() else None
 
 
-def _resolve_skin_zip(skin_data: PartySkinData, injector, classic: bool = False) -> Optional[Path]:
+def _resolve_skin_zip(skin_data: PartySkinData, injector, classic: bool = False,
+                      quiet: bool = False) -> Optional[Path]:
     """Find the skin (or chroma) file of a party member's official skin"""
     skin_name = f"skin_{skin_data.skin_id}"
 
@@ -252,10 +290,11 @@ def _resolve_skin_zip(skin_data: PartySkinData, injector, classic: bool = False)
         )
         if zip_path and zip_path.exists():
             return zip_path
-        log.info(
-            f"[PARTY_INJECT] Chroma {skin_data.chroma_id} not found, "
-            f"using base skin {skin_data.skin_id}"
-        )
+        if not quiet:
+            log.info(
+                f"[PARTY_INJECT] Chroma {skin_data.chroma_id} not found, "
+                f"using base skin {skin_data.skin_id}"
+            )
 
     zip_path = injector._resolve_zip(
         skin_name,
@@ -265,6 +304,7 @@ def _resolve_skin_zip(skin_data: PartySkinData, injector, classic: bool = False)
         classic=classic,
     )
     if not zip_path or not zip_path.exists():
-        log.warning(f"[PARTY_INJECT] Could not find skin ZIP for {skin_name}")
+        if not quiet:
+            log.warning(f"[PARTY_INJECT] Could not find skin ZIP for {skin_name}")
         return None
     return zip_path

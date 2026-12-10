@@ -862,6 +862,28 @@ class SelectionTests(unittest.TestCase):
         manager, _ = self.manager(phase="Lobby", locked_champ_id=1, last_hovered_skin_id=1001)
         self.assertEqual(manager._selection_packages(), [])
 
+    def test_friends_skins_are_built_ahead_after_our_own(self):
+        """Party Mode: the injection adds them, so the patch built ahead holds them"""
+        from party.integration.injection_hook import PartyInjectionHook
+
+        manager, shared = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1001)
+        shared.party_manager = MagicMock(enabled=True)
+        friends = [Path("skins/11/11002/11002.fantome"), Path("skins/22/22003/22003.fantome")]
+        with patch.object(PartyInjectionHook, "is_enabled", return_value=True), \
+                patch.object(PartyInjectionHook, "party_packages", return_value=friends) as asked:
+            self.assertEqual(manager._selection_packages(), [Path("skins/1/1001/1001.fantome")] + friends)
+            asked.assert_called_once_with(manager.injector)
+        shared.party_manager.enabled = False
+        self.assertEqual(manager._selection_packages(), [Path("skins/1/1001/1001.fantome")])
+
+    def test_a_party_that_cannot_be_read_leaves_our_own_selection(self):
+        from party.integration.injection_hook import PartyInjectionHook
+
+        manager, shared = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1001)
+        shared.party_manager = MagicMock(enabled=True)
+        with patch.object(PartyInjectionHook, "is_enabled", side_effect=RuntimeError("relay state")):
+            self.assertEqual(manager._selection_packages(), [Path("skins/1/1001/1001.fantome")])
+
     def test_owned_and_default_skins_are_not_injected(self):
         manager, shared = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1000)
         self.assertEqual(manager._selection_packages(), [])

@@ -145,7 +145,24 @@ class InjectionManager:
             skin = self.injector._resolve_zip(f"skin_{skin_id}", champion_id=champion_id)
             if skin is not None:
                 paths.append(Path(skin))
-        return paths + [p for p in selected_mod_paths(state) if p not in paths]
+        paths += [p for p in selected_mod_paths(state) if p not in paths]
+        return paths + self._party_packages()
+
+    def _party_packages(self) -> List[Path]:
+        """Friends' skins in Party Mode, which the injection adds after our
+        own selection: built ahead with it, or the threshold would write the
+        patch that is ready, without them."""
+        party_manager = getattr(self.shared_state, "party_manager", None)
+        if not party_manager or not getattr(party_manager, "enabled", False):
+            return []
+        try:
+            from party.integration.injection_hook import PartyInjectionHook
+
+            hook = PartyInjectionHook(party_manager, self.shared_state, self)
+            return hook.party_packages(self.injector) if hook.is_enabled() else []
+        except Exception as e:  # noqa: BLE001 - the threshold then builds what is missing
+            log.debug(f"[INJECT] Friends' skins not built ahead: {e}")
+            return []
 
     def on_champion_locked(self, champion_name: str, champion_id: int = None, owned_skin_ids: set = None):
         """Called when a champion is locked"""
