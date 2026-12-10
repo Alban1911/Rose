@@ -939,6 +939,64 @@ class GroupTests(ModCase):
         self.assertFalse(set(own[0]) & set(own[1]))
 
 
+SCENE = "data/maps/mapgeometry/map11/winter.mapgeo"
+SCENE_SWIFT = "data/maps/mapgeometry/map11/winter_swiftplay.mapgeo"
+
+
+class SharedDataTests(ModCase):
+    """Two entries of a WAD can share one copy of their data (the winter map's
+    scenery, under its two map skins). Writing it changes both: it is written
+    when the package replaces every one of them with the same bytes."""
+
+    def setUp(self):
+        super().setUp()
+        # Map11 with the two scenery entries pointing at one chunk
+        chunk = make_frame(noise(30000, 21), 3)
+        map_bin = make_frame(noise(1500, 9), 3)
+        entries = [(path_hash(MAP_BIN), map_bin), (path_hash(SCENE), chunk), (path_hash(SCENE_SWIFT), None)]
+        head = bytearray(272)
+        head[:4] = b"RW\x03\x04"
+        struct.pack_into("<I", head, 268, len(entries))
+        toc, data, off, at = bytearray(), bytearray(), 272 + 32 * len(entries), {}
+        for ph, c in entries:
+            if c is None:  # shares the previous entry's data
+                toc += struct.pack("<QIIIBBHQ", ph, *at[path_hash(SCENE)])
+                continue
+            from injection.wadalign.wad import xx3
+            at[ph] = (off, len(c), len(decompress(c)), 3, 0, 0, xx3(c))
+            toc += struct.pack("<QIIIBBHQ", ph, *at[ph])
+            data += c
+            off += len(c)
+        (self.final / "Maps" / "Shipping" / "Map11.wad.client").write_bytes(bytes(head) + bytes(toc) + bytes(data))
+        self.scenery = b"normal map " * 2000
+
+    def build(self, files):
+        mod = mod_package(self.root / "scenery.fantome", {"Map11.wad.client": files})
+        b = PatchBuilder(self.final, 11)
+        with self.assertLogs("tracer", level="DEBUG") as logs:
+            placed = b.add(mod)
+        return placed, b.patch(), "\n".join(logs.output)
+
+    def test_data_every_sharer_gets_the_same_bytes_of_is_written_once(self):
+        placed, patch_, logs = self.build({SCENE: self.scenery, SCENE_SWIFT: self.scenery})
+        self.assertTrue(placed)
+        self.assertNotIn("left out", logs)
+        (wad,) = [w for w in patch_.wads if Path(w.game).name == "Map11.wad.client"]
+        self.assertEqual(len(wad.slots), 1)  # one copy, as the game has
+        self.assertEqual(decompress(wad.slots[0].data)[:len(self.scenery)], self.scenery)
+
+    def test_data_another_entry_keeps_is_not_written(self):
+        """Only one of the two replaced: writing the data would change the other"""
+        placed, patch_, logs = self.build({SCENE: self.scenery})
+        self.assertIn("left out", logs)
+        self.assertEqual([w for w in patch_.wads if Path(w.game).name == "Map11.wad.client"], [])
+
+    def test_sharers_asked_for_different_bytes_are_not_written(self):
+        placed, patch_, logs = self.build({SCENE: self.scenery, SCENE_SWIFT: b"winter " * 2000})
+        self.assertIn("left out", logs)
+        self.assertEqual([w for w in patch_.wads if Path(w.game).name == "Map11.wad.client"], [])
+
+
 class PlanTests(ModCase):
     """A package's placement is kept and reused while the game is the same."""
 

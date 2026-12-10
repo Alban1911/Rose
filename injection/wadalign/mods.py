@@ -1537,6 +1537,10 @@ class ModPlacer:
                     continue
                 blocked.add((self._wkey(wad), f.ph))
             located.append((f, wad, slot))
+        # Data entries share (a winter map's scenery under two map skins) is
+        # written once when the package replaces every one of them with the
+        # same bytes: that is what it asks for
+        blocked -= self._shared_by_all(located, targets, blocked)
         located = self._in_the_games_format(located)
         # A file the same as the game's own at its path: nothing to write
         same = self._same_as_own(located)
@@ -1629,6 +1633,7 @@ class ModPlacer:
             groups.setdefault(hashlib.sha256(item[0].data).digest(), []).append(item)
         game_refs: Set[Tuple[str, int]] = set()  # (WAD, BIN path hash) of game BINs naming moved files
         to_host: List[Tuple[bytes, list]] = []  # (bytes, the files of them something names) no own slot holds
+        written_at: Dict[Tuple[str, int], bytes] = {}  # (WAD, data offset) -> the bytes written there
         for group in groups.values():
             self.b.check()
             data = group[0][0].data
@@ -1653,9 +1658,14 @@ class ModPlacer:
                     except ValueError:
                         self.used_slots.discard((self._wkey(wad), f.ph))
                         return False
+                at = (self._wkey(wad), slot["off"])
+                if written_at.get(at) == data:
+                    # Data it shares with another entry, written already
+                    return self._take(wad, f.ph)
                 if self._fits(slot, data) and self._take(wad, f.ph):
                     try:
                         self._write(wad, slot, data, f"mod|file|{f.ph}", thorough=thorough)
+                        written_at[at] = data
                         return True
                     except ValueError:  # its compressed bytes do not fit
                         self.used_slots.discard((self._wkey(wad), f.ph))
@@ -1778,6 +1788,28 @@ class ModPlacer:
         if not self.chunks and not self.map_rebuilt:
             raise ValueError("none of its files could be placed")
         log.info(f"[WADALIGN] Placed {self.label}: {len(self.chunks)} slot(s), {len(redirects)} file(s) moved")
+
+    def _shared_by_all(self, located: List[Tuple[ModFile, str, dict]], targets: Dict[str, Tuple[dict, Set[int]]],
+                       blocked: Set[Tuple[str, int]]) -> Set[Tuple[str, int]]:
+        """Of the *blocked* files whose own slot holds data other entries share,
+        those whose sharers this package all replaces with the same bytes:
+        writing the data once gives each what the package asks for."""
+        mine = {(self._wkey(wad), f.ph): f.data for f, wad, _slot in located}
+        sharers: Dict[Tuple[str, int], List[int]] = {}
+        free: Set[Tuple[str, int]] = set()
+        for f, wad, slot in located:
+            key = (self._wkey(wad), f.ph)
+            if key not in blocked or slot["type"] != 3:
+                continue
+            toc, shared = targets[wad]
+            if slot["off"] not in shared:
+                continue
+            at = (self._wkey(wad), slot["off"])
+            if at not in sharers:
+                sharers[at] = [ph for ph, e in toc.items() if e["off"] == slot["off"]]
+            if all(mine.get((at[0], ph)) == f.data for ph in sharers[at]):
+                free.add(key)
+        return free
 
     def _in_the_games_format(self, located: List[Tuple[ModFile, str, dict]]) -> List[Tuple[ModFile, str, dict]]:
         """*located* with each texture a mod stores uncompressed written as
