@@ -1793,14 +1793,15 @@
     #rose-mods-refresh-loading.is-done {
       animation: roseModImportFadeOut 0.25s ease 1.25s forwards;
     }
-    /* A failed import does not fade: it stays until closed */
+    /* A failed import, or a mod added with parts missing, does not fade: it
+       stays until the user closes it (the second says it was understood) */
     #rose-mod-import-loading.is-done.has-errors,
+    #rose-mod-import-loading.is-done.has-warning,
     #rose-mods-refresh-loading.is-done.has-errors {
       animation: none;
     }
-    /* A note to read (a mod added with parts missing): it fades the same way,
-       later (MOD_IMPORT_NOTES_MS) */
-    #rose-mod-import-loading.is-done.has-notes:not(.has-errors),
+    /* Another note to read: it fades the same way, later (MOD_IMPORT_NOTES_MS) */
+    #rose-mod-import-loading.is-done.has-notes:not(.has-errors):not(.has-warning),
     #rose-mods-refresh-loading.is-done.has-notes:not(.has-errors) {
       animation: roseModImportFadeOut 0.4s ease 4.6s forwards;
     }
@@ -5778,10 +5779,12 @@
     const failed = errors.length > 0;
     // A mod added with parts Rose cannot apply may look wrong or not work at
     // all in game: an amber mark, never the check of a mod that will work
-    // whole. It can still be used: the card goes like a mod added whole, later
+    // whole. It can still be used, and the card stays until the user says
+    // they understood it may not look complete
     const missing = imported.filter((item) => item?.notes && (item.notes.leftOut || item.notes.unusable));
     // An error the user has to read: no fade, a close button instead
     if (failed) overlay.classList.add("has-errors");
+    else if (missing.length) overlay.classList.add("has-warning");
     overlay.querySelector(".rose-mod-import-spinner").outerHTML = failed && !imported.length
       ? '<span class="rose-mod-import-error" aria-hidden="true">!</span>'
       : missing.length
@@ -5819,11 +5822,11 @@
       });
       card.appendChild(list);
     }
-    if (failed) {
+    if (failed || missing.length) {
       const close = document.createElement("button");
       close.type = "button";
       close.className = "rose-mod-import-close";
-      close.textContent = t("Close");
+      close.textContent = failed ? t("Close") : t("OK, I understand");
       close.addEventListener("click", hideModImportLoading);
       card.appendChild(close);
       close.focus();
