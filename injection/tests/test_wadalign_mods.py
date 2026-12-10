@@ -979,6 +979,86 @@ class GroupTests(ModCase):
         self.assertFalse(set(own[0]) & set(own[1]))
 
 
+def dds_dxt5(size: int, seed: int) -> bytes:
+    """A DXT5 DDS of size x size with every mipmap down to 1x1."""
+    levels, w = [], size
+    while True:
+        levels.append(max(1, (w + 3) // 4) ** 2 * 16)
+        if w == 1:
+            break
+        w //= 2
+    header = bytearray(128)
+    header[:4] = b"DDS "
+    struct.pack_into("<7I", header, 4, 124, 0x1 | 0x2 | 0x4 | 0x1000 | 0x20000 | 0x80000, size, size, levels[0], 0, len(levels))
+    struct.pack_into("<II4s", header, 76, 32, 0x4, b"DXT5")
+    struct.pack_into("<I", header, 108, 0x1000 | 0x400008)
+    return bytes(header) + noise(sum(levels), seed)
+
+
+class SmallerTextureTests(ModCase):
+    """A texture too big for every slot that could take it goes in at a
+    smaller size (its largest mipmaps left out) rather than not at all."""
+
+    def test_the_sizes_down_keep_the_smaller_mipmaps_as_they_are(self):
+        from injection.wadalign.mods import smaller_textures
+
+        dds = dds_dxt5(64, 3)
+        sizes = list(smaller_textures(dds))
+        self.assertEqual([(w, h) for _d, w, h in sizes], [(32, 32), (16, 16), (8, 8), (4, 4), (2, 2), (1, 1)])
+        first = sizes[0][0]
+        self.assertEqual(struct.unpack_from("<II", first, 12), (32, 32))
+        self.assertEqual(struct.unpack_from("<I", first, 28)[0], 6)  # mipmaps
+        self.assertEqual(first[128:], dds[128 + 4096:])  # the 64x64 level left out, the rest as it was
+        self.assertEqual(list(smaller_textures(b"not a texture")), [])
+
+    def test_one_too_big_for_its_own_slot_goes_in_smaller(self):
+        lonely = "assets/ux/textures/glow.dds"
+        make_wad(self.final / "Bootstrap.windows.wad.client", {
+            path_hash(lonely): make_frame(noise(3000, 5), 3),
+            path_hash(FONT_CONFIG): make_frame(noisy_prop([FONT_BIG], seed=12), 3),
+        })
+        mod = mod_package(self.root / "glow.fantome", {"Bootstrap.windows.wad.client": {lonely: dds_dxt5(64, 4)}})
+        b = PatchBuilder(self.final, 11)
+        with self.assertLogs("tracer", level="INFO") as logs:
+            self.assertTrue(b.add(mod))
+        self.assertNotIn("left out", "\n".join(logs.output))
+        written = self.slot_bytes(b.patch(), "Bootstrap.windows.wad.client", lonely)
+        self.assertEqual(struct.unpack_from("<II", written, 12), (32, 32))
+
+
+class UnusedChampionFileTests(ModCase):
+    """A champion's file that no BIN of the game uses, by name or by hash, is
+    not a missing part when it does not fit: the game never loads it."""
+
+    LONELY = "assets/characters/testchamp/skins/base/particles/unused.dds"
+
+    def build(self, named_by_hash: bool):
+        from injection.wadalign.bintree import FILE, BinObject, Field, encode_object, fnv1a, scalar
+
+        files = {path_hash(self.LONELY): make_frame(noise(200, 6), 3)}
+        if named_by_hash:
+            obj = BinObject(fnv1a("Characters/Testchamp/Skins/Skin0/Particles/Glow"), fnv1a("Emitter"),
+                            [Field(fnv1a("texture"), scalar(FILE, path_hash(self.LONELY)))])
+            bin_ = PropBin(3, [], [obj.class_hash], [encode_object(obj)]).to_bytes()
+            files[path_hash("data/characters/testchamp/skins/skin0.bin")] = make_frame(bin_, 3)
+        make_wad(self.final / "Champions" / "Testchamp.wad.client", files)
+        mod = mod_package(self.root / "champ.fantome",
+                          {"Testchamp.wad.client": {self.LONELY: b"\x00\x01" + noise(3000, 7)}})
+        with self.assertLogs("tracer", level="DEBUG") as logs:
+            PatchBuilder(self.final, 11).add(mod)
+        warnings = [line for line in logs.output if line.startswith("WARNING") and "left out" in line]
+        return warnings, "\n".join(logs.output)
+
+    def test_a_file_the_game_uses_nowhere_is_not_told_missing(self):
+        warnings, logs = self.build(named_by_hash=False)
+        self.assertEqual(warnings, [])
+        self.assertIn("the game uses it nowhere", logs)
+
+    def test_one_a_game_bin_names_by_hash_still_is(self):
+        warnings, _logs = self.build(named_by_hash=True)
+        self.assertEqual(len(warnings), 1)
+
+
 SCENE = "data/maps/mapgeometry/map11/winter.mapgeo"
 SCENE_SWIFT = "data/maps/mapgeometry/map11/winter_swiftplay.mapgeo"
 

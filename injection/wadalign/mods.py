@@ -473,6 +473,47 @@ def tex_as_dds(tex: bytes) -> Optional[bytes]:
     return header + b"".join(mips)
 
 
+# DDS pixel formats by four-character code: bytes per 4x4 block
+_DDS_BLOCKS = {b"DXT1": 8, b"DXT3": 16, b"DXT5": 16, b"ATI1": 8, b"BC4U": 8, b"ATI2": 16, b"BC5U": 16}
+
+
+def _dds_level_size(fourcc: bytes, bits: int, w: int, h: int) -> int:
+    block = _DDS_BLOCKS.get(fourcc)
+    if block:
+        return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block
+    return w * h * bits // 8
+
+
+def smaller_textures(data: bytes):
+    """The same texture without its largest sizes, smaller each time: a DDS
+    (a TEX made one, tex_as_dds) whose mipmaps start at the next size down.
+    Nothing for a file that is not a texture, has one size only, or a DDS
+    format this does not read (DX10)."""
+    dds = tex_as_dds(data) if data[:4] == b"TEX\x00" else data
+    if not dds or dds[:4] != b"DDS " or len(dds) < 128:
+        return
+    h, w = struct.unpack_from("<II", dds, 12)
+    mips = struct.unpack_from("<I", dds, 28)[0]
+    fourcc = dds[84:88]
+    pf_flags, bits = struct.unpack_from("<I", dds, 80)[0], struct.unpack_from("<I", dds, 88)[0]
+    if fourcc == b"DX10" or (pf_flags & 0x4 and fourcc not in _DDS_BLOCKS) or (not pf_flags & 0x4 and not bits):
+        return
+    header, body = bytearray(dds[:128]), dds[128:]
+    while mips > 1 and w > 1 and h > 1:
+        top = _dds_level_size(fourcc if pf_flags & 0x4 else b"", bits, w, h)
+        if top > len(body):
+            return
+        body = body[top:]
+        w, h, mips = max(1, w // 2), max(1, h // 2), mips - 1
+        struct.pack_into("<II", header, 12, h, w)
+        # The top level's size (compressed) or a row's (uncompressed)
+        struct.pack_into("<I", header, 20, _dds_level_size(fourcc, bits, w, h) if pf_flags & 0x4 else w * bits // 8)
+        struct.pack_into("<I", header, 28, mips)
+        if mips == 1:
+            struct.pack_into("<I", header, 8, struct.unpack_from("<I", header, 8)[0] & ~0x20000)
+        yield bytes(header) + body, w, h
+
+
 # Files whose reader may read what follows them (or whose padding is their
 # own): never written into an uncompressed slot, where the bytes after the
 # file are zeros and then 32 bytes that keep the slot's checksum
@@ -644,6 +685,31 @@ def bin_index(wad_path: str, toc: dict, check=lambda: None) -> Dict[int, List[Tu
     with _bin_index_lock:
         _bin_index_cache[key] = index
     return index
+
+
+def bin_hash_refs(wad_path: str, toc: dict, hashes: Set[int], check=lambda: None) -> Set[int]:
+    """Of *hashes* (files' path hashes), those a BIN of a game WAD names by
+    hash (a file value: the XXH64 of its path), which bin_index (names spelled
+    out) does not see."""
+    wanted = wanted_hashes(hashes)
+    found: Set[int] = set()
+    with open(wad_path, "rb") as f:
+        for _bin_ph, e in toc.items():
+            if e["type"] != 3 or e["usz"] > _MAX_SCANNED_BIN:
+                continue
+            f.seek(e["off"])
+            chunk = f.read(e["csz"])
+            if len(chunk) < 4 or _starts_with(chunk) != b"PROP":
+                continue
+            check()
+            try:
+                data = decompress(chunk)
+            except Exception:  # noqa: BLE001 - not a zstd chunk Rose can read: not a BIN
+                continue
+            found.update(int(h) for _at, h in hash_offsets(data, wanted))
+            if found >= hashes:
+                break
+    return found
 
 
 _FONT_FILE = re.compile(r"\.(?:ttf|otf|ttc)$", re.I)
@@ -1030,6 +1096,39 @@ class ModPlacer:
             self._claim(wad, ph)
             self._write_twins(wad, ph, self.chunks[-1][2])
             return path
+        return None
+
+    def _report_unplaced(self, unplaced: List[Tuple[ModFile, str]]) -> None:
+        """Files that replace a game file, nothing names, and their own slot
+        does not take: left out. One of a champion's WAD that no BIN of the
+        game names either, by name or by hash, is a file the game does not
+        use: leaving it out changes nothing in game, and it is not told as a
+        missing part."""
+        by_wad: Dict[str, Set[int]] = {}
+        for f, wad in unplaced:
+            if "champions" in os.path.normcase(wad).split(os.sep):
+                by_wad.setdefault(wad, set()).add(f.ph)
+        used: Set[Tuple[str, int]] = set()
+        for wad, hashes in by_wad.items():
+            for w in [wad] + ([self.b.base_wad(wad)] if self.b.base_wad(wad) else []):
+                toc = self.b._slots(w)[0]
+                named = {ph for ph in hashes if bin_index(w, toc, self.b.check).get(ph)}
+                used.update((self._wkey(wad), ph) for ph in named | bin_hash_refs(w, toc, hashes - named, self.b.check))
+        for f, wad in unplaced:
+            if wad in by_wad and (self._wkey(wad), f.ph) not in used:
+                log.debug(f"[WADALIGN] {self.label}: left out {f.ph:#018x}: it does not fit, and the game uses it nowhere")
+            else:
+                log.warning(f"[WADALIGN] {self.label}: left out {f.ph:#018x}: it does not fit and nothing names it")
+
+    def _host_smaller(self, data: bytes, key: str, name: str, ext: Optional[str]) -> Optional[str]:
+        """A borrowed slot for a smaller size of the texture *data* (its largest
+        sizes left out), when no slot holds it whole; None otherwise."""
+        for smaller, w, h in smaller_textures(data):
+            host = self._host_file(smaller, key, name, ext)
+            if host is not None:
+                log.info(f"[WADALIGN] {self.label}: {name} too big for any slot: written at {w}x{h} "
+                         "(at a lower resolution)")
+                return host
         return None
 
     def _host_file(self, data: bytes, key: str, name: str, ext: Optional[str]) -> Optional[str]:
@@ -1658,6 +1757,7 @@ class ModPlacer:
         game_refs: Set[Tuple[str, int]] = set()  # (WAD, BIN path hash) of game BINs naming moved files
         to_host: List[Tuple[bytes, list]] = []  # (bytes, the files of them something names) no own slot holds
         written_at: Dict[Tuple[str, int], bytes] = {}  # (WAD, data offset) -> the bytes written there
+        unplaced: List[Tuple[ModFile, str]] = []  # files nothing names whose own slot does not take them
         # Replaced files whose bytes the game already has at another path (a
         # font mod that puts the game's own Chinese font in place of others):
         # what names them is pointed there, and nothing is written
@@ -1672,7 +1772,9 @@ class ModPlacer:
                 refs = names_of(wad, f.ph)
                 name = (refs[0][2] if refs else None) or mod_names.get(f.ph)
                 named.append((name, item, refs))
-            def in_place(f: ModFile, wad: str, slot: dict, thorough: bool = False) -> bool:
+            def in_place(f: ModFile, wad: str, slot: dict, thorough: bool = False,
+                         payload: Optional[bytes] = None) -> bool:
+                data_here = data if payload is None else payload
                 if (self._wkey(wad), f.ph) in blocked:
                     # Stored uncompressed (a voice pack, an audio bank), and no
                     # other entry shares its data: written as it is, when its
@@ -1682,19 +1784,19 @@ class ModPlacer:
                     if not self._take(wad, f.ph):
                         return False
                     try:
-                        self._write(wad, slot, data, f"mod|file|{f.ph}")
+                        self._write(wad, slot, data_here, f"mod|file|{f.ph}")
                         return True
                     except ValueError:
                         self.used_slots.discard((self._wkey(wad), f.ph))
                         return False
                 at = (self._wkey(wad), slot["off"])
-                if written_at.get(at) == data:
+                if written_at.get(at) == data_here:
                     # Data it shares with another entry, written already
                     return self._take(wad, f.ph)
-                if self._fits(slot, data) and self._take(wad, f.ph):
+                if self._fits(slot, data_here) and self._take(wad, f.ph):
                     try:
-                        self._write(wad, slot, data, f"mod|file|{f.ph}", thorough=thorough)
-                        written_at[at] = data
+                        self._write(wad, slot, data_here, f"mod|file|{f.ph}", thorough=thorough)
+                        written_at[at] = data_here
                         return True
                     except ValueError:  # its compressed bytes do not fit
                         self.used_slots.discard((self._wkey(wad), f.ph))
@@ -1705,7 +1807,12 @@ class ModPlacer:
             for name, (f, wad, slot), _refs in named:
                 # Its own slot is its only place: the slow levels too, before it is left out
                 if not name and not in_place(f, wad, slot) and not in_place(f, wad, slot, thorough=True):
-                    log.warning(f"[WADALIGN] {self.label}: left out {f.ph:#018x}: it does not fit and nothing names it")
+                    smaller = next((t for t in smaller_textures(data) if in_place(f, wad, slot, payload=t[0])), None)
+                    if smaller is not None:
+                        log.info(f"[WADALIGN] {self.label}: texture {f.ph:#018x} too big for its slot: "
+                                 f"written at {smaller[1]}x{smaller[2]} (at a lower resolution)")
+                        continue
+                    unplaced.append((f, wad))
             moved = [row for row in named if row[0]]
             if not moved:
                 continue
@@ -1742,6 +1849,8 @@ class ModPlacer:
                     redirects[f.ph] = home[0]
                     game_refs.update((ref_wad, bin_ph) for ref_wad, bin_ph, _s in refs)
 
+        self._report_unplaced(unplaced)
+
         # Files at paths the game does not have (a custom skin's own meshes and
         # textures): hosted, and the BINs naming them pointed there. Those of
         # the same bytes go once; a file nothing names is left out
@@ -1762,6 +1871,8 @@ class ModPlacer:
             if moved is not None:
                 host = self._host_file(data, "mod|file", moved[0][0], None)
                 if host is None:
+                    host = self._host_smaller(data, "mod|file", moved[0][0], None)
+                if host is None:
                     log.warning(f"[WADALIGN] {self.label}: left out {moved[0][0]} and {len(moved) - 1} more "
                                 f"({len(data):,} B): no slot holds them" if len(moved) > 1 else
                                 f"[WADALIGN] {self.label}: left out {moved[0][0]} ({len(data):,} B): no slot holds it")
@@ -1776,6 +1887,8 @@ class ModPlacer:
                 unnamed += len(group)
                 continue
             host = self._host_file(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower())
+            if host is None:
+                host = self._host_smaller(data, "mod|new", named[0], named[0].rsplit(".", 1)[-1].lower())
             if host is None:
                 log.warning(f"[WADALIGN] {self.label}: left out {named[0]} ({len(data):,} B): no slot holds it")
                 continue
