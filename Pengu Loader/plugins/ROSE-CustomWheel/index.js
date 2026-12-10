@@ -1180,140 +1180,39 @@
       scrollable.style.overflowY = "auto";
     }
 
-    // Create tab content containers
-    const modsContent = document.createElement("div");
-    modsContent.className = "tab-content active";
-    modsContent.dataset.tab = "skins";
-
-    const mapsContent = document.createElement("div");
-    mapsContent.className = "tab-content";
-    mapsContent.dataset.tab = "maps";
-
-    const fontsContent = document.createElement("div");
-    fontsContent.className = "tab-content";
-    fontsContent.dataset.tab = "fonts";
-
-    const announcersContent = document.createElement("div");
-    announcersContent.className = "tab-content";
-    announcersContent.dataset.tab = "announcers";
-
-    const otherContents = OTHER_CATEGORY_TABS.map((t) => {
+    // Each detached tab has the same loading message and vertical list.
+    const addTab = (id, loadingText) => {
       const content = document.createElement("div");
-      content.className = "tab-content";
-      content.dataset.tab = t.id;
-      return content;
-    });
+      content.className = id === "skins" ? "tab-content active" : "tab-content";
+      content.dataset.tab = id;
 
-    // Create ul lists for each tab
-    const modList = document.createElement("ul");
-    modList.style.listStyle = "none";
-    modList.style.margin = "0";
-    modList.style.padding = "0";
-    modList.style.display = "flex";
-    modList.style.flexDirection = "column";
-    modList.style.width = "100%";
-    modList.style.gap = "4px";
+      const loading = document.createElement("div");
+      loading.className = "mod-loading";
+      loading.textContent = loadingText;
+      loading.style.display = "none";
 
-    const mapsList = document.createElement("ul");
-    mapsList.style.listStyle = "none";
-    mapsList.style.margin = "0";
-    mapsList.style.padding = "0";
-    mapsList.style.display = "flex";
-    mapsList.style.flexDirection = "column";
-    mapsList.style.width = "100%";
-    mapsList.style.gap = "4px";
+      const list = document.createElement("ul");
+      list.style.listStyle = "none";
+      list.style.margin = "0";
+      list.style.padding = "0";
+      list.style.display = "flex";
+      list.style.flexDirection = "column";
+      list.style.width = "100%";
+      list.style.gap = "4px";
 
-    const fontsList = document.createElement("ul");
-    fontsList.style.listStyle = "none";
-    fontsList.style.margin = "0";
-    fontsList.style.padding = "0";
-    fontsList.style.display = "flex";
-    fontsList.style.flexDirection = "column";
-    fontsList.style.width = "100%";
-    fontsList.style.gap = "4px";
-
-    const announcersList = document.createElement("ul");
-    announcersList.style.listStyle = "none";
-    announcersList.style.margin = "0";
-    announcersList.style.padding = "0";
-    announcersList.style.display = "flex";
-    announcersList.style.flexDirection = "column";
-    announcersList.style.width = "100%";
-    announcersList.style.gap = "4px";
-
-    const createSimpleList = () => {
-      const ul = document.createElement("ul");
-      ul.style.listStyle = "none";
-      ul.style.margin = "0";
-      ul.style.padding = "0";
-      ul.style.display = "flex";
-      ul.style.flexDirection = "column";
-      ul.style.width = "100%";
-      ul.style.gap = "4px";
-      return ul;
+      content.appendChild(loading);
+      content.appendChild(list);
+      scrollable.appendChild(content);
+      return { content, loading, list };
     };
 
-    const otherLists = OTHER_CATEGORY_TABS.reduce((acc, t) => {
-      acc[t.id] = createSimpleList();
-      return acc;
-    }, {});
-
-    // Loading elements for each tab
-    const modsLoading = document.createElement("div");
-    modsLoading.className = "mod-loading";
-    modsLoading.textContent = tr("Waiting for mods…");
-    modsLoading.style.display = "none";
-
-    const mapsLoading = document.createElement("div");
-    mapsLoading.className = "mod-loading";
-    mapsLoading.textContent = tr("Loading maps…");
-    mapsLoading.style.display = "none";
-
-    const fontsLoading = document.createElement("div");
-    fontsLoading.className = "mod-loading";
-    fontsLoading.textContent = tr("Loading fonts…");
-    fontsLoading.style.display = "none";
-
-    const announcersLoading = document.createElement("div");
-    announcersLoading.className = "mod-loading";
-    announcersLoading.textContent = tr("Loading announcers…");
-    announcersLoading.style.display = "none";
-
-    const otherLoadingEls = OTHER_CATEGORY_TABS.reduce((acc, t) => {
-      const el = document.createElement("div");
-      el.className = "mod-loading";
-      el.textContent = tr("Loading {category}…", { category: categoryInSentence(t.label) });
-      el.style.display = "none";
-      acc[t.id] = el;
-      return acc;
-    }, {});
-
-    // Assemble mods content
-    modsContent.appendChild(modsLoading);
-    modsContent.appendChild(modList);
-
-    // Assemble other tabs content
-    mapsContent.appendChild(mapsLoading);
-    mapsContent.appendChild(mapsList);
-
-    fontsContent.appendChild(fontsLoading);
-    fontsContent.appendChild(fontsList);
-
-    announcersContent.appendChild(announcersLoading);
-    announcersContent.appendChild(announcersList);
-
-    otherContents.forEach((content) => {
-      const tabId = content.dataset.tab;
-      content.appendChild(otherLoadingEls[tabId]);
-      content.appendChild(otherLists[tabId]);
-    });
-
-    // Add tab content to scrollable (tabs stay fixed outside)
-    scrollable.appendChild(modsContent);
-    scrollable.appendChild(mapsContent);
-    scrollable.appendChild(fontsContent);
-    scrollable.appendChild(announcersContent);
-    otherContents.forEach((content) => scrollable.appendChild(content));
+    const modsTab = addTab("skins", tr("Waiting for mods…"));
+    const mapsTab = addTab("maps", tr("Loading maps…"));
+    const fontsTab = addTab("fonts", tr("Loading fonts…"));
+    const announcersTab = addTab("announcers", tr("Loading announcers…"));
+    const otherTabs = OTHER_CATEGORY_TABS.map(({ id, label }) =>
+      addTab(id, tr("Loading {category}…", { category: categoryInSentence(label) }))
+    );
 
     // Header + Summary + Picker (Summary rows contain the category buttons on the left)
     const rightHeader = document.createElement("div");
@@ -1450,25 +1349,26 @@
       }
     }, 100);
 
-    // Store references
-    panel._modList = modList;
-    panel._mapsList = mapsList;
-    panel._fontsList = fontsList;
-    panel._announcersList = announcersList;
-    OTHER_CATEGORY_TABS.forEach((t) => {
-      panel[`_${t.id}List`] = otherLists[t.id];
-      panel[`_${t.id}Loading`] = otherLoadingEls[t.id];
-      panel[`_${t.id}Content`] = otherContents.find((c) => c.dataset.tab === t.id);
-    });
-    panel._modsLoading = modsLoading;
-    panel._mapsLoading = mapsLoading;
-    panel._fontsLoading = fontsLoading;
-    panel._announcersLoading = announcersLoading;
-    panel._modsContent = modsContent;
-    panel._mapsContent = mapsContent;
-    panel._fontsContent = fontsContent;
-    panel._announcersContent = announcersContent;
-    panel._loadingEl = modsLoading; // Keep for backward compatibility
+    // Keep the existing panel references, including the legacy loading alias.
+    panel._modList = modsTab.list;
+    panel._mapsList = mapsTab.list;
+    panel._fontsList = fontsTab.list;
+    panel._announcersList = announcersTab.list;
+    for (const { content, loading, list } of otherTabs) {
+      const id = content.dataset.tab;
+      panel[`_${id}List`] = list;
+      panel[`_${id}Loading`] = loading;
+      panel[`_${id}Content`] = content;
+    }
+    panel._modsLoading = modsTab.loading;
+    panel._mapsLoading = mapsTab.loading;
+    panel._fontsLoading = fontsTab.loading;
+    panel._announcersLoading = announcersTab.loading;
+    panel._modsContent = modsTab.content;
+    panel._mapsContent = mapsTab.content;
+    panel._fontsContent = fontsTab.content;
+    panel._announcersContent = announcersTab.content;
+    panel._loadingEl = modsTab.loading;
 
     // Width is now stable (CSS-controlled); no dynamic calculation needed.
     panel._calculateWidth = null;
@@ -1490,29 +1390,22 @@
       return;
     }
 
-    const rect = buttonElement.getBoundingClientRect();
-    let flyoutRect = flyoutFrame.getBoundingClientRect();
-
-    if (flyoutRect.width === 0) {
-      // Try to get width from the modal element
+    let { width, height } = flyoutFrame.getBoundingClientRect();
+    if (width === 0) {
       const modal = flyoutFrame.querySelector(".chroma-modal");
-      if (modal) {
-        const modalRect = modal.getBoundingClientRect();
-        if (modalRect.width > 0) {
-          flyoutRect = { width: modalRect.width, height: flyoutRect.height || 400 };
-        } else {
-          // Fallback: use button width + estimated padding
-          flyoutRect = { width: rect.width + 32, height: 400 };
-        }
+      const modalWidth = modal?.getBoundingClientRect().width;
+      if (modalWidth > 0) {
+        width = modalWidth;
+        height = height || 400;
       } else {
-        // Fallback: use button width + estimated padding
-        flyoutRect = { width: rect.width + 32, height: 400 };
+        width = buttonElement.getBoundingClientRect().width + 32;
+        height = 400;
       }
     }
 
-    // Center panel in the middle of the screen
-    const centerX = (window.innerWidth - flyoutRect.width) / 2;
-    const centerY = (window.innerHeight - flyoutRect.height) / 2;
+    // The button is only needed as a width fallback, not to center the panel.
+    const centerX = (window.innerWidth - width) / 2;
+    const centerY = (window.innerHeight - height) / 2;
 
     flyoutFrame.style.position = "fixed";
     flyoutFrame.style.overflow = "visible";

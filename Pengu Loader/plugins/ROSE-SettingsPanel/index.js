@@ -6,9 +6,11 @@
  */
 (function initSettingsPanel() {
   const LOG_PREFIX = "[Rose-SettingsPanel]";
-  const DISCORD_INVITE_URL = "https://discord.com/invite/roseskins";
-  const KOFI_URL = "https://ko-fi.com/roseapp";
-  const GITHUB_URL = "https://github.com/Alban1911/Rose";
+  const SETTINGS_LINKS = [
+    ["Discord", "https://discord.com/invite/roseskins"],
+    ["Ko-Fi", "https://ko-fi.com/roseapp"],
+    ["GitHub", "https://github.com/Alban1911/Rose"],
+  ];
 
   const PANEL_ID = "rose-settings-panel";
   const FLYOUT_ID = "rose-settings-flyout";
@@ -3452,26 +3454,14 @@
     const linksSection = document.createElement("div");
     linksSection.className = "settings-links";
 
-    const discordLink = document.createElement("a");
-    discordLink.className = "settings-link";
-    discordLink.href = DISCORD_INVITE_URL;
-    discordLink.target = "_blank";
-    discordLink.textContent = "Discord";
-    linksSection.appendChild(discordLink);
-
-    const kofiLink = document.createElement("a");
-    kofiLink.className = "settings-link";
-    kofiLink.href = KOFI_URL;
-    kofiLink.target = "_blank";
-    kofiLink.textContent = "Ko-Fi";
-    linksSection.appendChild(kofiLink);
-
-    const githubLink = document.createElement("a");
-    githubLink.className = "settings-link";
-    githubLink.href = GITHUB_URL;
-    githubLink.target = "_blank";
-    githubLink.textContent = "GitHub";
-    linksSection.appendChild(githubLink);
+    for (const [label, href] of SETTINGS_LINKS) {
+      const link = document.createElement("a");
+      link.className = "settings-link";
+      link.href = href;
+      link.target = "_blank";
+      link.textContent = label;
+      linksSection.appendChild(link);
+    }
 
     form.appendChild(linksSection);
 
@@ -4783,11 +4773,16 @@
     // (a first line that only repeats the title above is left out)
     const lines = body.split("\n").filter((line, index) => index > 0 || !/^\s*#*\s*Rose\s+v?[\d.]+\s*$/i.test(line));
     const isBullet = (line) => /^\s*[-*\u2022]\s+/.test(line || "");
+    // Only nonempty title candidates look ahead, so each gap is scanned at most once.
+    const nextIsBullet = (index) => {
+      while (index < lines.length && !lines[index].trim()) index++;
+      return isBullet(lines[index]);
+    };
     lines.forEach((line, index) => {
       const row = document.createElement("div");
       const heading = /^\s*#{1,6}\s+(.*)$/.exec(line);
-      const next = lines.slice(index + 1).find((later) => later.trim());
-      if (!line.trim()) {
+      const trimmed = line.trim();
+      if (!trimmed) {
         if (!text.firstChild) return;  // no gap above the first line
         row.className = "rose-notes-gap";
       } else if (heading) {
@@ -4797,7 +4792,7 @@
         row.className = "rose-notes-bullet";
         row.style.marginLeft = `${Math.min(3, Math.floor(/^\s*/.exec(line)[0].length / 2)) * 12}px`;
         row.textContent = plainNotesText(line.replace(/^\s*[-*\u2022]\s+/, ""));
-      } else if (isBullet(next) && line.trim().length <= 60 && !/[.!?]$/.test(line.trim())) {
+      } else if (trimmed.length <= 60 && !/[.!?]$/.test(trimmed) && nextIsBullet(index + 1)) {
         // A short line above a list is its title ("Highlights", "Fixes")
         row.className = "rose-notes-heading";
         row.textContent = plainNotesText(line.replace(/:$/, ""));

@@ -32,17 +32,12 @@
       .filter((key) => /\{\w+\}/.test(key) && key.replace(/\{\w+\}/g, "").length >= 12)
       .map((key) => {
         const names = [];
-        const source = key
-          .split(/(\{\w+\})/)
-          .map((part) => {
-            const name = /^\{(\w+)\}$/.exec(part);
-            if (name) {
-              names.push(name[1]);
-              return "(.+?)";
-            }
-            return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          })
-          .join("");
+        // Capture placeholders; quote every other regexp metacharacter literally.
+        const source = key.replace(/\{(\w+)\}|[.*+?^${}()|[\]\\]/g, (token, name) => {
+          if (name === undefined) return "\\" + token;
+          names.push(name);
+          return "(.+?)";
+        });
         return { key, names, regex: new RegExp(`^${source}$`) };
       });
   }
