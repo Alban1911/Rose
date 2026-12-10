@@ -8,7 +8,7 @@ Use the [**Bug report**](https://github.com/Alban1911/Rose/issues/new/choose) fo
 
 ## Development setup
 
-You need Windows 10 or 11, Python 3.11 or newer (CI uses 3.12), and [LTK Manager](https://github.com/LeagueToolkit/ltk-manager/releases) installed.
+You need Windows 10 or 11 and Python 3.11 or newer (CI uses 3.12).
 
 ```powershell
 git clone https://github.com/Alban1911/Rose.git
@@ -18,11 +18,10 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Rose needs two native pieces before it can run from source. Building them needs [Visual Studio Build Tools](#build-tools).
+Rose needs Pengu Loader built before it can run from source. Building it needs [Visual Studio Build Tools](#build-tools).
 
 ```powershell
 python scripts/build_pengu_loader.py   # Pengu Loader.exe, from vendor/PenguLoader-1.1.6/
-python scripts/build_ltf.py            # ltk_launcher.exe + LeagueToolFlop.dll, into injection/tools/
 ```
 
 Then run Rose from an **elevated** terminal:
@@ -31,7 +30,7 @@ Then run Rose from an **elevated** terminal:
 python main.py --dev --verbose
 ```
 
-`--dev` skips the launcher (update check, skin sync, mod migration) and writes no log files unless you add `--logs`. `--debug` logs even more.
+`--dev` skips the launcher (update check, skin sync) and writes no log files unless you add `--logs`. `--debug` logs even more.
 
 **Party Mode** needs a relay URL. Either set `ROSE_RELAY_URL`, or create the gitignored `party/network/relay_config.py`:
 
@@ -43,7 +42,7 @@ To work on the relay itself, run it locally and point Rose at it with `ROSE_RELA
 
 ## Building
 
-`scripts/build_pyinstaller.py` is the build entry point: it builds Pengu Loader and the LTF bridge, then packages Rose with PyInstaller. Don't run `pyinstaller Rose.spec` directly. The build refuses to start without `party/network/relay_config.py`, so Party Mode never ships without a relay.
+`scripts/build_pyinstaller.py` is the build entry point: it builds Pengu Loader, then packages Rose with PyInstaller. Don't run `pyinstaller Rose.spec` directly. The build refuses to start without `party/network/relay_config.py`, so Party Mode never ships without a relay.
 
 | Command | Output |
 | --- | --- |
@@ -55,7 +54,6 @@ To work on the relay itself, run it locally and point Rose at it with `ROSE_RELA
 
 - **Visual Studio Build Tools** with:
   - .NET desktop build tools, WPF, and the .NET Framework 4.7.2 targeting pack (Pengu Loader)
-  - MSVC C++ build tools with C++20 (the LTF bridge, from `native/ltf/`)
 - **Inno Setup 6**, only for the installer
 
 ## Tests and checks
@@ -145,38 +143,33 @@ flowchart LR
 
     Plugins <-->|"WebSocket, localhost"| Bridge
     ChampSelect <-->|"LCU API"| Client
-    Injection -->|"TCP, localhost"| LTF["LTF bridge<br/>(DLL in LTK Manager)"]
-    LTF -->|"CDP"| LTK["LTK Manager"]
-    LTK -->|"patcher"| Game["League of Legends.exe"]
+    Injection -->|"writes before the game,<br/>restores after"| Game["Game files<br/>(DATA/FINAL/*.wad.client)"]
     Party <-->|"WSS"| Relay["Party relay<br/>(Cloudflare Worker)"]
 ```
 
-Rose has four parts:
+Rose has three parts:
 
 | Part | Where | Role |
 | --- | --- | --- |
-| Python backend | repository root | The tray app: follows champion select, decides what to inject, drives LTK Manager |
+| Python backend | repository root | The tray app: follows champion select, decides what to inject, writes the skin into the game's files |
 | Client plugins | `Pengu Loader/plugins/` | Rose's menus inside the League client |
-| LTF bridge | `native/ltf/` | Lets Rose drive LTK Manager, which patches the game |
 | Party relay | `relay-worker/` | Shares skin picks between friends |
 
 ## Python backend
 
 `main.py` starts the **launcher** (`launcher/`), which runs before the app proper:
 
-1. **Update check**: looks for a newer GitHub release, downloads its update package, and hands it to a Windows helper that stages it beside the installation (`<install>.update`) before switching.
-2. **Game hashes**: refreshes `hashes.game.txt` from CommunityDragon.
-3. **Skin sync**: syncs the skin library from the [LeagueSkins](https://github.com/Alban1911/LeagueSkins) manifest, downloading only the files that differ.
-4. **Mod migration**: moves mods an older Rose stored itself into LTK Manager's library, once.
+1. **Update check**: looks for a newer GitHub release, downloads its update package, and hands it to a Windows helper that stages it beside the installation (`<install>.update`) before switching. The notes of the running version's release are shown in Settings (**Patch notes**, `utils/core/release_notes.py`).
+2. **Skin sync**: syncs the skin library from the [LeagueSkins](https://github.com/Alban1911/LeagueSkins) manifest, downloading only the files that differ.
 
-The app (`main/`) then requires administrator rights, takes a single-instance lock, starts the tray icon, activates Pengu Loader, and starts its threads. It talks to:
+The app (`main/`) then requires administrator rights, takes a single-instance lock, puts back the game files a killed or crashed Rose left patched (after the game, if one runs), indexes the game's files for this game version, starts the tray icon, activates Pengu Loader, and starts its threads. It talks to:
 
 - **the League client** through the LCU API: REST calls, and the client's WebSocket for events. Credentials come from the client's lockfile, or from `LeagueClientUx.exe`'s command line when a regional client leaves it empty (`lcu/core/lockfile.py`). Rose waits for the lockfile with a folder change notification instead of a timer.
 - **the plugins** through a WebSocket server on localhost (`pengu/core/websocket_server.py`), plus an HTTP handler for skin previews and assets. Only loopback origins are accepted (`utils/core/security.py`).
-- **LTK Manager** through the LTF bridge (below).
+- **the game's files**, which it patches around each game (below).
 - **the party relay**, when Party Mode is on.
 
-Rose's data lives in `%LOCALAPPDATA%\Rose` (`utils/core/paths.py`): the skin library (`skins/`), state, logs, and per-champion history.
+Rose's data lives in `%LOCALAPPDATA%\Rose` (`utils/core/paths.py`): the skin library (`skins/`), the custom mods (`mods/`), the injection's kept placements and applied patch (`wadalign/`), state, logs, and the last skin and mods used.
 
 ## Client plugins
 
@@ -191,11 +184,11 @@ Pengu Loader is vendored in `vendor/PenguLoader-1.1.6/` and built with Rose.
 | `ROSE-ChromaWheel` | Chroma picker for any skin |
 | `ROSE-FormsWheel` | Form picker (Elementalist Lux, Sahn-Uzal Mordekaiser, Spirit Blossom Morgana, Radiant Sett) |
 | `ROSE-CustomSkinSelector` | Lists the custom skin mods made for the hovered skin |
-| `ROSE-CustomWheel` | Custom maps, fonts, announcers and other mods |
+| `ROSE-CustomWheel` | Custom skins, maps, fonts, announcers and other mods, picked in champion select until the injection threshold |
 | `ROSE-RandomSkin` | Random skin pick |
 | `ROSE-HistoricMode` | The last skin used on each champion |
 | `ROSE-PartyMode` | Party Mode panel in the lobby and champion select |
-| `ROSE-SettingsPanel` | Rose's settings and Troubleshooting panel |
+| `ROSE-SettingsPanel` | Rose's settings: the injection threshold, Manage custom mods (adding, deleting and refreshing mods), Patch notes and the Troubleshooting panel |
 | `ROSE-I18n` | Translations, in `locales/<language>.json` |
 | `ROSE-Jade` | Client customization (borders, banners, icons, titles). Shipped disabled (`index.js_`) |
 
@@ -203,26 +196,38 @@ The Python `ui/` package is headless: it keeps chroma, random and historic state
 
 ## Injection
 
-Rose doesn't patch the game itself. It hands skins to **LTK Manager**, whose patcher overlays them on the game's files.
+Rose applies a skin or a mod by writing it into the game's own archives on disk, the WADs in `DATA/FINAL`, just before the game starts, and puts the original bytes back when the game closes. Nothing runs inside the game, and nothing else needs to be installed.
 
-**The LTF bridge** (`native/ltf/`, built into `injection/tools/`) connects the two. `ltk_launcher.exe` starts LTK Manager hidden and injects `LeagueToolFlop.dll` into it. The DLL serves a newline-delimited JSON API on `127.0.0.1` (ports 46321 to 46340), authenticated with a token it publishes for the current user, and drives LTK Manager's backend over CDP: import, switch on or off, and uninstall mods, start and stop the patcher. `injection/tools/bridge.py` is the client.
+**The patch.** `injection/wadalign/` turns packages into one patch of the game's WADs (`build.py`). A package is one of Rose's skins (a `.fantome` whose champion WAD holds the skin as skin 0) or a custom mod of any kind (`.fantome`, `.zip`, `.modpkg`): a skin, a map, a font, an announcer, interface, effects, sounds (`mods.py` holds their rules). Nothing in an archive's table of contents changes: each changed slot gets new bytes with the slot's exact compressed size, uncompressed size and XXH3_64 checksum, so every archive's header and table of contents stay byte for byte the game's. A file that does not fit its own slot goes into a slot the game leaves unused (in `Global.wad.client`, among the champion's other skins, or lent by another archive the game has open), and the BINs that name it are re-pointed; a texture the game would not take in place is converted (`textures.py`). Several packages share one patch. A part that fits nowhere is left out, and the user is told when the mod is added.
 
-Rose only drives an LTK Manager it started, and closes it after the game. A running one is left alone. LTK Manager is found through `ltkManagerPath` in `config.ini`, then a running instance, then the known install locations (`injection/tools/tools_manager.py`). [`native/ltf/VENDORED.md`](native/ltf/VENDORED.md) lists Rose's changes to the LTF sources, and [`docs/ltf-vrf-host-verification.md`](docs/ltf-vrf-host-verification.md) explains why LTK Manager must be started with `explorer.exe` as its recorded parent.
+**Kept placements.** Placing a package takes seconds: hundreds of files to fit and BINs to re-point. `plans.py` keeps the result in `%LOCALAPPDATA%\Rose\wadalign\plans` (2 GiB at most, the oldest go first): the bytes the package writes and the slots it takes. A build reuses any kept placement whose slots are free, which takes about a tenth of a second. A package keeps several placements, its own and those made around other packages, so selecting or deselecting a mod places nothing again. A placement stays valid for the game version it was made on, while every slot it writes is the slot it was made on: a small patch of the game that leaves those slots alone changes nothing, and a slot it only moved is found again. A mod without a valid placement **needs a refresh**: it cannot be selected until the user refreshes it (Settings, **Manage custom mods**). Rose places nothing at startup.
 
-**Playing a skin as the base skin.** Rose selects the champion's base skin (skin 0) in the client and plays the chosen skin under its identity, since the game and the patcher refuse a base skin that is another skin's data. `injection/baseskin/` rewrites a skin package to match: merged sound banks, renamed bank units, model and skeleton under the base skin's paths, and the base skin's name. It is a port of RoseBin's rebase, which applies the same steps to the skins Rose ships.
+**Writing and restoring.** `patch.py` writes the patch in place. Before the first byte of a game file changes, the original bytes of every slot it touches are on disk in `%LOCALAPPDATA%\Rose\wadalign` (`originals.pack`, filled while the patch is built ahead, and `applied.bin`), and `applied.json` records the patch: its presence marks a patch as applied. Nothing is written unless every slot still holds the game's own bytes. Since a slot keeps its checksum, the original bytes always fit back. A WAD that a game update or a repair replaced holds nothing of Rose's anymore, and is skipped.
+
+**When.** `injection/core/backend.py` drives it:
+
+- When a mod is added or refreshed, it is placed and the placement kept; a champion's mod is also placed around the mods selected for every game (map, font, announcer...).
+- In champion select, each time the selection changes, the patch is built ahead in the background, and nothing is written. Before a build that has to place a package anew, two smaller patches are made ready from kept placements: the skin alone, and the skin with every other mod that fits beside it.
+- At the injection threshold, it restores anything left from an earlier game and writes the patch built ahead, in about a tenth of a second. When the selection changed too late to be built, it writes what is ready (the skin first) rather than start a build that would end after the game started. Nothing is written once the game runs.
+- When the game process exits, whatever ends it (its end, a crash, Alt+F4), and when Rose quits, it writes the original bytes back. It waits for the process with an OS wait, not polling.
+- At startup, a Rose that was killed or crashed has its patch restored before anything else touches the game.
+
+One lock serializes everything that writes the game's files. When a restore can't be done (the saved record is lost, or the game's files still hold an old patch), Troubleshooting asks the user to repair the game from the Riot Client.
+
+Friends' skins in Party Mode go through the same patch, but they are not built ahead yet: they are placed at the threshold.
 
 ## A game, step by step
 
-1. **Champion select.** `threads/` follows the gameflow phase and the client's events. `ROSE-SkinMonitor` reports the hovered skin name, and `pengu/processing/` maps it to a skin ID. Chroma, form, custom mod and party selections arrive through the same bridge.
+1. **Champion select.** `threads/` follows the gameflow phase and the client's events. `ROSE-SkinMonitor` reports the hovered skin name, and `pengu/processing/` maps it to a skin ID. Chroma, form, custom mod and party selections arrive through the same bridge. The custom mods selected in the last game are selected again.
 2. **Owned skins are skipped.** If the client lets you select the skin, Rose doesn't inject anything for it.
-3. **Injection threshold.** `threads/handlers/injection_trigger.py` follows the loadout countdown. At the threshold (1 to 2 seconds before the end, set in Settings), it forces the base skin through the LCU and locks in the skin. Later changes are ignored.
-4. **Staging.** `injection/core/` builds a stage plan: the skin, its loading screen name mod (`injection/loadingname/`), the selected custom mods, and friends' skins in Party Mode. `injection/overlay/` imports them into LTK Manager through the bridge, switches off your own mods, and starts the patcher.
-5. **Game start.** The patcher only overlays a game created after its scan started. If the client starts the game earlier, Rose suspends it, then kills it and has the client reconnect to the match (`injection/game/reconnect.py`).
-6. **After the game.** Rose stops the patcher, removes what it imported (saved custom mods stay in LTK Manager, switched off, so the next game doesn't import them again), switches your own mods back on, and closes LTK Manager if it started it. `injection/overlay/ltf_journal.py` records what a session changed in LTK Manager, so a session cut short is cleaned up at the next start. A game left suspended by a Rose that closed is resumed when Rose starts again.
+3. **Building ahead.** From the start of champion select, the backend builds the patch of the selected mods in the background. Once the champion is locked, `injection/core/` resolves the chosen skin from the library and the patch is built with it, again each time the selection changes.
+4. **Injection threshold.** `threads/utilities/loadout_ticker.py` follows the loadout countdown. At the threshold (0.5 seconds before the end by default, 0.35 to 2 in Settings), `threads/handlers/injection_trigger.py` forces the base skin through the LCU and takes the selection, and the backend writes the patch into the game's WADs before the client starts the game. The plugins are told: the Custom mods button and the open wheel are greyed out, and later changes are ignored.
+5. **The game** loads the skin and the mods from its own files: nothing runs inside it.
+6. **After the game.** Rose writes the original bytes back the moment the game process exits. If Rose was closed meanwhile, it does so at its next start.
 
 ## Party Mode
 
-Friends share a room on the party relay (`relay-worker/`), a Cloudflare Worker with one Durable Object per room and up to 10 members. Each member broadcasts their skin selection, and Rose injects friends' skins alongside yours. Custom mods are matched by content hash (`party/discovery/custom_mods.py`): mod files never leave the PC, and a friend's mod is only used when you have your own copy.
+Friends share a room on the party relay (`relay-worker/`), a Cloudflare Worker with one Durable Object per room and up to 10 members. Each member broadcasts their skin selection, and Rose injects friends' skins alongside yours (in the same patch, see [Injection](#injection)). Custom mods are matched by content hash (`party/discovery/custom_mods.py`): mod files never leave the PC, and a friend's mod is only used when you have your own copy.
 
 - **Protocol.** The relay refuses Rose versions older than 1.4.4 with HTTP 426, and clients require a protocol v2 acknowledgement before exchanging party state.
 - **Identity.** An invite token carries the room key, which grants access to join. Each installation also joins with a credential derived from its private `party_identity_keys.json`: while a member is connected, only the same installation can take over that summoner ID. The relay stores no bindings, so once a member leaves, any installation can use their ID again (a reinstall or another PC is never locked out).
@@ -237,17 +242,14 @@ The STUN and UDP modules in `party/network/` are left from an earlier peer-to-pe
 | --- | --- |
 | `main.py`, `main/` | Entry point, startup, single-instance lock, main loop, shutdown |
 | `config.py` | Constants and defaults |
-| `launcher/` | Startup sequences (update, hashes, skin sync, mod migration) and the auto-updater |
+| `launcher/` | Startup sequences (update, skin sync) and the auto-updater |
 | `lcu/` | League Client API: lockfile, connection, skin scraping, game mode, Swiftplay |
-| `threads/` | Phase, champion, lobby and countdown threads, and the injection trigger |
+| `threads/` | Phase, champion, lobby and countdown threads, the injection trigger, and the restore when a game is left |
 | `pengu/` | WebSocket and HTTP server for the plugins, message routing, skin name mapping |
-| `injection/core/` | Injection manager, injector, stage plan |
-| `injection/overlay/` | The LTF session: LTK Manager's library, switches, patcher, journal, error reports |
-| `injection/mods/` | Custom mod storage, manifests, `.fantome` packing, migration, LTK library sync |
-| `injection/baseskin/` | Rewrites a skin to run as the base skin (WAD, BIN and BNK editing) |
-| `injection/game/` | Game detection, hold and resume, reconnect |
-| `injection/loadingname/` | The skin's name on the loading screen |
-| `injection/tools/` | Bridge client, and where the built LTF binaries go |
+| `injection/core/` | Injection manager, injector, and the backend that builds the patch ahead, writes it at the threshold and restores the game's files |
+| `injection/wadalign/` | Builds a patch of the game's WADs from skins and mods (`build.py`, `mods.py`), keeps each package's placement (`plans.py`), writes the patch in place and takes it back out (`patch.py`) |
+| `injection/mods/` | Custom mod storage, manifests, `.fantome` packing |
+| `injection/game/` | Game process detection, and when a game is over |
 | `party/` | Party Mode: relay client, tokens, lobby matching, skin collection |
 | `ui/` | Headless chroma, random and historic state for the plugins |
 | `state/` | Shared state and the tray status |
@@ -255,7 +257,6 @@ The STUN and UDP modules in `party/network/` are left from an earlier peer-to-pe
 | `analytics/` | Installation ID and analytics pings |
 | `Pengu Loader/` | Loader runtime files and the `ROSE-*` plugins |
 | `relay-worker/` | Party relay (TypeScript, Cloudflare Workers) |
-| `native/ltf/` | Vendored LTF sources for the bridge |
 | `vendor/PenguLoader-1.1.6/` | Vendored Pengu Loader source |
 | `assets/` | Icons, fonts, form button art, the diagnostics collector |
 | `scripts/` | Build scripts and manual PowerShell checks |
