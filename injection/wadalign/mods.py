@@ -1455,7 +1455,8 @@ class ModPlacer:
             if edited == base:
                 continue
             log.info(f"[WADALIGN] {self.label}: GameData edited {wname} {ph:#018x}: "
-                     f"{report.properties} propert(y/ies), {report.links} link(s)")
+                     f"{report.properties} propert(y/ies), {report.links} link(s)"
+                     + (f", {report.objects} object(s) created or removed" if report.objects else ""))
             if active and mine is None:
                 self._set_map_bin(wad, ph, edited)
             else:

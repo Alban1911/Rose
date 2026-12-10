@@ -133,6 +133,87 @@ class ContainerTests(unittest.TestCase):
         self.assertIn("ReferenceMissingEntry", report.skipped[0])
 
 
+class ObjectTests(unittest.TestCase):
+    """objects: objects created (a clone, or of a class) with their set, and removed"""
+
+    COPY = "Maps/Chunks/ShopCopy"
+
+    def test_a_clone_copies_its_source_then_its_set_applies(self):
+        out, report = edit({"objects": {self.COPY: {"clone": SHOP, "set": {
+            "items": {"ref": "Maps/Chunks/WinterShop:items"}}}}},
+            read_entry=lambda h: winter_shop() if h == fnv1a("Maps/Chunks/WinterShop") else None)
+        self.assertEqual(report.skipped, [])
+        self.assertEqual(report.objects, 1)
+        objs, pb = objects(out)
+        copy = objs[fnv1a(self.COPY)]
+        self.assertEqual(copy.class_hash, fnv1a("Chunk"))
+        self.assertEqual(value(copy, "items"), value(winter_shop(), "items"))
+        self.assertEqual(value(objs[fnv1a(SHOP)], "items").data[2][0][1], item(1))  # the source is unchanged
+        self.assertEqual(pb.object_count, 3)
+
+    def test_the_entry_edits_of_the_same_edit_apply_to_a_created_object(self):
+        out, report = edit({"objects": {self.COPY: {"clone": SKIN}}, self.COPY: {"scale": 2.0}})
+        self.assertEqual(report.skipped, [])
+        objs, _ = objects(out)
+        self.assertEqual(value(objs[fnv1a(self.COPY)], "scale").data, struct.pack("<f", 2.0))
+        self.assertEqual(value(objs[fnv1a(SKIN)], "scale").data, struct.pack("<f", 1.0))
+
+    def test_an_object_of_a_class_the_bin_holds_is_built_empty(self):
+        out, report = edit({"objects": {"Maps/New": {"class": "Chunk"}, "Maps/Odd": {"class": "NoSuchClass"}}})
+        objs, _ = objects(out)
+        self.assertEqual((objs[fnv1a("Maps/New")].class_hash, objs[fnv1a("Maps/New")].fields), (fnv1a("Chunk"), []))
+        self.assertNotIn(fnv1a("Maps/Odd"), objs)
+        self.assertEqual(len(report.skipped), 1)
+        self.assertIn("UnknownClass", report.skipped[0])
+
+    def test_an_object_is_removed_after_the_entry_edits(self):
+        out, report = edit({"objects": {SHOP: {"remove": True}, "Maps/Gone": {"remove": True}}})
+        objs, pb = objects(out)
+        self.assertNotIn(fnv1a(SHOP), objs)
+        self.assertEqual(pb.object_count, 1)
+        self.assertEqual(report.objects, 1)
+        self.assertIn("RemovalUnmatched", report.skipped[0])
+
+    def test_what_cannot_be_created_is_reported_and_the_rest_applies(self):
+        out, report = edit({"objects": {
+            SKIN: {"clone": SHOP},  # exists
+            "Maps/A": {"clone": "Maps/Nothing"},  # no such source
+            "Maps/B": {"clone": "Maps/A"},  # created in the same edit: not a source yet
+            "Maps/C": {"clone": SHOP, "class": "Chunk"},  # two shapes at once
+            "Maps/D": {"clone": SHOP},
+        }})
+        reasons = " ".join(report.skipped)
+        for reason in ("ObjectExists", "SourceMissing", "ObjectBodyShape"):
+            self.assertIn(reason, reasons)
+        self.assertEqual(len(report.skipped), 4)
+        objs, _ = objects(out)
+        self.assertIn(fnv1a("Maps/D"), objs)
+        self.assertEqual(value(objs[fnv1a(SKIN)], "scale").data, struct.pack("<f", 1.0))
+
+    def test_a_clone_names_itself_where_its_source_named_itself(self):
+        from injection.wadalign.gamedata import _rewrite_own_path
+
+        source, name = "Maps/Things/Source", "Maps/Things/Copy"
+        def obj():
+            return BinObject(fnv1a(source), fnv1a("Thing"), [
+                Field(fnv1a("self"), Value(HASH, fnv1a(source).to_bytes(4, "little"))),
+                Field(fnv1a("path64"), Value(HASH, xxhash.xxh3_64_intdigest(source.lower().encode()).to_bytes(8, "little"))),
+                Field(fnv1a("path"), scalar(STRING, source.upper())),
+                Field(fnv1a("other"), scalar(STRING, "Maps/Things/Other")),
+            ])
+        copy = obj()
+        _rewrite_own_path(copy, source, fnv1a(source), name, fnv1a(name))
+        self.assertEqual(value(copy, "self").data, fnv1a(name).to_bytes(4, "little"))
+        self.assertEqual(value(copy, "path64").data, xxhash.xxh3_64_intdigest(name.lower().encode()).to_bytes(8, "little"))
+        self.assertEqual(value(copy, "path").data, name.encode())
+        self.assertEqual(value(copy, "other").data, b"Maps/Things/Other")
+        # A name spelled as a hash: only the object hash is known to name it
+        hashed = obj()
+        _rewrite_own_path(hashed, source, fnv1a(source), "0x12345678", 0x12345678)
+        self.assertEqual(value(hashed, "self").data, (0x12345678).to_bytes(4, "little"))
+        self.assertEqual(value(hashed, "path").data, source.upper().encode())
+
+
 class LinkTests(unittest.TestCase):
     def test_links_are_added_and_removed(self):
         out, report = edit({"links": ["DATA/New.bin"], "-links": ["data/linked.bin"]})

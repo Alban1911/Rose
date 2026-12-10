@@ -14,10 +14,13 @@ What is applied here, as LTK Manager applies it with no class schema:
   names, block descent into structs, set / + / - on lists and maps;
 - values coerced to the type the BIN holds, type pins, struct pins, and
   references to a value in the game's own copy of an object;
-- links (+links, -links: the BIN's dependency list).
+- links (+links, -links: the BIN's dependency list);
+- object edits (objects): an object cloned from one of the BIN or built of a
+  class the BIN holds, then its set applied as its entry edits; an object
+  removed after the entry edits.
 
-Object creation, cloning and removal (objects) and .ptch override files are
-not applied yet: each is reported, and the rest of the edit still applies.
+.ptch override files are not applied yet: each is reported, and the rest of
+the edit still applies.
 A property the BIN does not have is created only when a pin, a struct pin or
 a reference says its type (LTK Manager reads it from its schema).
 """
@@ -605,6 +608,7 @@ class Coercer:
 class Report:
     properties: int = 0
     links: int = 0
+    objects: int = 0  # created and removed
     skipped: List[str] = field(default_factory=list)
 
     def skip(self, where: str, why) -> None:
@@ -624,6 +628,7 @@ class Editor:
         self.pb = PropBin.parse(data)
         self.index = {self.pb.object_path(i): i for i in range(self.pb.object_count)}
         self.decoded: Dict[int, BinObject] = {}
+        self.dropped: set = set()  # the positions of the objects removed
         self.read_entry = read_entry
         self.report = report
         self.coercer = Coercer(self._read_ref)
@@ -653,15 +658,87 @@ class Editor:
         return self.decoded[h]
 
     def apply(self, body: dict, where: str) -> None:
+        # The objects it creates first (each with its set), then the entry
+        # edits, then the objects it removes
+        removals = self._create(body["objects"], where) if "objects" in body else []
         for key, value in body.items():
             if key in ("links", "+links"):
                 self._links(value, add=True, where=where)
             elif key == "-links":
                 self._links(value, add=False, where=where)
-            elif key in ("overrides", "objects"):
+            elif key == "overrides":
                 self.report.skip(f"{where} {key}", "not supported yet")
-            else:
+            elif key != "objects":
                 self.entry(key, value, where)
+        for name in removals:
+            self._remove_object(name, where)
+
+    # -- object edits
+
+    def _create(self, objects, where: str) -> List[str]:
+        """Creates the objects of an objects mapping, in its order: a clone of
+        an object the BIN held when the phase began, or an object of a class
+        (one the BIN holds: there is no schema to know the others), then runs
+        each one's set as the entry edits of its name. The names to remove
+        after the entry edits."""
+        if not isinstance(objects, dict):
+            self.report.skip(f"{where} objects", "ObjectBodyShape")
+            return []
+        held = set(self.index)
+        classes = set(self.pb.classes)
+        made: List[Tuple[str, object]] = []
+        removals: List[str] = []
+        for name, body in objects.items():
+            name = str(name)
+            label = f"{where} objects {name}"
+            if not isinstance(body, dict):
+                self.report.skip(label, "ObjectBodyShape")
+                continue
+            if set(body) == {"remove"} and body["remove"] is True:
+                removals.append(name)
+                continue
+            if set(body) - {"clone", "class", "set"} or ("clone" in body) == ("class" in body):
+                self.report.skip(label, "ObjectBodyShape")
+                continue
+            h = entry_hash(name)
+            if h in self.index:
+                self.report.skip(label, "ObjectExists")
+                continue
+            if "clone" in body:
+                source = str(body["clone"])
+                source_hash = entry_hash(source)
+                if source_hash not in held:
+                    self.report.skip(label, f"SourceMissing: {source}")
+                    continue
+                obj = clone(self._object(source_hash))
+                obj.path_hash = h
+                _rewrite_own_path(obj, source, source_hash, name, h)
+            else:
+                class_hash = entry_hash(str(body["class"]))
+                if class_hash not in classes:
+                    self.report.skip(label, f"UnknownClass: {body['class']}")
+                    continue
+                obj = BinObject(h, class_hash, [])
+            self.pb.classes.append(obj.class_hash)
+            self.pb.objects.append(encode_object(obj))
+            self.index[h] = len(self.pb.objects) - 1
+            self.decoded[h] = obj
+            self.report.objects += 1
+            made.append((name, body.get("set")))
+        for name, set_body in made:
+            if set_body:
+                self.entry(name, set_body, f"{where} objects")
+        return removals
+
+    def _remove_object(self, name: str, where: str) -> None:
+        h = entry_hash(name)
+        i = self.index.pop(h, None)
+        if i is None:
+            self.report.skip(f"{where} objects {name}", "RemovalUnmatched")
+            return
+        self.decoded.pop(h, None)
+        self.dropped.add(i)
+        self.report.objects += 1
 
     def _links(self, paths, add: bool, where: str) -> None:
         deps = self.pb.dependencies
@@ -817,7 +894,29 @@ class Editor:
     def to_bytes(self) -> bytes:
         for h, obj in self.decoded.items():
             self.pb.objects[self.index[h]] = encode_object(obj)
+        if self.dropped:
+            keep = [i for i in range(len(self.pb.objects)) if i not in self.dropped]
+            self.pb.classes = [self.pb.classes[i] for i in keep]
+            self.pb.objects = [self.pb.objects[i] for i in keep]
         return self.pb.to_bytes()
+
+
+def _rewrite_own_path(obj: BinObject, source: str, source_hash: int, name: str, h: int) -> None:
+    """A clone's top-level values that name its source name the clone
+    instead: a 4-byte hash of the source's object hash, and, where both names
+    are spelled as paths, an 8-byte hash of the XXH3 of the source's path and
+    a string of the source's path (any case)."""
+    as_paths = not _HASH8.match(source) and not _HASH8.match(name)
+    source_xxh3 = xxhash.xxh3_64_intdigest(source.lower().encode("utf-8"))
+    for f in obj.fields:
+        v = f.value
+        if v.kind == HASH and len(v.data) == 4 and int.from_bytes(v.data, "little") == source_hash:
+            f.value = Value(HASH, h.to_bytes(4, "little"))
+        elif (as_paths and v.kind == HASH and len(v.data) == 8
+              and int.from_bytes(v.data, "little") == source_xxh3):
+            f.value = Value(HASH, xxhash.xxh3_64_intdigest(name.lower().encode("utf-8")).to_bytes(8, "little"))
+        elif as_paths and v.kind == STRING and bytes(v.data).lower() == source.lower().encode("utf-8"):
+            f.value = Value(STRING, name.encode("utf-8"))
 
 
 def apply_edits(data: bytes, bodies: Iterable[Tuple[str, dict]],
@@ -835,6 +934,6 @@ def apply_edits(data: bytes, bodies: Iterable[Tuple[str, dict]],
             report.skip(where, "an edit is a mapping")
             continue
         editor.apply(body, where)
-    if not report.properties and not report.links:
+    if not report.properties and not report.links and not report.objects:
         return data, report
     return editor.to_bytes(), report
