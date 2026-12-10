@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Leállítva a hősválasztás miatt: {count} frissítés van hátra",
   "Patch notes": "Kiadási jegyzetek",
   "Loading patch notes...": "Kiadási jegyzetek betöltése...",
-  "Could not load the patch notes": "A kiadási jegyzeteket nem sikerült betölteni"
+  "Could not load the patch notes": "A kiadási jegyzeteket nem sikerült betölteni",
+  "Mod added with missing parts": "A mod hiányzó részekkel lett hozzáadva",
+  "Mods added, some with missing parts": "Modok hozzáadva, némelyik hiányzó részekkel",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Egy hiányzó részeket tartalmazó mod hibásan jelenhet meg a játékban, vagy egyáltalán nem működik."
 }

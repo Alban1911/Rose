@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Остановлено из-за выбора чемпионов: осталось обновить {count}",
   "Patch notes": "Список изменений",
   "Loading patch notes...": "Загрузка списка изменений...",
-  "Could not load the patch notes": "Не удалось загрузить список изменений"
+  "Could not load the patch notes": "Не удалось загрузить список изменений",
+  "Mod added with missing parts": "Мод добавлен с недостающими частями",
+  "Mods added, some with missing parts": "Моды добавлены, у некоторых не хватает частей",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Мод с недостающими частями может выглядеть в игре неправильно или вообще не работать."
 }

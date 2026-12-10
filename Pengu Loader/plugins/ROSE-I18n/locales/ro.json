@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Oprit pentru selecția campionilor: {count} rămase de reîmprospătat",
   "Patch notes": "Note de versiune",
   "Loading patch notes...": "Se încarcă notele de versiune...",
-  "Could not load the patch notes": "Notele de versiune nu au putut fi încărcate"
+  "Could not load the patch notes": "Notele de versiune nu au putut fi încărcate",
+  "Mod added with missing parts": "Mod adăugat cu părți lipsă",
+  "Mods added, some with missing parts": "Moduri adăugate, unele cu părți lipsă",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Un mod cu părți lipsă poate arăta greșit în joc sau poate să nu funcționeze deloc."
 }

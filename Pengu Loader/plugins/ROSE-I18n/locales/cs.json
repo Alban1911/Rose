@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Zastaveno kvůli výběru šampionů: zbývá aktualizovat {count}",
   "Patch notes": "Poznámky k verzi",
   "Loading patch notes...": "Načítání poznámek k verzi...",
-  "Could not load the patch notes": "Poznámky k verzi se nepodařilo načíst"
+  "Could not load the patch notes": "Poznámky k verzi se nepodařilo načíst",
+  "Mod added with missing parts": "Mod přidán s chybějícími částmi",
+  "Mods added, some with missing parts": "Mody přidány, některé s chybějícími částmi",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Mod s chybějícími částmi může ve hře vypadat špatně, nebo vůbec nefungovat."
 }

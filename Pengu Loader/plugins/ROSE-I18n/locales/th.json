@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "หยุดเพราะเข้าสู่การเลือกแชมเปี้ยน: เหลืออีก {count} ที่ต้องรีเฟรช",
   "Patch notes": "บันทึกแพตช์",
   "Loading patch notes...": "กำลังโหลดบันทึกแพตช์...",
-  "Could not load the patch notes": "ไม่สามารถโหลดบันทึกแพตช์"
+  "Could not load the patch notes": "ไม่สามารถโหลดบันทึกแพตช์",
+  "Mod added with missing parts": "เพิ่มม็อดแล้ว แต่มีบางส่วนขาดหายไป",
+  "Mods added, some with missing parts": "เพิ่มม็อดแล้ว บางม็อดมีส่วนที่ขาดหายไป",
+  "A mod with missing parts can look wrong in game, or not work at all.": "ม็อดที่มีส่วนขาดหายอาจแสดงผลผิดในเกม หรือไม่ทำงานเลย"
 }

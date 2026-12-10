@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Διακόπηκε για την επιλογή ηρώων: απομένουν {count} για ανανέωση",
   "Patch notes": "Σημειώσεις έκδοσης",
   "Loading patch notes...": "Φόρτωση σημειώσεων έκδοσης...",
-  "Could not load the patch notes": "Δεν ήταν δυνατή η φόρτωση των σημειώσεων έκδοσης"
+  "Could not load the patch notes": "Δεν ήταν δυνατή η φόρτωση των σημειώσεων έκδοσης",
+  "Mod added with missing parts": "Το mod προστέθηκε με τμήματα που λείπουν",
+  "Mods added, some with missing parts": "Τα mods προστέθηκαν, ορισμένα με τμήματα που λείπουν",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Ένα mod με τμήματα που λείπουν μπορεί να φαίνεται λάθος στο παιχνίδι ή να μη λειτουργεί καθόλου."
 }

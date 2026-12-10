@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Zatrzymano z powodu wyboru bohaterów: pozostało do odświeżenia: {count}",
   "Patch notes": "Informacje o wersji",
   "Loading patch notes...": "Wczytywanie informacji o wersji...",
-  "Could not load the patch notes": "Nie udało się wczytać informacji o wersji"
+  "Could not load the patch notes": "Nie udało się wczytać informacji o wersji",
+  "Mod added with missing parts": "Dodano mod z brakującymi elementami",
+  "Mods added, some with missing parts": "Dodano mody, niektóre z brakującymi elementami",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Mod z brakującymi elementami może w grze wyglądać źle albo wcale nie działać."
 }

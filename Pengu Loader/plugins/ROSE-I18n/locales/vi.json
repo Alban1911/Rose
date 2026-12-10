@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Đã dừng để chọn tướng: còn {count} mod cần làm mới",
   "Patch notes": "Ghi chú bản vá",
   "Loading patch notes...": "Đang tải ghi chú bản vá...",
-  "Could not load the patch notes": "Không thể tải ghi chú bản vá"
+  "Could not load the patch notes": "Không thể tải ghi chú bản vá",
+  "Mod added with missing parts": "Đã thêm mod nhưng thiếu một số phần",
+  "Mods added, some with missing parts": "Đã thêm mod, một số bị thiếu phần",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Mod bị thiếu phần có thể hiển thị sai trong trận, hoặc hoàn toàn không hoạt động."
 }

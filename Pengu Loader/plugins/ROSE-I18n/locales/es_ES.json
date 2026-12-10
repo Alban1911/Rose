@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Detenido por la selección de campeón: quedan {count} por actualizar",
   "Patch notes": "Notas de la versión",
   "Loading patch notes...": "Cargando las notas de la versión...",
-  "Could not load the patch notes": "No se han podido cargar las notas de la versión"
+  "Could not load the patch notes": "No se han podido cargar las notas de la versión",
+  "Mod added with missing parts": "Mod añadido con partes que faltan",
+  "Mods added, some with missing parts": "Mods añadidos, algunos con partes que faltan",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Un mod al que le faltan partes puede verse mal en la partida o no funcionar en absoluto."
 }

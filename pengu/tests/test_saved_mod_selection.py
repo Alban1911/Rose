@@ -310,6 +310,28 @@ class ModsToRefreshTests(SavedModCase):
         self.assertEqual(self.placed, [])
 
 
+class AddedModNotesTests(SavedModCase):
+    """What the card after adding a mod is told: every part left out counts,
+    so a mod that will miss parts is never shown as one that will work"""
+
+    def notes(self, result):
+        self.injector.backend = SimpleNamespace(place_now=lambda path, progress=None: result)
+        return self.handler._prepare_added_mod(self.skin)
+
+    def test_every_file_left_out_counts(self):
+        result = SimpleNamespace(placed=True, left_out=[
+            "x.fantome: left out 0x81e4e701edeccda1: it does not fit and nothing names it",
+            "x.fantome: left out ASSETS/Sounds/a.bnk (15,211 B): no slot holds it",
+        ])
+        self.assertEqual(self.notes(result), {"leftOut": 2})
+
+    def test_a_mod_placed_whole_has_no_note(self):
+        self.assertEqual(self.notes(SimpleNamespace(placed=True, left_out=[])), {})
+
+    def test_a_mod_nothing_of_which_places_is_unusable(self):
+        self.assertEqual(self.notes(SimpleNamespace(placed=False, left_out=["left out all"])), {"unusable": True})
+
+
 class MapModsPerMapTests(unittest.TestCase):
     """A map mod is for one map, picked when it is added, and one is selected per map"""
 

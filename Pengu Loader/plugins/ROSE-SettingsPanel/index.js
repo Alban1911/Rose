@@ -1868,6 +1868,21 @@
       font-size: 30px;
       font-weight: bold;
     }
+    /* A mod added with parts that cannot be applied */
+    .rose-mod-import-warning {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-sizing: border-box;
+      width: 36px;
+      height: 36px;
+      border: 3px solid #f0b232;
+      border-radius: 50%;
+      color: #f0b232;
+      font-size: 22px;
+      font-weight: bold;
+      line-height: 1;
+    }
     @keyframes roseModImportDraw {
       to { stroke-dashoffset: 0; }
     }
@@ -1906,6 +1921,9 @@
     }
     .rose-mod-import-messages .is-note {
       color: #f0e6d2;
+    }
+    .rose-mod-import-messages .is-warning {
+      color: #f0b232;
     }
   `;
   }
@@ -5762,16 +5780,23 @@
     const imported = Array.isArray(payload.imported) ? payload.imported : [];
     const errors = Array.isArray(payload.importErrors) ? payload.importErrors : [];
     const failed = errors.length > 0;
-    // An error the user has to read: no fade, a close button instead
-    if (failed) overlay.classList.add("has-errors");
+    // A mod added with parts Rose cannot apply may look wrong or not work at
+    // all in game: a warning, never the check of a mod that will work
+    const missing = imported.filter((item) => item?.notes && (item.notes.leftOut || item.notes.unusable));
+    // An error or a warning the user has to read: no fade, a close button instead
+    if (failed || missing.length) overlay.classList.add("has-errors");
     overlay.querySelector(".rose-mod-import-spinner").outerHTML = failed && !imported.length
       ? '<span class="rose-mod-import-error" aria-hidden="true">!</span>'
-      : '<svg class="rose-mod-import-check" viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"></circle><path d="M15 27l7 7 15-15"></path></svg>';
+      : missing.length
+        ? '<span class="rose-mod-import-warning" aria-hidden="true">!</span>'
+        : '<svg class="rose-mod-import-check" viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"></circle><path d="M15 27l7 7 15-15"></path></svg>';
     const title = failed && !imported.length
       ? t("Import failed")
-      : payload.partial
-        ? t("Some mods added")
-        : imported.length > 1 ? t("Mods added") : t("Mod added");
+      : missing.length
+        ? imported.length > 1 ? t("Mods added, some with missing parts") : t("Mod added with missing parts")
+        : payload.partial
+          ? t("Some mods added")
+          : imported.length > 1 ? t("Mods added") : t("Mod added");
     overlay.querySelector(".rose-mod-import-title").textContent = title;
 
     const card = overlay.querySelector(".rose-mod-import-card");
@@ -5779,6 +5804,9 @@
       ...errors.map((item) => ({ className: "is-error", text: importErrorText(item) })),
       ...imported.flatMap(importNoteTexts).map((text) => ({ className: "is-note", text })),
     ];
+    if (missing.length) {
+      lines.push({ className: "is-warning", text: t("A mod with missing parts can look wrong in game, or not work at all.") });
+    }
     if (lines.length) {
       overlay.classList.add("has-notes");
       const list = document.createElement("div");
@@ -5792,7 +5820,7 @@
       });
       card.appendChild(list);
     }
-    if (failed) {
+    if (failed || missing.length) {
       const close = document.createElement("button");
       close.type = "button";
       close.className = "rose-mod-import-close";

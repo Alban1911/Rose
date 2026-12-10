@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "تم الإيقاف لاختيار الأبطال: بقي {count} للتحديث",
   "Patch notes": "ملاحظات الإصدار",
   "Loading patch notes...": "جارٍ تحميل ملاحظات الإصدار...",
-  "Could not load the patch notes": "تعذّر تحميل ملاحظات الإصدار"
+  "Could not load the patch notes": "تعذّر تحميل ملاحظات الإصدار",
+  "Mod added with missing parts": "أُضيف المود مع أجزاء ناقصة",
+  "Mods added, some with missing parts": "أُضيفت المودات، وبعضها بأجزاء ناقصة",
+  "A mod with missing parts can look wrong in game, or not work at all.": "قد يظهر مود ناقص الأجزاء بشكل خاطئ في اللعبة، أو لا يعمل إطلاقًا."
 }

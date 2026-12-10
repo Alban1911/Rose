@@ -2631,8 +2631,9 @@ class MessageHandler:
                 return {}
             if not result.placed:
                 return {"unusable": True}
-            left_out = [line for line in result.left_out if "nothing names" not in line]
-            return {"leftOut": len(left_out)} if left_out else {}
+            # Every file left out counts: one nothing names (a map's scenery,
+            # read by its path) is missing in game as much as any other
+            return {"leftOut": len(result.left_out)} if result.left_out else {}
         except Exception as e:  # noqa: BLE001 - the game's build places it then
             log.debug(f"[SkinMonitor] Could not prepare the mod {path}: {e}")
             return {}

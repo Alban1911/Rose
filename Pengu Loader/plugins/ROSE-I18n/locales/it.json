@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Interrotto per la selezione dei campioni: {count} ancora da aggiornare",
   "Patch notes": "Note di rilascio",
   "Loading patch notes...": "Caricamento delle note di rilascio...",
-  "Could not load the patch notes": "Impossibile caricare le note di rilascio"
+  "Could not load the patch notes": "Impossibile caricare le note di rilascio",
+  "Mod added with missing parts": "Mod aggiunta con parti mancanti",
+  "Mods added, some with missing parts": "Mod aggiunte, alcune con parti mancanti",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Una mod con parti mancanti può apparire sbagliata in partita o non funzionare affatto."
 }

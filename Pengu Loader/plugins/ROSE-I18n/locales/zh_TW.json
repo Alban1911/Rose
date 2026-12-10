@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "因進入英雄選擇而停止：還有 {count} 個待重新整理",
   "Patch notes": "更新說明",
   "Loading patch notes...": "正在載入更新說明...",
-  "Could not load the patch notes": "無法載入更新說明"
+  "Could not load the patch notes": "無法載入更新說明",
+  "Mod added with missing parts": "已新增模組，但部分內容缺失",
+  "Mods added, some with missing parts": "已新增模組，其中部分缺少內容",
+  "A mod with missing parts can look wrong in game, or not work at all.": "缺少內容的模組在遊戲中可能顯示異常，甚至完全無法使用。"
 }

@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "チャンピオン選択のため停止しました: 残り {count} 個",
   "Patch notes": "パッチノート",
   "Loading patch notes...": "パッチノートを読み込み中...",
-  "Could not load the patch notes": "パッチノートを読み込めませんでした"
+  "Could not load the patch notes": "パッチノートを読み込めませんでした",
+  "Mod added with missing parts": "一部が欠けた状態でMODを追加しました",
+  "Mods added, some with missing parts": "MODを追加しました（一部は欠けた部分があります）",
+  "A mod with missing parts can look wrong in game, or not work at all.": "欠けた部分があるMODは、ゲーム内で正しく表示されないか、まったく動作しないことがあります。"
 }

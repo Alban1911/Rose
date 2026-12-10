@@ -227,5 +227,8 @@
   "Stopped for champion select: {count} left to refresh": "Şampiyon seçimi için durduruldu: yenilenecek {count} mod kaldı",
   "Patch notes": "Yama notları",
   "Loading patch notes...": "Yama notları yükleniyor...",
-  "Could not load the patch notes": "Yama notları yüklenemedi"
+  "Could not load the patch notes": "Yama notları yüklenemedi",
+  "Mod added with missing parts": "Mod eksik parçalarla eklendi",
+  "Mods added, some with missing parts": "Modlar eklendi, bazılarında eksik parçalar var",
+  "A mod with missing parts can look wrong in game, or not work at all.": "Eksik parçaları olan bir mod oyunda yanlış görünebilir ya da hiç çalışmayabilir."
 }
