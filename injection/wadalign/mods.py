@@ -1249,24 +1249,27 @@ class ModPlacer:
         wads.append(self.b.global_wad)
         return list(dict.fromkeys(os.path.abspath(w) for w in wads))
 
-    def _game_copies(self, files: List[ModFile], wads: List[str]) -> Dict[int, Tuple[str, int]]:
+    def _game_copies(self, files: List[ModFile], wads: List[str],
+                     mine: Set[Tuple[str, int]] = frozenset()) -> Dict[int, Tuple[str, int]]:
         """{path hash: (game WAD, path hash)} of the *files* byte-identical to
-        a file of *wads* at another path. A slot another package may write
-        (borrowable, or taken in this build) is no copy to point at. A big file
-        in sub-chunks (type 4) is read when they are all zstd frames (one
-        stored as is needs the WAD's sub-chunk table: not read)."""
+        a file of *wads* at another path: one this build took, or *mine* (the
+        files this package replaces), is no copy to point at. A borrowable one
+        is, once reserved (_reserve). A big file in sub-chunks (type 4) is read
+        when they are all zstd frames (one stored as is needs the WAD's
+        sub-chunk table: not read)."""
         by_size: Dict[int, List[ModFile]] = {}
         for f in files:
             by_size.setdefault(len(f.data), []).append(f)
         if not by_size:
             return {}
-        borrowable = {(self._wkey(r[3]), r[1]) for r in self.b.host_pool().slots}
         found: Dict[int, Tuple[str, int]] = {}
         for wad in wads:
             toc, _shared = self.b._slots(wad)
             wkey = self._wkey(wad)
+            is_global = wkey == self._wkey(self.b.global_wad)
             wanted = sorted(((ph, e) for ph, e in toc.items() if e["usz"] in by_size and e["type"] in (0, 3, 4)
-                             and (wkey, ph) not in borrowable and (wkey, ph) not in self.used_slots),
+                             and (wkey, ph) not in self.used_slots and (wkey, ph) not in mine
+                             and not (is_global and ph in self.used_pool)),
                             key=lambda r: r[1]["off"])
             if not wanted:
                 continue
@@ -1296,6 +1299,23 @@ class ModPlacer:
                         if f.data == data:
                             found[f.ph] = (wad, ph)
         return found
+
+    def _reserve(self, wad: str, ph: int) -> None:
+        """A game file this package points at instead of writing it: no other
+        package writes its slot in this build, nor in one reusing this
+        placement (it is among the slots the placement takes)."""
+        if self._wkey(wad) == self._wkey(self.b.global_wad):
+            self.used_pool.add(ph)
+        else:
+            self.used_slots.add((self._wkey(wad), ph))
+
+    def _lendable(self) -> Set[Tuple[str, int]]:
+        """(WAD, path hash) of every slot a package may borrow, their twins too."""
+        hosts = self._hosts()
+        out = {(self._wkey(r[3] or self.b.global_wad), r[1]) for r in hosts.slots}
+        for (_wkey, ph), twins in hosts.twins.items():
+            out.update((self._wkey(twin_wad), ph) for twin_wad, _slot in twins)
+        return out
 
     def _game_name(self, wad: str, ph: int) -> Optional[str]:
         """The path a BIN of *wad*, or of its language's base WAD, names the
@@ -1579,7 +1599,9 @@ class ModPlacer:
         # files they use under their own folder): the BINs naming it are pointed
         # at the game's own copy, and it takes no slot
         follow: Dict[int, int] = {}  # its path hash -> the game copy's
-        copies = self._game_copies(new, self._copy_wads(targets, champions))
+        copy_wads = self._copy_wads(targets, champions)
+        mine = {(self._wkey(wad), f.ph) for f, wad, _slot in located}
+        copies = self._game_copies(new, copy_wads, mine)
         for f in list(new):
             if f.ph not in copies:
                 continue
@@ -1589,6 +1611,7 @@ class ModPlacer:
                 if f.ph in mod_names:  # named by text: only the copy's own path would do
                     continue
                 name = f"#{game_ph:016x}.{_EXT_OF_MAGIC.get(f.data[:4], 'bin')}"
+            self._reserve(wad, game_ph)
             redirects[f.ph] = name
             follow[f.ph] = game_ph
             new.remove(f)
@@ -1635,6 +1658,11 @@ class ModPlacer:
         game_refs: Set[Tuple[str, int]] = set()  # (WAD, BIN path hash) of game BINs naming moved files
         to_host: List[Tuple[bytes, list]] = []  # (bytes, the files of them something names) no own slot holds
         written_at: Dict[Tuple[str, int], bytes] = {}  # (WAD, data offset) -> the bytes written there
+        # Replaced files whose bytes the game already has at another path (a
+        # font mod that puts the game's own Chinese font in place of others):
+        # what names them is pointed there, and nothing is written
+        replaced_copies = self._game_copies([g[0][0] for g in groups.values()], copy_wads, mine)
+        lendable = self._lendable()
         for group in groups.values():
             self.b.check()
             data = group[0][0].data
@@ -1681,11 +1709,25 @@ class ModPlacer:
             moved = [row for row in named if row[0]]
             if not moved:
                 continue
+            copy = replaced_copies.get(group[0][0].ph)
+            copy_name = self._game_name(*copy) if copy is not None else None
+            if copy_name is not None and (self._wkey(copy[0]), copy[1]) not in self.used_slots:
+                self._reserve(*copy)
+                for _name, (f, _wad, _slot), refs in moved:
+                    redirects[f.ph] = copy_name
+                    game_refs.update((ref_wad, bin_ph) for ref_wad, bin_ph, _s in refs)
+                log.info(f"[WADALIGN] {self.label}: {len(moved)} of its files are the game's {copy_name}: "
+                         "pointed there")
+                continue
             # The others: their bytes go once, into the smallest of their own slots
             # that holds them (aligning costs time in proportion to the slot's
-            # size), else into a borrowed slot; every other one is then pointed there
+            # size), else into a borrowed slot; every other one is then pointed
+            # there. A slot packages may borrow comes last: it may be the only
+            # one big enough for a file that has no slot of its own
             home = None
-            for name, (f, wad, slot), _refs in sorted(moved, key=lambda r: (r[1][2]["csz"], len(r[0]))):
+            for name, (f, wad, slot), _refs in sorted(
+                    moved, key=lambda r: ((self._wkey(r[1][1]), r[1][0].ph) in lendable,
+                                          r[1][2]["csz"], len(r[0]))):
                 if in_place(f, wad, slot):
                     home = (name, f.ph)
                     break

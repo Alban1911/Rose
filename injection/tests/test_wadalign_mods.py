@@ -117,6 +117,46 @@ class FontTests(ModCase):
             for s in w.slots:
                 self.assertTrue(holds_patch(s.data))
 
+    def boot_offsets(self, p):
+        from injection.wadalign.wad import wad_toc_file
+        wad = next(w for w in p.wads if Path(w.game).name == "Bootstrap.windows.wad.client")
+        _, toc = wad_toc_file(wad.game)
+        at = {e["off"]: ph for ph, e in toc.items()}
+        return {at[s.off] for s in wad.slots}
+
+    def test_a_font_the_game_has_at_another_path_is_pointed_at_and_not_written(self):
+        """A mod that puts one of the game's own fonts in place of others: no
+        bytes of it are written, the config names the game's copy, and no
+        other package writes that copy's slot"""
+        from injection.wadalign.build import _wkey
+
+        game_big = noise(9000, 3)  # the game's own Big.ttf
+        mod = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_SMALL: game_big}})
+        b = PatchBuilder(self.final, 11)
+        self.assertTrue(b.add(mod))
+        self.assertIn((_wkey(str(self.final / "Bootstrap.windows.wad.client")), path_hash(FONT_BIG)), b.used_slots)
+        other = mod_package(self.root / "other.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 9)}})
+        b.add(other)  # it may not write the copy the first one points at
+        p = b.patch()
+        self.assertNotIn(path_hash(FONT_SMALL), self.boot_offsets(p))
+        self.assertNotIn(path_hash(FONT_BIG), self.boot_offsets(p))
+        self.assertEqual(self.bin_strings(p, "Bootstrap.windows.wad.client", FONT_CONFIG), {FONT_BIG})
+
+    def test_a_slot_packages_may_borrow_is_the_last_home_for_a_replaced_file(self):
+        """It may be the only one big enough for another file with no slot of its own"""
+        from injection.wadalign.build import _wkey
+
+        font = ttf(2500, 5)  # both slots hold it; the small one is the one others may borrow
+        mod = mod_package(self.root / "font.fantome",
+                          {"Bootstrap.windows.wad.client": {FONT_SMALL: font, FONT_BIG: font}})
+        b = PatchBuilder(self.final, 11)
+        lendable = {(_wkey(str(self.final / "Bootstrap.windows.wad.client")), path_hash(FONT_SMALL))}
+        with patch.object(mods_module.ModPlacer, "_lendable", return_value=lendable):
+            self.assertTrue(b.add(mod))
+        p = b.patch()
+        self.assertEqual(self.slot_bytes(p, "Bootstrap.windows.wad.client", FONT_BIG)[:len(font)], font)
+        self.assertEqual(self.bin_strings(p, "Bootstrap.windows.wad.client", FONT_CONFIG), {FONT_BIG})
+
     def test_a_file_nothing_names_and_that_does_not_fit_is_left_out(self):
         lonely = "ASSETS/UX/Fonts/Lonely.ttf"
         make_wad(self.final / "Bootstrap.windows.wad.client", {
