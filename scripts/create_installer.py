@@ -63,30 +63,29 @@ def _standard_inno_directories() -> list[Path]:
     Every root is read from the environment instead of being spelled out, so
     the search follows Program Files to another drive or another Windows user.
     """
-    roots = []
-
-    for variable in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
-        value = os.environ.get(variable)
-        if value:
-            roots.append(Path(value))
+    roots = [
+        value
+        for variable in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")
+        if (value := os.environ.get(variable))
+    ]
 
     local_appdata = os.environ.get("LOCALAPPDATA")
     if local_appdata:
         # A per-user install lands in ...\Programs, an older one directly in ...
-        roots.append(Path(local_appdata) / "Programs")
-        roots.append(Path(local_appdata))
+        roots.extend((os.path.join(local_appdata, "Programs"), local_appdata))
 
     directories = []
+    scanned = set()
     for root in roots:
-        try:
-            entries = sorted(root.iterdir())
-        except OSError:  # missing or unreadable root, e.g. no ProgramW6432 on 32-bit
+        # ProgramFiles and ProgramW6432 often identify the same directory.
+        if root in scanned:
             continue
-        directories.extend(
-            entry
-            for entry in entries
-            if entry.is_dir() and _looks_like_inno(entry.name)
-        )
+        try:
+            matches = sorted(path for path in Path(root).iterdir() if _looks_like_inno(path.name))
+        except OSError:  # missing or unreadable root; retry if another variable names it
+            continue
+        scanned.add(root)
+        directories.extend(path for path in matches if path.is_dir())
     return directories
 
 
@@ -175,19 +174,10 @@ def find_iscc() -> str | None:
         if candidate.is_file():
             return str(candidate)
 
-    candidates = set()
-    for directory in _registered_inno_directories() + _standard_inno_directories():
-        candidates.add(directory / ISCC_NAME)
-
-    found = sorted(
-        (candidate for candidate in candidates if candidate.is_file()),
-        key=_version_key,
-        reverse=True,
-    )
-    if found:
-        return str(found[0])
-
-    return shutil.which("ISCC")
+    directories = _registered_inno_directories() + _standard_inno_directories()
+    candidates = {directory / ISCC_NAME for directory in directories}
+    found = max((path for path in candidates if path.is_file()), key=_version_key, default=None)
+    return str(found) if found is not None else shutil.which("ISCC")
 
 
 def create_installer():
