@@ -952,6 +952,22 @@ class SelectionTests(unittest.TestCase):
         manager, _ = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1001)
         self.assertEqual(manager._selection_packages(), [Path("skins/1/1001/1001.fantome")])
 
+    def test_a_custom_skin_goes_before_the_skin_it_is_put_on(self):
+        """As in the injection: the files both change are the custom skin's"""
+        from injection.mods.mod_source import RoseFile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom, font = Path(tmp) / "custom.fantome", Path(tmp) / "font.fantome"
+            custom.write_bytes(b"x")
+            font.write_bytes(b"x")
+            manager, shared = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1001)
+            shared.selected_custom_mod = {"source": RoseFile(custom, "custom")}
+            shared.selected_font_mod = {"source": RoseFile(font, "font")}
+            self.assertEqual(manager._selection_packages(),
+                             [custom, Path("skins/1/1001/1001.fantome"), font])
+            shared.last_hovered_skin_id = 1000  # the default skin: no carrier
+            self.assertEqual(manager._selection_packages(), [custom, font])
+
     def test_nothing_is_built_before_champ_select(self):
         manager, _ = self.manager(phase="Lobby", locked_champ_id=1, last_hovered_skin_id=1001)
         self.assertEqual(manager._selection_packages(), [])

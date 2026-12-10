@@ -935,6 +935,7 @@ class ModPlacer:
         self.defer = defer  # hosted files' bytes made at the end, in parallel
         self.used_pool = used_pool
         self.used_slots = used_slots
+        self.held_by_others: Set[Tuple[str, int]] = set()  # its files a package placed before it changes
         self.label = label
         self.chunks: List[Tuple[str, dict, bytes]] = []
         # Hosted files whose slot is chosen and whose bytes are made at the end,
@@ -997,6 +998,7 @@ class ModPlacer:
 
         key = (_wkey(wad), ph)
         if key in self.used_slots:
+            self.held_by_others.add(key)
             return False
         self.used_slots.add(key)
         return True
@@ -1942,6 +1944,13 @@ class ModPlacer:
                 replaced.add((self._wkey(wad), bin_ph))
         self.finish()
         if not self.chunks and not self.map_rebuilt:
+            from .build import _wkey
+
+            own = {(_wkey(wad), f.ph) for f, wad, _slot in located}
+            if own and not new and own <= self.held_by_others:
+                # The skin a custom skin is put on, when the custom skin has
+                # all its files: what it would show, the custom skin shows
+                raise ValueError("the packages placed before it change all of its files")
             raise ValueError("none of its files could be placed")
         log.info(f"[WADALIGN] Placed {self.label}: {len(self.chunks)} slot(s), {len(redirects)} file(s) moved")
 

@@ -49,11 +49,17 @@ def selected_mod_paths(state, map_id: Optional[int] = None) -> List[Path]:
     selected += list(getattr(state, "selected_other_mods", None) or [])
     paths = []
     for mod in selected:
-        source = mod.get("source") if isinstance(mod, dict) else None
-        path = getattr(source, "path", None)
-        if path is not None and Path(path).is_file() and Path(path) not in paths:
-            paths.append(Path(path))
+        path = _mod_file(mod)
+        if path is not None and path not in paths:
+            paths.append(path)
     return paths
+
+
+def _mod_file(mod) -> Optional[Path]:
+    """The file of a selected mod (its source's), when it is there."""
+    source = mod.get("source") if isinstance(mod, dict) else None
+    path = getattr(source, "path", None)
+    return Path(path) if path is not None and Path(path).is_file() else None
 
 
 class InjectionManager:
@@ -145,8 +151,14 @@ class InjectionManager:
             skin = self.injector._resolve_zip(f"skin_{skin_id}", champion_id=champion_id)
             if skin is not None:
                 paths.append(Path(skin))
-        paths += [p for p in selected_mod_paths(state) if p not in paths]
-        return paths + self._party_packages()
+        mods = [p for p in selected_mod_paths(state) if p not in paths]
+        custom = _mod_file(getattr(state, "selected_custom_mod", None))
+        if paths and custom in mods:
+            # The custom skin goes before the skin it is put on, as in the
+            # injection: the files both change are the custom skin's
+            mods.remove(custom)
+            paths.insert(0, custom)
+        return paths + mods + self._party_packages()
 
     def _party_packages(self) -> List[Path]:
         """Friends' skins in Party Mode, which the injection adds after our

@@ -124,6 +124,19 @@ class CustomModBaseSkinTests(CustomModInjectionCase):
         self.assertEqual(self.events, ["force 103000", "link carrier", "link Font"])
         self.injector._apply.assert_called_once()
 
+    def test_the_custom_mod_goes_before_its_carrier(self):
+        """The build places the first first: the files both change are the
+        custom mod's (as in the selection built ahead)"""
+        (self.root / "Mod").mkdir()
+        with patch("injection.mods.mod_source.link_or_extract", side_effect=self.link), \
+                patch("utils.core.mod_historic.write_historic_mod"), \
+                patch("utils.core.historic.write_historic_entry"), \
+                patch("utils.core.historic.write_historic_target"):
+            self.inject(self.custom_mod(self.root / "Mod"), base_skin_name="skin_103001")
+        names = self.injector._apply.call_args.args[0]
+        self.assertEqual(names[:2], ["Mod", "103001"])
+        self.assertEqual(names[2:], ["Font"])
+
     def test_a_missing_carrier_forces_nothing(self):
         self.injector._resolve_zip.return_value = None
         self.inject({"skin_id": 103001, "champion_id": 103},

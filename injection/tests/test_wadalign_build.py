@@ -154,6 +154,27 @@ class CustomSkinFilesTests(BuildCase):
         as_mod.assert_not_called()
 
 
+class CarrierSkinTests(BuildCase):
+    """A custom skin put on a skin the player does not own: the custom skin
+    goes first, so the files both change are the custom skin's."""
+
+    def test_the_custom_skin_s_own_skin0_is_the_one_written(self):
+        custom_bin = skin_bin(420)
+        custom = package(self.root / "custom.fantome", "Annie", {
+            SKIN0: custom_bin, "assets/custom/annie/glow.dds": b"DDS |" + noise(300, 8)})
+        builder = PatchBuilder(self.final, 11)
+        self.assertTrue(builder.add(custom))
+        with self.assertLogs("tracer", level="INFO") as logs:
+            self.assertFalse(builder.add(self.skin))  # the carrier: nothing of it left to write
+        self.assertIn("the packages placed before it change all of its files", "\n".join(logs.output))
+        self.assertEqual(builder.skins, ["custom.fantome"])
+
+    def test_a_carrier_alone_is_placed_as_before(self):
+        builder = PatchBuilder(self.final, 11)
+        self.assertTrue(builder.add(self.skin))
+        self.assertEqual(builder.skins, ["1001.fantome"])
+
+
 class GameFilesTests(BuildCase):
     def test_game_files_that_still_hold_a_patch_are_refused(self):
         p = build_patch([self.skin], self.final, 11)

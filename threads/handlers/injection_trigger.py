@@ -1335,8 +1335,14 @@ class InjectionTrigger:
                         log.error(f"[INJECT] Custom mod not available (deleted): {mod_path}")
                         return
                     injected_sources.append(custom_source)
-                    mod_folder_names.append(custom_folder)
-                    mod_names_list.append(custom_mod.get("mod_name") or "Custom Mod")
+                    # Before the carrier skin it is put on: the files both
+                    # change are the custom mod's (the build places the first
+                    # first). The selection built ahead has the same order
+                    # (InjectionManager._selection_packages)
+                    at = (mod_folder_names.index(carrier_mod_folder_name)
+                          if carrier_mod_folder_name in mod_folder_names else len(mod_folder_names))
+                    mod_folder_names.insert(at, custom_folder)
+                    mod_names_list.insert(at, custom_mod.get("mod_name") or "Custom Mod")
                     log.info(f"[INJECT] Custom skin mod ready: {custom_folder}")
                 except Exception as e:
                     log.error(f"[INJECT] Error re-extracting custom mod: {e}")
