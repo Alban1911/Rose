@@ -53,6 +53,10 @@ class Plan:
 # The placement rules' version: a change to how packages are placed gives every
 # package a new key, so no placement made by the older rules is used again
 RULES = 12
+# The skin rules' own version, for Rose's skin packages (named by their skin
+# or chroma ID): their placements alone are made again when it changes. 2:
+# Rose 1.6.2 placed some of them by the general mod rules (Viego, Jinx...)
+SKIN_RULES = 2
 
 
 _VERSIONS: Dict[str, Tuple[int, str]] = {}
@@ -89,6 +93,8 @@ def package_key(path: Path, map_id: Optional[int]) -> Optional[str]:
     except OSError:
         return None
     text = f"{st.st_size}|{st.st_mtime_ns}|{map_id}|rules{RULES}"
+    if Path(path).stem.isdigit():
+        text += f"|skin{SKIN_RULES}"
     return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:24]
 
 

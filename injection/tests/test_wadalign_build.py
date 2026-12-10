@@ -147,11 +147,44 @@ class CustomSkinFilesTests(BuildCase):
         as_mod.assert_called_once()
         self.assertIn("1 of its files are not a skin's", logs)
 
+    def test_rose_s_skins_with_interface_bins_and_voice_packs_keep_the_skin_rules(self):
+        """Viego's, Jinx's, Mordekaiser's... (Rose 1.6.2 sent them to the mod rules)"""
+        pkg = package(self.root / "234043.fantome", "Annie", {SKIN0: skin_bin()})
+        with zipfile.ZipFile(pkg, "a") as z:
+            for name, files in (("UI.wad.client", {"data/menu/skin_ui.bin": skin_bin(200)}),
+                                ("Annie.en_US.wad.client", {"assets/sounds/vo.wpk": b"r3d2\x01\x00\x00\x00" + noise(500, 9)})):
+                wad = self.root / name
+                make_wad(wad, {path_hash(p): make_frame(b, 3) for p, b in files.items()})
+                z.write(wad, f"WAD/{name}")
+        builder = PatchBuilder(self.final, 11)
+        with patch.object(PatchBuilder, "_place_mod") as as_mod:
+            self.assertTrue(builder.add(pkg))
+        as_mod.assert_not_called()
+
+    def test_a_skin_with_its_own_mesh_is_placed_as_a_mod(self):
+        as_mod, _logs = self.placement({SKIN0: skin_bin(), "assets/custom/annie/blade.scb": b"r3d2Mesh" + noise(400, 3)})
+        as_mod.assert_called_once()
+
     def test_an_editor_s_text_files_change_nothing(self):
         """JSON and text BINs the game never reads: the skin rules still place it"""
         as_mod, _logs = self.placement({SKIN0: skin_bin(), "editor/design.json": b'{\n  "entries": []}',
                                         "editor/skin0.py": b"#PROP_text\ntype: string = \"PROP\""})
         as_mod.assert_not_called()
+
+
+class SkinRulesKeyTests(BuildCase):
+    """A change to the skin rules makes Rose's skin packages' placements
+    again, and leaves the custom mods' (which a refresh would make again)."""
+
+    def test_only_packages_named_by_a_skin_id_change_key(self):
+        from injection.wadalign import plans
+
+        custom = package(self.root / "custom.fantome", "Annie", {SKIN0: skin_bin()})
+        before = plans.package_key(self.skin, 11), plans.package_key(custom, 11)
+        with patch.object(plans, "SKIN_RULES", plans.SKIN_RULES + 1):
+            after = plans.package_key(self.skin, 11), plans.package_key(custom, 11)
+        self.assertNotEqual(before[0], after[0])
+        self.assertEqual(before[1], after[1])
 
 
 class CarrierSkinTests(BuildCase):

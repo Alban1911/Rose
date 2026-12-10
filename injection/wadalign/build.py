@@ -744,6 +744,10 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# What a custom skin brings of its own: textures, static meshes, skeletons, animations
+_CUSTOM_SKIN_ASSETS = (b"DDS ", b"TEX\x00", b"r3d2Mesh", b"r3d2sklt", b"r3d2anmd", b"r3d2canm")
+
+
 def _wkey(path: str) -> str:
     """A game path as a key (Windows paths ignore case)."""
     return os.path.normcase(os.path.abspath(path))
@@ -1277,15 +1281,13 @@ class PatchBuilder:
         anim0_ph = path_hash(anim0_path)
         replacements: Dict[str, str] = {}
 
-        # Files these rules do not place (a custom skin's own textures, meshes,
-        # effects, BINs of shared WADs): the general mod rules host them and
-        # point the BINs at them, where these rules would leave them out. Text
-        # files (an editor's JSON, text BINs) the game never reads
-        own_kinds = (SKN_MAGIC, b"PROP", b"BKHD")
+        # A custom skin's own textures, meshes, skeletons and animations, which
+        # these rules do not place: the general mod rules host them and point
+        # the BINs at them, where these rules would leave them out. Rose's own
+        # skin packages have none (their other files, the interface's BINs and
+        # voice packs, these rules leave out on purpose)
         foreign = [ph for ph, (wname, dec) in mod_files.items()
-                   if ph != skin0_ph and dec[:1] not in b"{[#"
-                   and not (wname.lower().startswith(champion.lower() + ".") and dec[:4] in own_kinds)
-                   and dec[:4] != b"BKHD"]
+                   if wname.lower().startswith(champion.lower() + ".") and dec.startswith(_CUSTOM_SKIN_ASSETS)]
         if foreign:
             raise PackageError(f"{len(foreign)} of its files are not a skin's (its own textures, meshes or effects)")
 
