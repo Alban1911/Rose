@@ -52,7 +52,7 @@ class Plan:
 
 # The placement rules' version: a change to how packages are placed gives every
 # package a new key, so no placement made by the older rules is used again
-RULES = 11
+RULES = 12
 
 
 _VERSIONS: Dict[str, Tuple[int, str]] = {}
