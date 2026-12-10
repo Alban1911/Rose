@@ -331,12 +331,12 @@ class TrayManager:
             pystray.MenuItem(f"Rose v{APP_VERSION}", None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Open Mods Folder", self._on_open_mods),
+            pystray.MenuItem("Open Logs folder", self._on_open_logs),
             pystray.MenuItem(
                 lambda item: "Diagnosing Rose startup..." if self._diagnostics_lock.locked() else "Diagnose Rose startup",
                 self._on_diagnose_startup,
                 enabled=lambda item: not self._diagnostics_lock.locked(),
             ),
-            pystray.MenuItem("Open Logs folder", self._on_open_logs),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Restart", self._on_restart),
             pystray.MenuItem("Quit", self._on_quit),

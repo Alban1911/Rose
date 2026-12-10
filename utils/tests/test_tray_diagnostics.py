@@ -54,6 +54,12 @@ class TrayDiagnosticsTests(unittest.TestCase):
         self.assertEqual(item.text, "Diagnose Rose startup")
         self.assertTrue(item.enabled)
 
+    def test_the_folders_are_next_to_each_other(self):
+        texts = [item.text for item in self.tray._create_menu().items if item.text]
+        opens = [i for i, text in enumerate(texts) if text.startswith("Open ")]
+        self.assertEqual(len(opens), 2)
+        self.assertEqual(opens[1], opens[0] + 1)
+
     def test_worker_failure_releases_lock_and_notifies(self):
         self.tray._diagnostics_lock.acquire()
         with patch.object(tray_manager, "run_startup_diagnostics", side_effect=OSError("cannot write")):
