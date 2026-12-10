@@ -1949,6 +1949,19 @@
     }
   }
 
+  // The button an item holds itself, not one of an item nested in it: a
+  // carousel item can hold the thumbnail wrapper that has the button, and
+  // taking that one for its own removed it at each scan, the wrapper made it
+  // again, and the page changed ~150 times a second (issue #617)
+  function ownButton(item) {
+    return Array.from(item.children || []).find((child) => child.classList.contains(BUTTON_CLASS)) || null;
+  }
+
+  // An item whose button something else keeps removing is not given one
+  // again before this long: a scan follows every change of the page
+  const BUTTON_RECREATE_MS = 400;
+  const buttonCreatedAt = new WeakMap();
+
   function ensureFakeButton(skinItem) {
     if (!skinItem) {
       return;
@@ -1970,7 +1983,7 @@
     ) {
       // Before lock, only keep the current skin's button. The carousel can
       // expose the selected skin before Python broadcasts the lock state.
-      const existingButton = skinItem.querySelector(BUTTON_SELECTOR);
+      const existingButton = ownButton(skinItem);
       if (existingButton) {
         existingButton.remove();
       }
@@ -1980,7 +1993,7 @@
     // Skip HOL skins - they are handled by ROSE-FormsWheel
     if (currentSkinId && HOL_SKIN_IDS.has(currentSkinId)) {
       // Remove existing button if it exists (shouldn't be there, but clean up just in case)
-      const existingButton = skinItem.querySelector(BUTTON_SELECTOR);
+      const existingButton = ownButton(skinItem);
       if (existingButton) {
         existingButton.remove();
       }
@@ -2015,7 +2028,7 @@
     }
 
     // Check if button already exists
-    let existingButton = skinItem.querySelector(BUTTON_SELECTOR);
+    let existingButton = ownButton(skinItem);
 
     // Debug logging for troubleshooting - only log when state changes
     if (isCurrent) {
@@ -2063,6 +2076,11 @@
     // Create and inject the fake button
     try {
       if (!existingButton) {
+        const createdAt = buttonCreatedAt.get(skinItem);
+        if (createdAt !== undefined && Date.now() - createdAt < BUTTON_RECREATE_MS) {
+          return;  // removed right after it was made: the next scan makes it again
+        }
+        buttonCreatedAt.set(skinItem, Date.now());
         const fakeButton = createFakeButton();
 
         // For Swiftplay mode (thumbnail-wrapper with active-skin), place button directly on thumbnail-wrapper
