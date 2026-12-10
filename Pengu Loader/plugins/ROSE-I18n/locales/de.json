@@ -230,5 +230,6 @@
   "Could not load the patch notes": "Die Patchnotizen konnten nicht geladen werden",
   "Mod added with missing parts": "Mod mit fehlenden Teilen hinzugefügt",
   "Mods added, some with missing parts": "Mods hinzugefügt, einige mit fehlenden Teilen",
-  "A mod with missing parts can look wrong in game, or not work at all.": "Ein Mod mit fehlenden Teilen kann im Spiel falsch aussehen oder gar nicht funktionieren."
+  "You can still use it, but it may not look complete in game.": "Du kannst ihn trotzdem verwenden, im Spiel wirkt er aber vielleicht nicht vollständig.",
+  "You can still use them, but they may not look complete in game.": "Du kannst sie trotzdem verwenden, im Spiel wirken sie aber vielleicht nicht vollständig."
 }

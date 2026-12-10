@@ -230,5 +230,6 @@
   "Could not load the patch notes": "無法載入更新說明",
   "Mod added with missing parts": "已新增模組，但部分內容缺失",
   "Mods added, some with missing parts": "已新增模組，其中部分缺少內容",
-  "A mod with missing parts can look wrong in game, or not work at all.": "缺少內容的模組在遊戲中可能顯示異常，甚至完全無法使用。"
+  "You can still use it, but it may not look complete in game.": "你仍可以使用它，但在遊戲中可能顯示不完整。",
+  "You can still use them, but they may not look complete in game.": "你仍可以使用它們，但在遊戲中可能顯示不完整。"
 }

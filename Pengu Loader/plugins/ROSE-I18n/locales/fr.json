@@ -230,5 +230,6 @@
   "Could not load the patch notes": "Impossible de charger les notes de version",
   "Mod added with missing parts": "Mod ajouté avec des éléments manquants",
   "Mods added, some with missing parts": "Mods ajoutés, certains avec des éléments manquants",
-  "A mod with missing parts can look wrong in game, or not work at all.": "Un mod avec des éléments manquants peut mal s'afficher en jeu, voire ne pas fonctionner du tout."
+  "You can still use it, but it may not look complete in game.": "Vous pouvez quand même l'utiliser, mais il risque de ne pas être complet en jeu.",
+  "You can still use them, but they may not look complete in game.": "Vous pouvez quand même les utiliser, mais ils risquent de ne pas être complets en jeu."
 }

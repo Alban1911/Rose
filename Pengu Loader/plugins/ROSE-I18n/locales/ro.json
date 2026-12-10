@@ -230,5 +230,6 @@
   "Could not load the patch notes": "Notele de versiune nu au putut fi încărcate",
   "Mod added with missing parts": "Mod adăugat cu părți lipsă",
   "Mods added, some with missing parts": "Moduri adăugate, unele cu părți lipsă",
-  "A mod with missing parts can look wrong in game, or not work at all.": "Un mod cu părți lipsă poate arăta greșit în joc sau poate să nu funcționeze deloc."
+  "You can still use it, but it may not look complete in game.": "Îl poți folosi în continuare, dar s-ar putea să nu arate complet în joc.",
+  "You can still use them, but they may not look complete in game.": "Le poți folosi în continuare, dar s-ar putea să nu arate complet în joc."
 }

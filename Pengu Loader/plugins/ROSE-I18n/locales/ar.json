@@ -230,5 +230,6 @@
   "Could not load the patch notes": "تعذّر تحميل ملاحظات الإصدار",
   "Mod added with missing parts": "أُضيف المود مع أجزاء ناقصة",
   "Mods added, some with missing parts": "أُضيفت المودات، وبعضها بأجزاء ناقصة",
-  "A mod with missing parts can look wrong in game, or not work at all.": "قد يظهر مود ناقص الأجزاء بشكل خاطئ في اللعبة، أو لا يعمل إطلاقًا."
+  "You can still use it, but it may not look complete in game.": "لا يزال بإمكانك استخدامه، لكنه قد لا يظهر كاملًا في اللعبة.",
+  "You can still use them, but they may not look complete in game.": "لا يزال بإمكانك استخدامها، لكنها قد لا تظهر كاملة في اللعبة."
 }

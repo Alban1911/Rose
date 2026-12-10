@@ -230,5 +230,6 @@
   "Could not load the patch notes": "Yama notları yüklenemedi",
   "Mod added with missing parts": "Mod eksik parçalarla eklendi",
   "Mods added, some with missing parts": "Modlar eklendi, bazılarında eksik parçalar var",
-  "A mod with missing parts can look wrong in game, or not work at all.": "Eksik parçaları olan bir mod oyunda yanlış görünebilir ya da hiç çalışmayabilir."
+  "You can still use it, but it may not look complete in game.": "Yine de kullanabilirsin, ama oyunda eksik görünebilir.",
+  "You can still use them, but they may not look complete in game.": "Yine de kullanabilirsin, ama oyunda eksik görünebilirler."
 }

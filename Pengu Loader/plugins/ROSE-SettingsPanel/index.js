@@ -1793,12 +1793,16 @@
     #rose-mods-refresh-loading.is-done {
       animation: roseModImportFadeOut 0.25s ease 1.25s forwards;
     }
-    /* A failed import, or a note to read, does not fade: it stays until closed or its time is up */
+    /* A failed import does not fade: it stays until closed */
     #rose-mod-import-loading.is-done.has-errors,
-    #rose-mod-import-loading.is-done.has-notes,
-    #rose-mods-refresh-loading.is-done.has-errors,
-    #rose-mods-refresh-loading.is-done.has-notes {
+    #rose-mods-refresh-loading.is-done.has-errors {
       animation: none;
+    }
+    /* A note to read (a mod added with parts missing): it fades the same way,
+       later (MOD_IMPORT_NOTES_MS) */
+    #rose-mod-import-loading.is-done.has-notes:not(.has-errors),
+    #rose-mods-refresh-loading.is-done.has-notes:not(.has-errors) {
+      animation: roseModImportFadeOut 0.4s ease 4.6s forwards;
     }
     /* The refresh of several mods: how far it is, and a way out */
     .rose-mods-refresh-count {
@@ -1868,20 +1872,10 @@
       font-size: 30px;
       font-weight: bold;
     }
-    /* A mod added with parts that cannot be applied */
-    .rose-mod-import-warning {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-sizing: border-box;
-      width: 36px;
-      height: 36px;
-      border: 3px solid #f0b232;
-      border-radius: 50%;
-      color: #f0b232;
-      font-size: 22px;
-      font-weight: bold;
-      line-height: 1;
+    /* A mod added with parts that cannot be applied: the check's circle,
+       drawn the same way, with an exclamation mark, in amber */
+    .rose-mod-import-check.is-warning {
+      stroke: #f0b232;
     }
     @keyframes roseModImportDraw {
       to { stroke-dashoffset: 0; }
@@ -1923,7 +1917,7 @@
       color: #f0e6d2;
     }
     .rose-mod-import-messages .is-warning {
-      color: #f0b232;
+      color: #a09b8c;
     }
   `;
   }
@@ -4541,7 +4535,7 @@
     }
     // Done: a click anywhere closes it now, rather than going to the client behind
     overlay.addEventListener("click", hideModsRefreshLoading);
-    modsRefreshTimer = setTimeout(hideModsRefreshLoading, lines.length ? MOD_IMPORT_DONE_MS * 2 : MOD_IMPORT_DONE_MS);
+    modsRefreshTimer = setTimeout(hideModsRefreshLoading, lines.length ? MOD_IMPORT_NOTES_MS : MOD_IMPORT_DONE_MS);
   }
 
   function hideModsRefreshLoading() {
@@ -5730,6 +5724,8 @@
   const MOD_IMPORT_MIN_LOADING_MS = 700;
   // Matches the is-done fade out (1.25s delay + 0.25s)
   const MOD_IMPORT_DONE_MS = 1500;
+  // With a note to read: matches its later fade (4.6s delay + 0.4s)
+  const MOD_IMPORT_NOTES_MS = 5000;
   let modImportShownAt = 0;
   let modImportTimer = null;
 
@@ -5781,14 +5777,15 @@
     const errors = Array.isArray(payload.importErrors) ? payload.importErrors : [];
     const failed = errors.length > 0;
     // A mod added with parts Rose cannot apply may look wrong or not work at
-    // all in game: a warning, never the check of a mod that will work
+    // all in game: an amber mark, never the check of a mod that will work
+    // whole. It can still be used: the card goes like a mod added whole, later
     const missing = imported.filter((item) => item?.notes && (item.notes.leftOut || item.notes.unusable));
-    // An error or a warning the user has to read: no fade, a close button instead
-    if (failed || missing.length) overlay.classList.add("has-errors");
+    // An error the user has to read: no fade, a close button instead
+    if (failed) overlay.classList.add("has-errors");
     overlay.querySelector(".rose-mod-import-spinner").outerHTML = failed && !imported.length
       ? '<span class="rose-mod-import-error" aria-hidden="true">!</span>'
       : missing.length
-        ? '<span class="rose-mod-import-warning" aria-hidden="true">!</span>'
+        ? '<svg class="rose-mod-import-check is-warning" viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"></circle><path d="M26 14v15"></path><path d="M26 37v1"></path></svg>'
         : '<svg class="rose-mod-import-check" viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"></circle><path d="M15 27l7 7 15-15"></path></svg>';
     const title = failed && !imported.length
       ? t("Import failed")
@@ -5805,7 +5802,9 @@
       ...imported.flatMap(importNoteTexts).map((text) => ({ className: "is-note", text })),
     ];
     if (missing.length) {
-      lines.push({ className: "is-warning", text: t("A mod with missing parts can look wrong in game, or not work at all.") });
+      lines.push({ className: "is-warning", text: missing.length > 1
+        ? t("You can still use them, but they may not look complete in game.")
+        : t("You can still use it, but it may not look complete in game.") });
     }
     if (lines.length) {
       overlay.classList.add("has-notes");
@@ -5820,7 +5819,7 @@
       });
       card.appendChild(list);
     }
-    if (failed || missing.length) {
+    if (failed) {
       const close = document.createElement("button");
       close.type = "button";
       close.className = "rose-mod-import-close";
@@ -5832,7 +5831,7 @@
     }
     // Done: a click anywhere closes it now, rather than going to the client behind
     overlay.addEventListener("click", hideModImportLoading);
-    modImportTimer = setTimeout(hideModImportLoading, lines.length ? MOD_IMPORT_DONE_MS * 2 : MOD_IMPORT_DONE_MS);
+    modImportTimer = setTimeout(hideModImportLoading, lines.length ? MOD_IMPORT_NOTES_MS : MOD_IMPORT_DONE_MS);
   }
 
   // What Rose found while preparing an added mod: parts it cannot apply, and

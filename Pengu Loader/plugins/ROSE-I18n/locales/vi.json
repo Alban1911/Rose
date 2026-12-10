@@ -230,5 +230,6 @@
   "Could not load the patch notes": "Không thể tải ghi chú bản vá",
   "Mod added with missing parts": "Đã thêm mod nhưng thiếu một số phần",
   "Mods added, some with missing parts": "Đã thêm mod, một số bị thiếu phần",
-  "A mod with missing parts can look wrong in game, or not work at all.": "Mod bị thiếu phần có thể hiển thị sai trong trận, hoặc hoàn toàn không hoạt động."
+  "You can still use it, but it may not look complete in game.": "Bạn vẫn có thể dùng nó, nhưng trong trận có thể không hiển thị đầy đủ.",
+  "You can still use them, but they may not look complete in game.": "Bạn vẫn có thể dùng chúng, nhưng trong trận có thể không hiển thị đầy đủ."
 }

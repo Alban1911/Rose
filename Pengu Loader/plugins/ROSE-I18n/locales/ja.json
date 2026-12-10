@@ -230,5 +230,6 @@
   "Could not load the patch notes": "パッチノートを読み込めませんでした",
   "Mod added with missing parts": "一部が欠けた状態でMODを追加しました",
   "Mods added, some with missing parts": "MODを追加しました（一部は欠けた部分があります）",
-  "A mod with missing parts can look wrong in game, or not work at all.": "欠けた部分があるMODは、ゲーム内で正しく表示されないか、まったく動作しないことがあります。"
+  "You can still use it, but it may not look complete in game.": "引き続き使用できますが、ゲーム内では完全に表示されない場合があります。",
+  "You can still use them, but they may not look complete in game.": "引き続き使用できますが、ゲーム内では完全に表示されない場合があります。"
 }
