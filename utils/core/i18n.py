@@ -9,6 +9,7 @@ chosen language's texts to the plugins at /i18n.
 """
 
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -102,20 +103,27 @@ def locales_dir() -> Path:
     return Path(PENGU_DIR) / "plugins" / "ROSE-I18n" / "locales"
 
 
+@lru_cache(maxsize=32)
+def _read_strings(path: Path, mtime_ns: int, ctime_ns: int, size: int, inode: int) -> Dict[str, str]:
+    strings = json.loads(path.read_text(encoding="utf-8"))
+    return {k: v for k, v in strings.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+
 def load_strings(language: str, directory: Optional[Path] = None) -> Dict[str, str]:
     """English text -> translation for a language ({} for English or a missing file)."""
     if language == ENGLISH:
         return {}
     path = (directory or locales_dir()) / f"{language}.json"
     try:
-        strings = json.loads(path.read_text(encoding="utf-8"))
+        stat = path.stat()
+        strings = _read_strings(path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
     except FileNotFoundError:
         log.warning(f"[I18N] No texts for {language} ({path})")
         return {}
     except (OSError, ValueError) as e:
         log.warning(f"[I18N] Could not read {path}: {e}")
         return {}
-    return {k: v for k, v in strings.items() if isinstance(k, str) and isinstance(v, str) and v}
+    return dict(strings)
 
 
 def current_language(shared_state=None) -> str:

@@ -57,10 +57,11 @@
 
   function apply(next, announce) {
     if (!next || typeof next !== "object" || typeof next.strings !== "object") return;
+    const stringsChanged = JSON.stringify(next.strings) !== JSON.stringify(state.strings);
     const changed =
       next.language !== state.language ||
       (next.setting || "auto") !== state.setting ||
-      JSON.stringify(next.strings) !== JSON.stringify(state.strings);
+      stringsChanged;
     state = {
       language: next.language || "en",
       setting: next.setting || "auto",
@@ -68,7 +69,7 @@
       languages: next.languages || state.languages,
       strings: next.strings || {},
     };
-    compileTemplates();
+    if (stringsChanged) compileTemplates();
     if (changed && announce) {
       window.dispatchEvent(new CustomEvent(EVENT_CHANGED, { detail: { language: state.language } }));
     }
