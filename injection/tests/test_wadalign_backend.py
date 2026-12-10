@@ -345,35 +345,129 @@ class PrepareTests(BackendCase):
         self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1002"]))
         self.assertEqual(builder.call_count, 2)
 
-    def test_the_champions_mods_alone_are_ready_before_the_selection_is_built(self):
-        """Whatever is selected next to the skin in the last seconds, the skin is ready"""
-        self.second_mod()
-        alone, whole = placed(), placed(("1001", "1002"))
+    def first_meeting(self, fits, patches, placing_anew=None):
+        """Builders for a skin (1001) that has no placement kept around the
+        other selected mods, in the order a build ahead makes them: the
+        attempt from kept placements, which comes short; the skin alone; the
+        skin and the mods in *fits* beside it; the whole selection anew
+        (*placing_anew*(builder) is called as it places the skin).
+        *patches*: the skin's alone, the skin's and what fits, the whole selection's."""
         made = []
 
         def make(final_dir, map_id, **kwargs):
-            b = MagicMock()
+            b = MagicMock(cancelled=kwargs.get("cancelled"))
             b.is_champion_package.side_effect = lambda p: Path(p).name == "1001"
-            # The selection's builder is made first, then the skin's alone
-            b.add.return_value = True
-            b.patch.return_value = (whole if not made else alone).patch.return_value
-            b.add_base.return_value = [True]
+            b.add_base.side_effect = lambda packages: [True] * len(packages)
+            # The first builder only reads kept placements back
+            b.add.side_effect = lambda package, anew=bool(made), last=len(made) == 3: (
+                placing_anew(b) if last and placing_anew else None, anew)[1]
+            b.add_kept.side_effect = lambda p: Path(p).name in ("1001", *fits)
+            b.patch.return_value = patches[min(len(made), 3) - 1].patch.return_value if made else None
             made.append(b)
             return b
 
-        with patch.object(backend_module, "PatchBuilder", side_effect=make), \
-                patch.object(backend_module, "planned_for", return_value=True), \
-                patch("injection.wadalign.plans.shared_plans"), \
-                patch.object(backend_module, "shared_game_index"):
+        return made, [patch.object(backend_module, "PatchBuilder", side_effect=make),
+                      patch.object(backend_module, "planned_for", return_value=True),
+                      patch("injection.wadalign.plans.shared_plans"),
+                      patch.object(backend_module, "shared_game_index")]
+
+    def test_the_skin_is_ready_before_a_selection_of_seconds_is_built(self):
+        """Whatever is selected next to the skin in the last seconds, the skin is ready"""
+        self.second_mod()
+        skin, floor, whole = placed(), placed(), placed(("1001", "1002"))
+        made, patches = self.first_meeting((), (skin, floor, whole))
+        with patches[0], patches[1], patches[2], patches[3]:
             self.backend._prepare_now([self.mods / "1001", self.mods / "1002"])
-            self.assertEqual([p.patch for p in self.backend._ready_parts], [alone.patch.return_value])
+            self.assertEqual(len(made), 4)
+            self.assertEqual([p.patch for p in self.backend._ready_parts], [skin.patch.return_value])
+            self.assertIs(self.backend._prepared.patch, whole.patch.return_value)
             # The font is deselected at the last moment, another selected: only the skin is ready
             with zipfile.ZipFile(self.mods / "1003", "w") as z:
                 z.writestr("WAD/UI.wad.client", b"RW3")
             self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1003"]))
         written = self.backend.store.apply.call_args.args[0]
-        self.assertIs(written, alone.patch.return_value)
+        self.assertIs(written, skin.patch.return_value)
         self.assertEqual(written.skins, ["1001"])
+
+    def beside_the_skin(self):
+        """1003 fits beside the skin, 1002 does not: built ahead, the whole selection still is not"""
+        self.second_mod()
+        with zipfile.ZipFile(self.mods / "1003", "w") as z:
+            z.writestr("WAD/UI.wad.client", b"RW3")
+        skin, floor, whole = placed(), placed(), placed(("1001", "1002", "1003"))
+        made, patches = self.first_meeting(("1003",), (skin, floor, whole))
+        with patches[0], patches[1], patches[2], patches[3]:
+            self.backend._prepare_now([self.mods / "1001", self.mods / "1002", self.mods / "1003"])
+        self.backend._prepared = None
+        return skin, floor
+
+    def test_the_mods_that_fit_beside_the_skin_are_ready_with_it(self):
+        _skin, floor = self.beside_the_skin()
+        builder = self.builder(placed())
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1002", "1003"]))
+        builder.assert_not_called()
+        written = self.backend.store.apply.call_args.args[0]
+        self.assertIs(written, floor.patch.return_value)
+        self.assertEqual(written.skins, ["1001", "1003"])
+
+    def test_one_of_them_deselected_at_the_last_moment_leaves_the_skin_ready(self):
+        skin, _floor = self.beside_the_skin()
+        builder = self.builder(placed())
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1002"]))  # 1003 is not wanted any more
+        builder.assert_not_called()
+        written = self.backend.store.apply.call_args.args[0]
+        self.assertIs(written, skin.patch.return_value)
+        self.assertEqual(written.skins, ["1001"])
+
+    def test_with_nothing_ready_the_threshold_writes_what_the_kept_placements_give(self):
+        """A build of seconds would end after the game started"""
+        self.second_mod()
+        made = []
+
+        def make(final_dir, map_id, **kwargs):
+            b = MagicMock(skins=["1001"])
+            b.is_champion_package.side_effect = lambda p: Path(p).name == "1001"
+            b.add_base.side_effect = lambda packages: [True] * len(packages)
+            b.add.return_value = False  # the skin has no placement kept around 1002
+            b.add_kept.side_effect = lambda p: Path(p).name == "1001"
+            b.patch.return_value = placed().patch.return_value
+            made.append(b)
+            return b
+
+        with patch.object(backend_module, "PatchBuilder", side_effect=make):
+            self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1002"]))
+        self.assertEqual(len(made), 2)  # read back twice, never built anew
+        made[1].add.assert_not_called()
+        written = self.backend.store.apply.call_args.args[0]
+        self.assertIs(written, made[1].patch.return_value)
+        self.assertEqual(written.skins, ["1001"])
+
+    def test_a_ready_part_with_the_skin_goes_before_a_bigger_one_without(self):
+        self.second_mod()
+        with zipfile.ZipFile(self.mods / "1003", "w") as z:
+            z.writestr("WAD/UI.wad.client", b"RW3")
+        packages = [self.mods / "1001", self.mods / "1002", self.mods / "1003"]
+        key = backend_module._packages_key(packages, 11)
+        skin, others = placed(), placed(("1002", "1003"))
+        self.backend._ready_parts = [
+            backend_module._Prepared(key, others.patch.return_value, [1, 2], 0),
+            backend_module._Prepared((key[0], key[1], "floor"), skin.patch.return_value, [0], 1),
+        ]
+        builder = self.builder(placed())
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1002", "1003"]))
+        self.assertEqual(builder.call_count, 0)
+        written = self.backend.store.apply.call_args.args[0]
+        self.assertIs(written, skin.patch.return_value)
+        self.assertEqual(written.skins, ["1001"])
+
+    def test_a_selection_placed_together_before_is_built_once(self):
+        """Its placements are read back: no floor is needed for a build of milliseconds"""
+        self.second_mod()
+        builder = self.builder(placed(("1001", "1002")))
+        self.backend._prepare_now([self.mods / "1001", self.mods / "1002"])
+        self.assertEqual(builder.call_count, 1)
+        self.assertEqual(self.backend._ready_parts, [])
+        self.assertIsNotNone(self.backend._prepared)
 
     def test_a_patch_that_no_longer_fits_is_built_again(self):
         builder = self.builder(placed())
@@ -416,6 +510,80 @@ class PrepareTests(BackendCase):
         self.backend._preparing_key = backend_module._packages_key([self.mods / "1001"], 11)
         self.backend.prepare(lambda: [self.mods / "1001"])
         self.assertFalse(self.backend._prepare_superseded.is_set())
+
+    def test_a_mod_put_back_lets_the_build_under_way_go_on(self):
+        """Deselected, then selected again: the selection being built is the one wanted"""
+        self.second_mod()
+        self.backend._prepare_now = lambda packages: None
+        self.addCleanup(self.stop_worker)
+        self.backend._preparing_key = backend_module._packages_key([self.mods / "1001", self.mods / "1002"], 11)
+        self.backend.prepare(lambda: [self.mods / "1001"])
+        self.assertTrue(self.backend._prepare_superseded.is_set())
+        self.backend.prepare(lambda: [self.mods / "1001", self.mods / "1002"])
+        self.assertFalse(self.backend._prepare_superseded.is_set())
+
+    def test_a_deselected_mod_lets_the_skin_being_placed_finish(self):
+        """Seconds of work that the smaller selection reads back: kept, not thrown away.
+        Another mod selected is another build: that one stops it at once."""
+        self.second_mod()
+        with zipfile.ZipFile(self.mods / "1003", "w") as z:
+            z.writestr("WAD/UI.wad.client", b"RW3")
+        seen = []
+
+        def while_the_skin_is_placed_anew(builder):
+            self.backend.prepare(lambda: [self.mods / "1001"])  # 1002 is deselected
+            seen.append(builder.cancelled())
+            self.backend.prepare(lambda: [self.mods / "1001", self.mods / "1003"])  # another is selected
+            seen.append(builder.cancelled())
+
+        made, patches = self.first_meeting(
+            (), (placed(), placed(), placed(("1001", "1002"))), while_the_skin_is_placed_anew)
+        self.backend._prepare_worker = MagicMock()  # prepare only notes the selection here
+        with patches[0], patches[1], patches[2], patches[3]:
+            self.backend._prepare_now([self.mods / "1001", self.mods / "1002"])
+        self.assertEqual(seen, [False, True])
+        self.assertIsNone(self.backend._prepared)  # no patch of a selection that is not wanted any more
+        made[3].patch.assert_not_called()
+
+    def test_the_threshold_waits_for_a_build_that_only_reads_placements_back(self):
+        """A mod put back half a second before the game: its build of
+        milliseconds gives the whole selection, where a ready part lacks a mod.
+        One that places a package anew is not waited for."""
+        self.second_mod()
+        seen = []
+
+        def while_the_skin_is_placed_anew(builder):
+            self.backend._prepare_hurry.set()  # the threshold, with a part ready
+            seen.append(builder.cancelled())
+
+        made, patches = self.first_meeting(
+            (), (placed(), placed(), placed(("1001", "1002"))), while_the_skin_is_placed_anew)
+        with patches[0], patches[1], patches[2], patches[3]:
+            self.backend._prepare_now([self.mods / "1001", self.mods / "1002"])
+        self.assertEqual(seen, [True])
+        self.backend._prepare_hurry.clear()
+
+        # Reading back: the threshold's hurry does not call it off
+        self.backend._prepared = None
+        reading = self.builder(placed(("1001", "1002")))
+        self.backend._prepare_hurry.set()
+        self.backend._prepare_now([self.mods / "1001", self.mods / "1002"])
+        self.assertFalse(reading.call_args.kwargs["cancelled"]())
+        self.assertIsNotNone(self.backend._prepared)
+
+    def test_the_threshold_hurries_the_build_of_its_selection_when_a_part_is_ready(self):
+        self.second_mod()
+        packages = [self.mods / "1001", self.mods / "1002"]
+        key = backend_module._packages_key(packages, 11)
+        self.backend._ready_parts = [backend_module._Prepared((key[0], key[1], "skin"), placed().patch.return_value, [0], 1)]
+        self.backend._preparing_key = key
+        hurried = []
+        real_clear = self.backend._prepare_hurry.clear
+        self.backend._prepare_hurry.clear = lambda: (hurried.append(self.backend._prepare_hurry.is_set()), real_clear())
+        self.builder(placed())
+        self.assertTrue(self.backend.apply_mods(self.mods, ["1001", "1002"]))
+        self.assertEqual(hurried, [True])
+        self.assertFalse(self.backend._prepare_cancel.is_set())
 
     def test_a_build_ahead_is_called_off_by_a_newer_selection_only_while_it_runs(self):
         builder = self.builder(placed())

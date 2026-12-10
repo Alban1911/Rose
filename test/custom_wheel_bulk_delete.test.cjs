@@ -71,8 +71,9 @@ test("bulk delete of the selected map clears the selection and badge", async () 
   const { handlers, sent, badge } = await bootWheel();
   handlers["maps-response"]({
     type: "maps-response",
-    maps: [{ id: "maps/Foo", name: "Foo" }],
-    historicMod: "maps/Foo",
+    maps: [{ id: "maps/Foo", name: "Foo", map: 11 }],
+    // Rose says which map mod is selected for each map (one per map)
+    selected: { 11: "maps/Foo" },
   });
   assert.equal(badge.style.display, "flex");
   assert.equal(badge.textContent, "1");
@@ -93,8 +94,9 @@ test("bulk delete ignores items that failed to delete", async () => {
   const { handlers, badge } = await bootWheel();
   handlers["maps-response"]({
     type: "maps-response",
-    maps: [{ id: "maps/Foo", name: "Foo" }],
-    historicMod: "maps/Foo",
+    maps: [{ id: "maps/Foo", name: "Foo", map: 11 }],
+    // Rose says which map mod is selected for each map (one per map)
+    selected: { 11: "maps/Foo" },
   });
   handlers["category-mods-bulk-deleted"]?.({
     type: "category-mods-bulk-deleted",

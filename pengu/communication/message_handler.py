@@ -372,6 +372,8 @@ class MessageHandler:
             self._send_response(json.dumps(self._refresh_state()))
         elif payload_type == "refresh-mods":
             self._handle_refresh_mods(payload)
+        elif payload_type == "stop-mods-refresh":
+            self._handle_stop_mods_refresh(payload)
         elif payload_type == "select-skin-mod":
             self._handle_select_skin_mod(payload)
         elif payload_type in ("select-map", "select-font", "select-announcer"):
@@ -380,6 +382,8 @@ class MessageHandler:
             self._handle_select_other(payload)
         elif payload_type == "open-logs-folder":
             self._handle_open_logs_folder(payload)
+        elif payload_type == "request-release-notes":
+            self._handle_request_release_notes(payload)
         elif payload_type == "diagnostics-request":
             self._handle_diagnostics_request(payload)
         elif payload_type == "diagnostics-clear":
@@ -1116,6 +1120,8 @@ class MessageHandler:
     # -- mods to refresh
 
     _refresh_running = False  # a refresh the plugins asked for is under way
+    _refresh_stop_asked = False  # the user stopped it: the mod being refreshed is the last
+    _refresh_progress = None  # {"done", "total", "name", "stopping"} while one runs
 
     def _backend(self):
         injector = getattr(getattr(self, "injection_manager", None), "injector", None)
@@ -1163,8 +1169,11 @@ class MessageHandler:
                 except ValueError:
                     identity = path.name
                 stale.append({"id": identity, "name": path.stem, "category": identity.split("/")[0]})
-        return {"type": "mods-refresh-state", "mods": stale, "running": self._refresh_running,
-                "allowed": self._refresh_allowed()}
+        state = {"type": "mods-refresh-state", "mods": stale, "running": self._refresh_running,
+                 "allowed": self._refresh_allowed()}
+        if self._refresh_running and self._refresh_progress:
+            state["progress"] = dict(self._refresh_progress)  # for a plugin loaded meanwhile
+        return state
 
     def _refresh_allowed(self) -> bool:
         """Mods are refreshed outside champion select and games: Rose builds
@@ -1197,34 +1206,93 @@ class MessageHandler:
                 relative = str(identity or "").replace("\\", "/").strip("/")
                 if _is_safe_relative_path(relative) and (root / relative).is_file():
                     paths.append(root / relative)
+
+        def for_a_champion(path: Path) -> bool:
+            try:
+                return path.relative_to(root).parts[0] == "skins"
+            except (ValueError, IndexError):
+                return False
+
+        # The mods of every game first (maps, fonts, announcers...): the saved
+        # selection is restored once they are ready, and each champion's mod
+        # is then placed around it, as when it was added
+        paths.sort(key=for_a_champion)
         self._refresh_running = True
+        self._refresh_stop_asked = False
+        self._refresh_progress = {"done": 0, "total": len(paths), "name": "", "stopping": False}
 
         def run() -> None:
-            refreshed, failed = 0, []
+            refreshed, failed, done, stopped_by = 0, [], 0, None
+            selection_due = False
             try:
                 for n, path in enumerate(paths):
+                    if self._refresh_stop_asked:
+                        stopped_by = "user"
+                        break
                     if not self._refresh_allowed():
-                        break  # a champion select began: the rest waits
-                    self._send_response(json.dumps({"type": "mods-refresh-progress", "done": n,
-                                                    "total": len(paths), "name": path.stem}))
+                        stopped_by = "phase"  # a champion select began: the rest waits
+                        break
+                    if selection_due and for_a_champion(path):
+                        selection_due = False
+                        self._restore_saved_selection()
+                    self._refresh_progress = {"done": n, "total": len(paths), "name": path.stem,
+                                              "stopping": self._refresh_stop_asked}
+                    self._send_refresh_progress()
                     try:
                         result = backend.place_now(path)
                     except Exception as e:  # noqa: BLE001 - the others still go
                         log.warning(f"[SkinMonitor] Could not refresh {path.name}: {e}")
                         result = None
+                    done = n + 1
                     if result is not None and not backend.needs_refresh(path):
                         refreshed += 1
                     else:
                         failed.append(path.stem)
+                    selection_due = selection_due or not for_a_champion(path)
+                if selection_due:
+                    self._restore_saved_selection()
             finally:
                 self._refresh_running = False
-            log.info(f"[SkinMonitor] Refreshed {refreshed} mod(s)" + (f"; not refreshed: {', '.join(failed)}" if failed else ""))
+                self._refresh_stop_asked = False
+                self._refresh_progress = None
+            log.info(f"[SkinMonitor] Refreshed {refreshed} mod(s)"
+                     + (f"; not refreshed: {', '.join(failed)}" if failed else "")
+                     + (f"; stopped with {len(paths) - done} left" if stopped_by else ""))
             self._send_response(json.dumps({"type": "mods-refresh-result", "success": not failed,
-                                            "refreshed": refreshed, "failed": failed,
-                                            "stopped": refreshed + len(failed) < len(paths)}))
+                                            "refreshed": refreshed, "failed": failed, "total": len(paths),
+                                            "stopped": stopped_by is not None, "stoppedBy": stopped_by}))
             self._send_response(json.dumps(self._refresh_state()))
 
         threading.Thread(target=run, daemon=True, name="RefreshMods").start()
+
+    def _send_refresh_progress(self) -> None:
+        if self._refresh_progress:
+            self._send_response(json.dumps({"type": "mods-refresh-progress", **self._refresh_progress}))
+
+    def _handle_stop_mods_refresh(self, payload: dict) -> None:
+        """The user stops the refresh: the mod being refreshed is finished (a
+        placement cut short is lost work), the others stay to refresh."""
+        if not self._refresh_running:
+            return
+        self._refresh_stop_asked = True
+        if self._refresh_progress:
+            self._refresh_progress = {**self._refresh_progress, "stopping": True}
+            self._send_refresh_progress()
+
+    def _restore_saved_selection(self) -> None:
+        """The mods saved as selected (the last game's) are selected again and
+        the plugins told: they were refused while they needed a refresh, and
+        nothing asks for them again before the wheel is opened."""
+        others = [c for c in getattr(self.mod_storage, "MOD_CATEGORIES", ())
+                  if c not in ("skins", "maps", "fonts", "announcers")]
+        asks = [(self._handle_request_maps, {}), (self._handle_request_fonts, {}),
+                (self._handle_request_announcers, {})]
+        asks += [(self._handle_request_category_mods, {"category": c}) for c in others]
+        for ask, payload in asks:
+            try:
+                ask(payload)
+            except Exception as e:  # noqa: BLE001 - the wheel asks again when it opens
+                log.debug(f"[SkinMonitor] Could not restore a saved selection: {e}")
 
     def _handle_request_manage_champion_mods(self, payload: dict) -> None:
         """List champion mods for the Settings manage UI without touching champ-select state."""
@@ -2693,6 +2761,22 @@ class MessageHandler:
         }
         self._send_response(json.dumps(response_payload))
     
+    def _handle_request_release_notes(self, payload: dict) -> None:
+        """Send the plugins the notes of this version's release (GitHub's), read in the background."""
+        def run() -> None:
+            from config import APP_VERSION
+            from utils.core.release_notes import release_notes
+
+            try:
+                notes = release_notes(APP_VERSION)
+            except Exception as e:  # noqa: BLE001 - the settings say they could not be read
+                log.debug(f"[SkinMonitor] Could not read the release notes: {e}")
+                notes = {"version": APP_VERSION, "body": "", "error": str(e)}
+            notes = {k: v for k, v in notes.items() if k != "readAt"}
+            self._send_response(json.dumps({"type": "release-notes", "appVersion": APP_VERSION, **notes}))
+
+        threading.Thread(target=run, daemon=True, name="ReleaseNotes").start()
+
     def _handle_open_logs_folder(self, payload: dict) -> None:
         """Handle open logs folder request"""
         try:

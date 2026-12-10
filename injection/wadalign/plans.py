@@ -4,8 +4,10 @@ Placing a big custom skin takes seconds (hundreds of files to host and BINs
 to repoint); placing it again gives the same bytes. A plan is that result: the
 aligned chunks a package writes, and the borrowed slots and game files it
 takes. A build reuses it when none of those were taken by an earlier package
-of the same build; a plan is only valid for the game version it was made on
-(each WAD's table).
+of the same build. A plan is valid for the game version it was made on, and
+while every slot it writes is the slot it was made on: a small patch between
+two versions, which changes a few files of a WAD, leaves the plans that write
+none of them as they are (PlanCache._fits).
 
 Plans live in memory, and on disk when given a folder, so the first build of
 a package can happen long before the game: when the mod is added, or at
@@ -50,7 +52,32 @@ class Plan:
 
 # The placement rules' version: a change to how packages are placed gives every
 # package a new key, so no placement made by the older rules is used again
-RULES = 10
+RULES = 11
+
+
+_VERSIONS: Dict[str, Tuple[int, str]] = {}
+
+
+def game_version(final_dir: Path) -> str:
+    """The version of the game whose files these are ("16.24"), as the game
+    states it next to its DATA folder; "" when it cannot be read. The small
+    patches between two versions keep it."""
+    path = Path(final_dir).parent.parent / "content-metadata.json"
+    try:
+        stamp = path.stat().st_mtime_ns
+        known = _VERSIONS.get(str(path))
+        if known and known[0] == stamp:
+            return known[1]
+        text = str(json.loads(path.read_text(encoding="utf-8")).get("version") or "")
+        version = ".".join(text.split("+")[0].split(".")[:2]) if text.count(".") >= 1 else ""
+        _VERSIONS[str(path)] = (stamp, version)
+        return version
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _wad_key(wad: str) -> str:
+    return os.path.normcase(os.path.abspath(wad))
 
 
 def package_key(path: Path, map_id: Optional[int]) -> Optional[str]:
@@ -65,10 +92,17 @@ def package_key(path: Path, map_id: Optional[int]) -> Optional[str]:
     return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:24]
 
 
-def group_key(keys: List[str], map_id: Optional[int]) -> str:
-    """The key of the combined placement of several packages, in this order, on this map."""
-    text = "group|" + "|".join(keys) + f"|{map_id}|rules{RULES}"
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:24]
+# How many more placements a package keeps than its own: those made around
+# other packages, per state of the map's BIN
+VARIANTS = 4
+
+
+def variant_keys(key: str, tag: str) -> List[str]:
+    """The keys of a package's other placements than its own (*key*), made
+    from the state *tag* of the map's BIN ("" for the game's own): around
+    other packages, or editing the map's BIN. Each is used whenever its slots
+    are free."""
+    return [hashlib.sha1(f"{key}#{tag}#{n}".encode()).hexdigest()[:24] for n in range(VARIANTS)]
 
 
 def package_keys(path: Path, map_id: Optional[int]) -> List[str]:
@@ -90,11 +124,13 @@ class PlanCache:
         self.final_dir = Path(final_dir)
         self._memory: "OrderedDict[str, Plan]" = OrderedDict()
         self._lock = threading.Lock()
+        self._slot_maps: Dict[Tuple[str, str], Tuple[dict, dict]] = {}  # of the WADs updated since a plan was made
 
     # -- reading
 
     def get(self, key: str, table_id: Callable[[str], str]) -> Optional[Plan]:
-        """The plan of *key*, if every WAD it writes still has the table it was planned on."""
+        """The plan of *key*, if it still fits the game's files (_fits): its
+        slots as they are now, where a small patch moved them."""
         with self._lock:
             plan = self._memory.get(key)
             if plan is not None:
@@ -104,13 +140,77 @@ class PlanCache:
         if plan is None:
             return None
         try:
-            if any(table_id(wad) != tid for wad, tid in plan.tables.items()):
+            now = self._fits(plan.tables, [(w, s) for w, s, _c in plan.chunks], plan.meta, table_id)
+            if now is None:
                 self.drop(key)
                 return None
+            if any(table_id(wad) != tid for wad, tid in plan.tables.items()):
+                # A WAD was updated around its slots: they are read from its table of now
+                plan = Plan([(w, now.get((_wad_key(w), s["off"]), s), c) for w, s, c in plan.chunks],
+                            plan.used_pool, plan.used_slots, {w: table_id(w) for w in plan.tables},
+                            plan.meta, plan.attachment)
         except OSError:
             return None
         self._remember(key, plan)
         return plan
+
+    def _fits(self, tables: Dict[str, str], slots: List[Tuple[str, dict]], meta: Dict[str, object],
+              table_id: Callable[[str], str]) -> Optional[Dict[Tuple[str, int], dict]]:
+        """Whether a plan still fits the game's files: None when it does not,
+        else the slots a patch moved ({(WAD, the offset it had): the slot now}).
+
+        It fits the game version it was made on. Within a version (the small
+        patches the game gets between two), a WAD whose table changed leaves
+        the plan as it is when every slot the plan writes there is still the
+        slot it was made on: the same bytes of the game (its checksum and
+        sizes), at its place or moved. The game changed other files, which the
+        plan does not write. A plan that keeps the map's BIN as it leaves it
+        was made from the game's BIN: not after the map's WAD changed."""
+        made_on, version = (meta or {}).get("game"), game_version(self.final_dir)
+        if made_on and version and made_on != version:
+            return None
+        changed = {_wad_key(wad) for wad, tid in tables.items() if table_id(wad) != tid}
+        if not changed:
+            return {}
+        map_wad = (meta or {}).get("map_wad")
+        if map_wad and _wad_key(self._abs(str(map_wad))) in changed:
+            return None
+        moved: Dict[Tuple[str, int], dict] = {}
+        for wad, slot in slots:
+            if _wad_key(wad) not in changed:
+                continue
+            entry = self._slot_now(wad, table_id(wad), slot)
+            if entry is None:
+                return None
+            moved[(_wad_key(wad), slot["off"])] = entry
+        return moved
+
+    def _slot_now(self, wad: str, table: str, slot: dict) -> Optional[dict]:
+        """The slot of *wad*'s table of now that is the slot a plan was made
+        on, or None: the same bytes, that no other file shares."""
+        from .wad import cached_toc
+
+        key = (_wad_key(wad), table)
+        with self._lock:
+            maps = self._slot_maps.get(key)
+        if maps is None:
+            by_off: Dict[int, List[dict]] = {}
+            by_content: Dict[Tuple, List[dict]] = {}
+            for entry in cached_toc(wad).values():
+                by_off.setdefault(entry["off"], []).append(entry)
+                by_content.setdefault((entry["ck"], entry["csz"], entry["usz"], entry["type"]), []).append(entry)
+            maps = (by_off, by_content)
+            with self._lock:
+                if len(self._slot_maps) > 16:
+                    self._slot_maps.clear()
+                self._slot_maps[key] = maps
+        content = (slot["ck"], slot["csz"], slot["usz"], slot["type"])
+        same = maps[1].get(content, [])
+        if len(same) != 1 or bool(same[0].get("dup")) != bool(slot.get("dup")):
+            return None  # changed, gone, or bytes two files share now: not written
+        if len(maps[0].get(same[0]["off"], [])) != 1:
+            return None
+        return same[0]
 
     def _load(self, key: str) -> Optional[Plan]:
         if self.folder is None:
@@ -143,6 +243,9 @@ class PlanCache:
     # -- writing
 
     def put(self, key: str, plan: Plan) -> None:
+        version = game_version(self.final_dir)
+        if version:
+            plan.meta.setdefault("game", version)
         self._remember(key, plan)
         if self.folder is None:
             return
@@ -173,6 +276,16 @@ class PlanCache:
             self._trim_disk()
         except (OSError, KeyError, ValueError) as e:
             log.debug(f"[WADALIGN] Could not save a plan: {e}")
+
+    def oldest(self, keys: List[str]) -> str:
+        """Of *keys*, the one whose placement was kept the longest ago (the
+        first when none is on disk): the one a new placement replaces."""
+        def age(key: str) -> float:
+            try:
+                return (self.folder / f"{key}.plan").stat().st_mtime if self.folder is not None else 0.0
+            except OSError:
+                return 0.0
+        return min(keys, key=age)
 
     def drop(self, key: str) -> None:
         with self._lock:
@@ -208,39 +321,40 @@ class PlanCache:
             return
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
-            (self.folder / f"{key}.done").write_text(
-                json.dumps({self._rel(w): tid for w, tid in tables.items()}), encoding="utf-8")
+            (self.folder / f"{key}.done").write_text(json.dumps({
+                "tables": {self._rel(w): tid for w, tid in tables.items()},
+                "game": game_version(self.final_dir)}), encoding="utf-8")
         except OSError as e:
             log.debug(f"[WADALIGN] Could not record a placement: {e}")
 
     def is_current(self, key: str, table_id: Callable[[str], str]) -> bool:
-        """Whether *key* has a plan made on this game version, or was placed on
-        it with nothing to keep (only the files' headers are read)."""
+        """Whether *key* has a plan that still fits the game's files (_fits),
+        or was placed on them with nothing to keep (only the files' headers
+        are read)."""
         with self._lock:
             plan = self._memory.get(key)
-        if plan is not None:
-            tables = plan.tables
-        elif self.folder is None:
-            return False
-        elif not (self.folder / f"{key}.plan").is_file():
-            try:
-                tables = {self._abs(rel): tid for rel, tid in
-                          json.loads((self.folder / f"{key}.done").read_text(encoding="utf-8")).items()}
-            except (OSError, ValueError, AttributeError):
-                return False
-        else:
-            try:
-                with open(self.folder / f"{key}.plan", "rb") as f:
-                    head = f.read(9)
-                    if head[:5] != _MAGIC:
-                        return False
-                    meta = json.loads(f.read(struct.unpack_from("<I", head, 5)[0]).decode("utf-8"))
-                tables = {self._abs(rel): tid for rel, tid in meta["tables"].items()}
-            except (OSError, ValueError, KeyError, struct.error):
-                return False
         try:
-            return all(table_id(w) == tid for w, tid in tables.items())
-        except OSError:
+            if plan is not None:
+                return self._fits(plan.tables, [(w, s) for w, s, _c in plan.chunks], plan.meta, table_id) is not None
+            if self.folder is None:
+                return False
+            if not (self.folder / f"{key}.plan").is_file():
+                # Nothing kept, so no slot to go by: the WADs it was tried on, as they were
+                done = json.loads((self.folder / f"{key}.done").read_text(encoding="utf-8"))
+                tables = done["tables"] if isinstance(done.get("tables"), dict) else done
+                version = game_version(self.final_dir)
+                if isinstance(done.get("game"), str) and done["game"] and version and done["game"] != version:
+                    return False
+                return all(table_id(self._abs(rel)) == tid for rel, tid in tables.items())
+            with open(self.folder / f"{key}.plan", "rb") as f:
+                head = f.read(9)
+                if head[:5] != _MAGIC:
+                    return False
+                meta = json.loads(f.read(struct.unpack_from("<I", head, 5)[0]).decode("utf-8"))
+            return self._fits({self._abs(rel): tid for rel, tid in meta["tables"].items()},
+                              [(self._abs(rel), slot) for rel, slot, _size in meta["chunks"]],
+                              dict(meta.get("meta") or {}), table_id) is not None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
             return False
 
     def _rel(self, wad: str) -> str:

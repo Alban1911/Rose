@@ -4,6 +4,7 @@
 Loadout countdown ticker thread
 """
 
+import json
 import time
 import threading
 from lcu import LCU
@@ -58,6 +59,18 @@ class LoadoutTicker(threading.Thread):
             # starts, and the champ select would end without an injection
             if getattr(self.state, 'current_ticker', 0) == self.ticker_id:
                 self.state.loadout_countdown_active = False
+
+    def _lock_custom_mods(self) -> None:
+        """Tell the plugins the custom mods are locked until the game starts:
+        the injection takes the selection now, a later change is not applied."""
+        try:
+            ui = getattr(self.state, 'ui_skin_thread', None)
+            broadcaster = getattr(ui, 'broadcaster', None)
+            if broadcaster is not None:
+                broadcaster.broadcast_raw(json.dumps({"type": "custom-mods-locked", "locked": True}))
+            log.info(f"[loadout #{self.ticker_id}] Custom mods locked until the game starts")
+        except Exception as e:  # noqa: BLE001 - the countdown goes on
+            log.debug(f"[loadout] Could not tell the plugins the mods are locked: {e}")
 
     @staticmethod
     def _log_error_once(what: str, error: Exception, last_logged):
@@ -118,6 +131,7 @@ class LoadoutTicker(threading.Thread):
         # later change was already reported as ignored
         taken_selection, taken_name = None, None
         late_change_logged = False
+        mods_locked = False
         
         # Continue loop only in ChampSelect/FINALIZATION
         while (not self.state.stop) and self.state.loadout_countdown_active and (self.state.current_ticker == self.ticker_id) and (self.state.phase in ["ChampSelect", "FINALIZATION"]):
@@ -172,6 +186,10 @@ class LoadoutTicker(threading.Thread):
             
             # Write last hovered skin at T<=threshold
             thresh = int(getattr(self.state, 'skin_write_ms', SKIN_THRESHOLD_MS_DEFAULT) or SKIN_THRESHOLD_MS_DEFAULT)
+
+            if remain_ms <= thresh and not mods_locked:
+                mods_locked = True
+                self._lock_custom_mods()
 
             if remain_ms <= thresh and not self.state.last_hover_written:
                 try:

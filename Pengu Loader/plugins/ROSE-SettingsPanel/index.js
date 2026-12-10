@@ -62,11 +62,12 @@
   }
 
   // Injection threshold range (seconds), as Rose enforces it (config.py): a
-  // skin changed after the threshold is ignored. The threshold leaves the
-  // client time to confirm the base skin Rose forces before the game starts.
+  // skin or a custom mod changed after the threshold is ignored. The threshold
+  // leaves the client time to confirm the base skin Rose forces before the
+  // game starts.
   const THRESHOLD_MIN_S = 0.35;
   const THRESHOLD_MAX_S = 2.0;
-  const THRESHOLD_DEFAULT_S = 1.0;
+  const THRESHOLD_DEFAULT_S = 0.5;
 
   let settingsPanel = null;
   let currentSettings = {
@@ -1697,8 +1698,57 @@
       color: #f0e6d2;
     }
 
-    /* Shown while Rose imports a picked mod */
-    #rose-mod-import-loading {
+    /* Patch notes: the release notes of this version, as GitHub publishes them */
+    .rose-notes-head {
+      color: #f0e6d2;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .rose-notes-date,
+    .rose-notes-note {
+      margin-top: 2px;
+      color: #a09b8c;
+      font-size: 12px;
+    }
+    .rose-notes-body {
+      margin-top: 12px;
+      padding-right: 6px;
+      color: #cdbe91;
+      font-family: "LoL Body", "Spiegel", Arial, sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+    .rose-notes-heading {
+      margin: 12px 0 4px;
+      color: #c8aa6e;
+      font-family: "Beaufort for LOL", serif;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+    .rose-notes-heading:first-child {
+      margin-top: 0;
+    }
+    .rose-notes-bullet {
+      position: relative;
+      padding-left: 14px;
+    }
+    .rose-notes-bullet::before {
+      content: "\\2022";
+      position: absolute;
+      left: 2px;
+      color: #785a28;
+    }
+    .rose-notes-gap {
+      height: 8px;
+    }
+
+    /* Shown while Rose imports a picked mod, and while it refreshes mods */
+    #rose-mod-import-loading,
+    #rose-mods-refresh-loading {
       position: fixed;
       top: 0;
       left: 0;
@@ -1740,13 +1790,39 @@
     /* Once added: a green check draws itself, then the whole overlay fades out.
        It keeps the clicks until it is gone (one on it closes it): the client
        behind is not clickable through a window still on screen */
-    #rose-mod-import-loading.is-done {
+    #rose-mod-import-loading.is-done,
+    #rose-mods-refresh-loading.is-done {
       animation: roseModImportFadeOut 0.25s ease 1.25s forwards;
     }
     /* A failed import, or a note to read, does not fade: it stays until closed or its time is up */
     #rose-mod-import-loading.is-done.has-errors,
-    #rose-mod-import-loading.is-done.has-notes {
+    #rose-mod-import-loading.is-done.has-notes,
+    #rose-mods-refresh-loading.is-done.has-errors,
+    #rose-mods-refresh-loading.is-done.has-notes {
       animation: none;
+    }
+    /* The refresh of several mods: how far it is, and a way out */
+    .rose-mods-refresh-count {
+      color: #a09b8c;
+      font-size: 12px;
+    }
+    .rose-mods-refresh-bar {
+      width: 100%;
+      height: 4px;
+      background: rgba(200, 170, 110, 0.2);
+    }
+    .rose-mods-refresh-bar > div {
+      width: 0;
+      height: 100%;
+      background: #c8aa6e;
+      transition: width 0.3s ease;
+    }
+    .rose-mod-import-close:disabled,
+    .rose-mod-import-close:disabled:hover {
+      opacity: 0.5;
+      cursor: default;
+      border-color: #463714;
+      color: #cdbe91;
     }
     .rose-mod-import-close {
       padding: 4px 16px;
@@ -1890,6 +1966,7 @@
   let modsRefreshState = { mods: [], running: false, allowed: true };
   let modsRefreshProgress = "";
   let modsRefreshing = new Set();  // the ids asked for, until Rose answers
+  let modsRefreshOverlayHidden = false;  // put away for this run (a match was found)
   let _badgeObserverStarted = false;
   let _pendingSave = null;
   let _diagnosticsPollId = null;
@@ -2628,7 +2705,7 @@
     thresholdLabelText.textContent = t("Injection Threshold (seconds):");
     thresholdLabel.appendChild(
       createTooltipButton(
-        t("Injection threshold is the time window during which the app considers your last hovered skin as the one to inject.\n\nFor example, if your injection threshold is set to 1 second, whichever skin you were hovering 1 second before champ select ends will be the one injected. Rose then writes that skin into the game's files just before the game starts, and puts the original files back after the game.\n\nIf your PC or connection is on the slower side, you may need to raise this value (0.35 to 2 seconds)."),
+        t("The injection threshold is how long before the end of champion select Rose takes your selection: the skin you are hovering and your custom mods. Rose then writes it into the game's files just before the game starts, and puts the original files back after the game.\n\nFor example, at 0.5 seconds, what is selected 0.5 seconds before champion select ends is what you get in game. From that moment the Custom mods button is greyed out: a later change would not be applied.\n\nRose prepares your selection in the background while you choose. Selecting or deselecting mods in the last moments of champion select can leave it too little time, and a mod may then be missing from that game. Make your choices a few seconds before the end.\n\nIf your PC or connection is on the slower side, you may need to raise this value (0.35 to 2 seconds)."),
         t("Injection threshold info")
       )
     );
@@ -3323,6 +3400,17 @@
     });
     form.appendChild(troubleshootButton);
 
+
+    // Patch notes: what changed in this version, from its GitHub release
+    const notesButton = document.createElement("lol-uikit-flat-button-secondary");
+    notesButton.id = "patch-notes-button";
+    notesButton.textContent = t("Patch notes");
+    notesButton.style.marginTop = "8px";
+    notesButton.style.width = "100%";
+    notesButton.addEventListener("click", () => {
+      openReleaseNotes();
+    });
+    form.appendChild(notesButton);
 
     // Open Pengu Loader UI button
     const penguUIButton = document.createElement("lol-uikit-flat-button-secondary");
@@ -4311,8 +4399,154 @@
     const all = !ids;
     modsRefreshing = new Set(all ? staleModIds() : ids.map(String));
     modsRefreshState = { ...modsRefreshState, running: true };
+    modsRefreshOverlayHidden = false;
+    showModsRefreshLoading({ done: 0, total: modsRefreshing.size, name: "", stopping: false });
     applyModsRefresh();
     bridge.send(all ? { type: "refresh-mods", all: true } : { type: "refresh-mods", ids });
+  }
+
+  // The loading shown while mods are refreshed, like the one of a mod being
+  // added: the mod it is on, how many are done, and Stop when there are
+  // several (the one being refreshed is finished first: Rose says when)
+  let modsRefreshTimer = null;
+
+  function showModsRefreshLoading(progress) {
+    if (modsRefreshOverlayHidden) return;
+    let overlay = document.getElementById("rose-mods-refresh-loading");
+    if (overlay && overlay.classList.contains("is-done")) {
+      hideModsRefreshLoading();
+      overlay = null;
+    }
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "rose-mods-refresh-loading";
+      const card = document.createElement("div");
+      card.className = "rose-mod-import-card";
+      card.setAttribute("role", "status");
+      const spinner = document.createElement("div");
+      spinner.className = "rose-mod-import-spinner";
+      const title = document.createElement("div");
+      title.className = "rose-mod-import-title";
+      const name = document.createElement("div");
+      name.className = "rose-mod-import-file";
+      const count = document.createElement("div");
+      count.className = "rose-mods-refresh-count";
+      const bar = document.createElement("div");
+      bar.className = "rose-mods-refresh-bar";
+      bar.appendChild(document.createElement("div"));
+      const stop = document.createElement("button");
+      stop.type = "button";
+      stop.className = "rose-mod-import-close rose-mods-refresh-stop";
+      stop.textContent = t("Stop");
+      stop.addEventListener("click", () => {
+        stop.disabled = true;
+        overlay.dataset.stopping = "1";
+        if (bridge) bridge.send({ type: "stop-mods-refresh" });
+        showModsRefreshLoading({ ...JSON.parse(overlay.dataset.progress || "{}"), stopping: true });
+      });
+      card.append(spinner, title, name, count, bar, stop);
+      overlay.appendChild(card);
+      document.body.appendChild(overlay);
+    }
+    const total = Math.max(1, Number(progress?.total) || 1);
+    const done = Math.min(total, Math.max(0, Number(progress?.done) || 0));
+    const modName = String(progress?.name || "");
+    const stopping = Boolean(progress?.stopping) || overlay.dataset.stopping === "1";
+    overlay.dataset.progress = JSON.stringify({ done, total, name: modName });
+    const several = total > 1;
+    overlay.querySelector(".rose-mod-import-title").textContent = stopping
+      ? (modName ? t("Finishing {name}, then stopping...", { name: modName }) : t("Stopping..."))
+      : several ? t("Refreshing mods...") : t("Refreshing...");
+    const name = overlay.querySelector(".rose-mod-import-file");
+    name.textContent = stopping ? "" : modName;
+    name.title = modName;
+    name.style.display = name.textContent ? "" : "none";
+    const count = overlay.querySelector(".rose-mods-refresh-count");
+    count.textContent = t("{done} of {total} done", { done, total });
+    count.style.display = several ? "" : "none";
+    const bar = overlay.querySelector(".rose-mods-refresh-bar");
+    bar.style.display = several ? "" : "none";
+    bar.firstChild.style.width = `${Math.round((100 * done) / total)}%`;
+    const stop = overlay.querySelector(".rose-mods-refresh-stop");
+    stop.style.display = several ? "" : "none";
+    stop.disabled = stopping;
+  }
+
+  function showModsRefreshDone(payload) {
+    const overlay = document.getElementById("rose-mods-refresh-loading");
+    if (!overlay || overlay.classList.contains("is-done")) return;
+    const failed = Array.isArray(payload?.failed) ? payload.failed : [];
+    const refreshed = Number(payload?.refreshed) || 0;
+    const total = Number(payload?.total) || refreshed + failed.length;
+    const left = Math.max(0, total - refreshed - failed.length);
+    overlay.classList.add("is-done");
+    if (failed.length || payload?.error) overlay.classList.add("has-errors");
+    const nothing = !refreshed && (failed.length || payload?.error);
+    overlay.querySelector(".rose-mod-import-spinner").outerHTML = nothing
+      ? '<span class="rose-mod-import-error" aria-hidden="true">!</span>'
+      : '<svg class="rose-mod-import-check" viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"></circle><path d="M15 27l7 7 15-15"></path></svg>';
+    overlay.querySelector(".rose-mod-import-title").textContent = nothing
+      ? t("Refresh failed")
+      : payload?.stopped
+        ? t("Stopped: {done} of {total} mods refreshed", { done: refreshed, total })
+        : refreshed === 1 ? t("1 mod refreshed") : t("{count} mods refreshed", { count: refreshed });
+    overlay.querySelectorAll(".rose-mod-import-file, .rose-mods-refresh-count, .rose-mods-refresh-bar, .rose-mods-refresh-stop")
+      .forEach((element) => element.remove());
+
+    const card = overlay.querySelector(".rose-mod-import-card");
+    const lines = failed.map((name) => ({ className: "is-error", text: t("Could not refresh {name}", { name }) }));
+    if (payload?.error) lines.push({ className: "is-error", text: t(payload.error) });
+    if (payload?.stoppedBy === "phase" && left) {
+      lines.push({ className: "is-note", text: t("Stopped for champion select: {count} left to refresh", { count: left }) });
+    }
+    if (lines.length) {
+      overlay.classList.add("has-notes");
+      const list = document.createElement("div");
+      list.className = "rose-mod-import-messages" + (lines.length === 1 ? " is-single" : "");
+      list.setAttribute("role", overlay.classList.contains("has-errors") ? "alert" : "status");
+      lines.forEach((line) => {
+        const row = document.createElement("div");
+        row.className = line.className;
+        row.textContent = line.text;
+        list.appendChild(row);
+      });
+      card.appendChild(list);
+    }
+    if (overlay.classList.contains("has-errors")) {
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "rose-mod-import-close";
+      close.textContent = t("Close");
+      close.addEventListener("click", hideModsRefreshLoading);
+      card.appendChild(close);
+      close.focus();
+      return;
+    }
+    // Done: a click anywhere closes it now, rather than going to the client behind
+    overlay.addEventListener("click", hideModsRefreshLoading);
+    modsRefreshTimer = setTimeout(hideModsRefreshLoading, lines.length ? MOD_IMPORT_DONE_MS * 2 : MOD_IMPORT_DONE_MS);
+  }
+
+  function hideModsRefreshLoading() {
+    clearTimeout(modsRefreshTimer);
+    modsRefreshTimer = null;
+    const overlay = document.getElementById("rose-mods-refresh-loading");
+    if (overlay) overlay.remove();
+  }
+
+  // A match was found (or a champion select began): the loading must not
+  // cover the client. The refresh goes on behind, and stops by itself in
+  // champion select; the list of mods to refresh still shows it
+  function handleModsRefreshPhase(payload) {
+    const phase = String(payload?.phase || "");
+    if (["ReadyCheck", "ChampSelect", "GameStart", "InProgress", "Reconnect"].includes(phase)) {
+      const overlay = document.getElementById("rose-mods-refresh-loading");
+      if (overlay && !overlay.classList.contains("is-done")) {
+        modsRefreshOverlayHidden = true;
+        hideModsRefreshLoading();
+      }
+    }
+    requestModsRefreshState();
   }
 
   // The badge on Manage custom mods, its "Mods to refresh" entry, the rows of
@@ -4462,6 +4696,12 @@
     if (!modsRefreshState.running) {
       modsRefreshProgress = "";
       modsRefreshing = new Set();
+      modsRefreshOverlayHidden = false;
+      // No refresh runs: a loading still turning lost its answer (Rose restarted)
+      const overlay = document.getElementById("rose-mods-refresh-loading");
+      if (overlay && !overlay.classList.contains("is-done")) hideModsRefreshLoading();
+    } else if (payload?.progress) {
+      showModsRefreshLoading(payload.progress);  // a refresh already running when the client loaded
     }
     applyModsRefresh();
   }
@@ -4471,13 +4711,95 @@
     modsRefreshProgress = t("Refreshing {name} ({done}/{total})...", {
       name: payload?.name || "", done: (payload?.done || 0) + 1, total: payload?.total || 1,
     });
+    showModsRefreshLoading(payload);
     applyModsRefresh();
   }
 
-  function handleModsRefreshResult() {
+  function handleModsRefreshResult(payload) {
     modsRefreshProgress = "";
     modsRefreshState = { ...modsRefreshState, running: false };
+    modsRefreshOverlayHidden = false;
+    showModsRefreshDone(payload);
     requestModsRefreshState();
+  }
+
+  // -- Patch notes: the notes of this version's GitHub release, which Rose
+  // reads (and keeps for a day). Shown as text: nothing of them is run as HTML
+
+  function openReleaseNotes() {
+    const { listContainer } = createModsListDialog("rose-release-notes-dialog", t("Patch notes"), null, null);
+    listContainer.innerHTML = `<div class="rose-manage-empty">${escapeHtml(t("Loading patch notes..."))}</div>`;
+    if (bridge) bridge.send({ type: "request-release-notes" });
+  }
+
+  // A line of the notes without its Markdown marks
+  function plainNotesText(text) {
+    return String(text)
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/(\*\*|__|`)/g, "")
+      .trim();
+  }
+
+  function renderReleaseNotes(payload) {
+    const listContainer = document.getElementById("rose-release-notes-dialog-list");
+    if (!listContainer) return;
+    listContainer.innerHTML = "";
+    const body = String(payload?.body || "").replace(/\r/g, "").trim();
+    if (!body) {
+      const empty = document.createElement("div");
+      empty.className = "rose-manage-empty";
+      empty.textContent = t("Could not load the patch notes");
+      listContainer.appendChild(empty);
+      return;
+    }
+
+    const head = document.createElement("div");
+    head.className = "rose-notes-head";
+    head.textContent = `Rose v${String(payload.version || "").replace(/^v/i, "")}`;
+    listContainer.appendChild(head);
+    const published = payload.publishedAt ? new Date(payload.publishedAt) : null;
+    if (published && !Number.isNaN(published.getTime())) {
+      const date = document.createElement("div");
+      date.className = "rose-notes-date";
+      date.textContent = published.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+      listContainer.appendChild(date);
+    }
+    if (payload.ofThisVersion === false && payload.appVersion && payload.appVersion !== payload.version) {
+      const note = document.createElement("div");
+      note.className = "rose-notes-note";
+      note.textContent = t("Rose v{version} has no notes yet: these are the latest release's", { version: payload.appVersion });
+      listContainer.appendChild(note);
+    }
+
+    const text = document.createElement("div");
+    text.className = "rose-notes-body";
+    // (a first line that only repeats the title above is left out)
+    const lines = body.split("\n").filter((line, index) => index > 0 || !/^\s*#*\s*Rose\s+v?[\d.]+\s*$/i.test(line));
+    const isBullet = (line) => /^\s*[-*\u2022]\s+/.test(line || "");
+    lines.forEach((line, index) => {
+      const row = document.createElement("div");
+      const heading = /^\s*#{1,6}\s+(.*)$/.exec(line);
+      const next = lines.slice(index + 1).find((later) => later.trim());
+      if (!line.trim()) {
+        if (!text.firstChild) return;  // no gap above the first line
+        row.className = "rose-notes-gap";
+      } else if (heading) {
+        row.className = "rose-notes-heading";
+        row.textContent = plainNotesText(heading[1]);
+      } else if (isBullet(line)) {
+        row.className = "rose-notes-bullet";
+        row.style.marginLeft = `${Math.min(3, Math.floor(/^\s*/.exec(line)[0].length / 2)) * 12}px`;
+        row.textContent = plainNotesText(line.replace(/^\s*[-*\u2022]\s+/, ""));
+      } else if (isBullet(next) && line.trim().length <= 60 && !/[.!?]$/.test(line.trim())) {
+        // A short line above a list is its title ("Highlights", "Fixes")
+        row.className = "rose-notes-heading";
+        row.textContent = plainNotesText(line.replace(/:$/, ""));
+      } else {
+        row.textContent = plainNotesText(line);
+      }
+      text.appendChild(row);
+    });
+    listContainer.appendChild(text);
   }
 
   // Manage Mods only offers the categories Rose says have a mod added (null until it answers)
@@ -6201,10 +6523,11 @@
       // A Rose that closes mid-import never answers it
       bridge.onDisconnect(hideModImportLoading);
       bridge.subscribe("manage-categories-response", handleManageCategoriesResponse);
+      bridge.subscribe("release-notes", renderReleaseNotes);
       bridge.subscribe("mods-refresh-state", handleModsRefreshState);
       bridge.subscribe("mods-refresh-progress", handleModsRefreshProgress);
       bridge.subscribe("mods-refresh-result", handleModsRefreshResult);
-      bridge.subscribe("phase-change", requestModsRefreshState);
+      bridge.subscribe("phase-change", handleModsRefreshPhase);
       bridge.subscribe("manage-champion-mods-response", handleManageSkinModsResponse);
       bridge.subscribe("manage-category-mods-response", handleManageCategoryModsResponse);
       bridge.subscribe("champion-mod-image-updated", handleChampionModImageUpdated);

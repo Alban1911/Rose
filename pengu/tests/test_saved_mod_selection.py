@@ -66,6 +66,8 @@ class SavedModCase(unittest.TestCase):
         self.handler._send_response = lambda message: self.sent.append(json.loads(message))
         self.linked = []
         for target, kwargs in (
+            # The saved selection these tests write is a file of their own, never the user's
+            ("utils.core.mod_historic._mod_historic_file_path", {"return_value": root / "mod_historic.json"}),
             ("injection.mods.mod_source.link_or_extract", {"side_effect": self.link}),
             ("utils.core.mod_historic.write_historic_mod", {}),
             ("utils.core.mod_historic.clear_historic_mod", {}),
@@ -236,6 +238,72 @@ class ModsToRefreshTests(SavedModCase):
         self.assertEqual(len(self.placed), 1)
         result = next(m for m in self.sent if m["type"] == "mods-refresh-result")
         self.assertTrue(result["stopped"])
+
+    def test_a_refresh_the_user_stops_finishes_the_mod_it_is_on(self):
+        def place_now(path, progress=None):
+            self.placed.append(Path(path).name)
+            self.stale.discard(Path(path).name)
+            self.handler._handle_stop_mods_refresh({})  # Stop, while the first is refreshed
+            return SimpleNamespace(placed=True, left_out=[])
+
+        self.injector.backend.place_now = place_now
+        self.run_refresh({"all": True})
+        self.assertEqual(len(self.placed), 1)
+        progress = [m for m in self.sent if m["type"] == "mods-refresh-progress"]
+        self.assertEqual([(m["done"], m["total"], m["stopping"]) for m in progress], [(0, 2, False), (0, 2, True)])
+        result = next(m for m in self.sent if m["type"] == "mods-refresh-result")
+        self.assertEqual((result["refreshed"], result["total"], result["stopped"], result["stoppedBy"]),
+                         (1, 2, True, "user"))
+        self.assertEqual(len(self.sent[-1]["mods"]), 1)  # the other still needs it
+        # The next refresh is not stopped by the last one's Stop
+        self.injector.backend.place_now = lambda path, progress=None: self.stale.discard(Path(path).name) or SimpleNamespace(placed=True)
+        self.run_refresh({"all": True})
+        self.assertEqual(self.sent[-1]["mods"], [])
+
+    def test_stop_without_a_refresh_does_nothing(self):
+        self.handler._handle_stop_mods_refresh({})
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.handler._refresh_stop_asked)
+
+    def test_a_running_refresh_tells_how_far_it_is(self):
+        seen = []
+
+        def place_now(path, progress=None):
+            seen.append(self.handler._refresh_state())
+            self.stale.discard(Path(path).name)
+            return SimpleNamespace(placed=True, left_out=[])
+
+        self.injector.backend.place_now = place_now
+        self.run_refresh({"all": True})
+        self.assertEqual([(s["running"], s["progress"]["done"], s["progress"]["total"]) for s in seen],
+                         [(True, 0, 2), (True, 1, 2)])
+        self.assertNotIn("progress", self.sent[-1])
+
+    def test_the_mods_of_every_game_go_first_and_the_saved_selection_is_restored(self):
+        """A champion's mod is then placed around them, and the wheel counts
+        them before it is opened"""
+        order = []
+
+        def place_now(path, progress=None):
+            order.append(Path(path).name)
+            self.stale.discard(Path(path).name)
+            return SimpleNamespace(placed=True, left_out=[])
+
+        self.injector.backend.place_now = place_now
+        self.handler.shared_state.selected_map_mods = {}
+        from utils.core import mod_historic
+        self.assertEqual(mod_historic._mod_historic_file_path().parent, self.storage.mods_root.parent)
+        with patch("utils.core.mod_historic.get_historic_map_mods", return_value={11: "maps/Rift.fantome"}):
+            self.run_refresh({"all": True})
+        self.assertEqual(order, ["Rift.fantome", "Arcane Ezreal.fantome"])
+        types = [m["type"] for m in self.sent]
+        self.assertLess(types.index("maps-response"), types.index("mods-refresh-result"))
+        told = next(m for m in self.sent if m["type"] == "maps-response")
+        self.assertEqual(told["selected"], {"11": "maps/Rift.fantome"})
+        # Asked for before the champion's mod is refreshed
+        skin_progress = next(i for i, m in enumerate(self.sent)
+                             if m["type"] == "mods-refresh-progress" and m["name"] == "Arcane Ezreal")
+        self.assertLess(types.index("maps-response"), skin_progress)
 
     def test_a_path_outside_the_mods_folder_is_not_refreshed(self):
         self.run_refresh({"ids": ["../../outside.fantome", "skins/81000/nothing.fantome"]})

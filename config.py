@@ -232,7 +232,7 @@ SKIN_THRESHOLD_MS_DEFAULT = 300             # Time before loadout ends to write 
 # matchmade game, see injection.config.base_skin_tracker).
 INJECTION_THRESHOLD_MIN_S = 0.35
 INJECTION_THRESHOLD_MAX_S = 2.0
-INJECTION_THRESHOLD_DEFAULT_S = 1.0
+INJECTION_THRESHOLD_DEFAULT_S = 0.5
 
 
 def clamp_injection_threshold(value) -> float:

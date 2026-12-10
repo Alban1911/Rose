@@ -861,10 +861,9 @@ class PatchBuilder:
         # slot it lends, a file left out for being another map's. Its plan is
         # then kept for this map only (plans.package_keys)
         self.map_dependent = False
-        # The group placed first (add_base), if any: a package after it whose
-        # own plan takes one of its slots is placed around it, and that
-        # placement kept for this group
-        self.context: Optional[str] = None
+        # Only kept placements are used: a package without one that fits is
+        # left out, where placing it anew takes seconds (add_kept)
+        self.kept_only = False
         self._game_index = None
         self._game_reader = None
         self.skins: List[str] = []
@@ -984,26 +983,30 @@ class PatchBuilder:
 
     def add(self, package_path: Path) -> bool:
         """Place one package; False (and the patch unchanged) when it cannot be placed.
-        Raises BuildCancelled when the build is called off."""
+        Raises BuildCancelled when the build is called off.
+
+        A package keeps several placements (plans.py): its own, made alone,
+        and those made around other packages or from another state of the
+        map's BIN. One is used whenever its slots are free in this build and,
+        if it edits the map's BIN, the BIN is as it found it: a placement made
+        next to a whole selection serves every smaller one, so selecting or
+        deselecting a mod places nothing again."""
         self.check()
         keys: List[str] = []
-        around: Optional[str] = None  # its key when it has to be placed around the group
+        tag = self._map_bin_tag()
         if self.plans is not None:
-            from .plans import package_keys
+            from .plans import package_keys, variant_keys
 
             keys = package_keys(Path(package_path), self.map_id)
-            lookup = list(keys)
-            if self.context and keys:
-                around = hashlib.sha1(f"{keys[0]}@{self.context}".encode()).hexdigest()[:24]
-                lookup.insert(0, around)
-            taken = False
-            for key in lookup:
-                done = self._place_planned(key, Path(package_path).name)
-                if done:
+            # Its own placement, those made around other packages (whatever
+            # the map's BIN is: they leave it alone), then those that edit the
+            # map's BIN from the state it is in
+            others = variant_keys(keys[0], "") + (variant_keys(keys[0], tag) if tag else []) if keys else []
+            for key in keys + others:
+                if self._place_planned(key, Path(package_path).name, tag):
                     return True
-                taken = taken or done is None
-            if not taken:
-                around = None  # no plan of it meets the group's slots: its own plan is kept
+        if self.kept_only:
+            return False
         self.map_dependent = False
         before = (set(self.used_pool), set(self.used_slots), self.map_bin, self.map_rebuilt)
         try:
@@ -1041,21 +1044,71 @@ class PatchBuilder:
         self.map_bin = map_bin
         self.map_rebuilt = self.map_rebuilt or bool(rebuilt and rebuilt[0])
         self.skins.append(Path(package_path).name)
-        # Kept for the next builds, unless it shares the map's BIN (that one is
-        # made with every package editing it, when the patch is made)
-        if keys and self.map_bin is before[2] and self.map_rebuilt == before[3]:
-            from .plans import Plan
-
-            try:
-                index = self.game_index()
-                # For any map, unless the map played a part in it; for this
-                # group only when it was placed around it
-                self.plans.put(around or (keys[0] if self.map_dependent else keys[-1]), Plan(
-                    list(chunks), used_pool - before[0], used_slots - before[1],
-                    {w: index.toc_id(w) for w in {os.path.abspath(w) for w, _s, _d in chunks}}))
-            except OSError as e:
-                log.debug(f"[WADALIGN] Could not keep {Path(package_path).name}'s placement: {e}")
+        if keys:
+            self._keep_placement(keys, tag, chunks, used_pool - before[0], used_slots - before[1], before)
         return True
+
+    def add_kept(self, package_path: Path) -> bool:
+        """Place one package from a placement it keeps, or not at all (the
+        patch unchanged): nothing is placed anew, so this takes milliseconds
+        where add may take seconds. When it edits the map's BIN, the BIN must
+        find its slots too."""
+        state = (set(self.used_pool), set(self.used_slots),
+                 {k: (path, list(chunks)) for k, (path, chunks) in self.chunks_by_wad.items()},
+                 self.map_bin, self.map_rebuilt, list(self.skins), self._map_bin_reserved)
+        kept_only, self.kept_only = self.kept_only, True
+        try:
+            if not self.add(package_path):
+                return False
+            edited = self.map_bin is not state[3] and self.map_bin is not None and self.map_bin[3] != self.map_bin[2]
+            if edited and self.map_rebuilt and self._place_map_bin() is None:
+                (self.used_pool, self.used_slots, self.chunks_by_wad, self.map_bin, self.map_rebuilt,
+                 self.skins, self._map_bin_reserved) = state
+                return False
+            return True
+        finally:
+            self.kept_only = kept_only
+
+    def _map_bin_tag(self) -> str:
+        """What tells the state of the map's BIN: empty while it is the game's
+        own, else a hash of its bytes as the packages placed so far leave it."""
+        if self.map_bin is None or self.map_bin[3] == self.map_bin[2]:
+            return ""
+        return hashlib.sha1(self.map_bin[3]).hexdigest()[:16]
+
+    def _keep_placement(self, keys: List[str], tag: str, chunks, used_pool, used_slots, before) -> None:
+        """Keep the placement just made, for the next builds: under the
+        package's own key when it was made alone on the game's own BIN and
+        leaves it alone; else as one of its variants (plans.variant_keys),
+        with the map's BIN as it leaves it."""
+        from .plans import Plan, variant_keys
+
+        try:
+            index = self.game_index()
+            edits_bin = self.map_bin is not before[2] or self.map_rebuilt != before[3]
+            tables = {w: index.toc_id(w) for w in {os.path.abspath(w) for w, _s, _d in chunks}}
+            meta: Dict[str, object] = {}
+            attachment = b""
+            if edits_bin and self.map_bin is not None:
+                attachment = self.map_bin[3]
+                meta = {"map_wad": os.path.relpath(self.map_bin[0], self.final_dir).replace(os.sep, "/"),
+                        "map_rebuilt": bool(self.map_rebuilt), "bin_before": tag}
+                tables[os.path.abspath(self.map_bin[0])] = index.toc_id(self.map_bin[0])
+            tables.setdefault(self.global_wad, index.toc_id(self.global_wad))  # of this game version, whatever it writes
+            alone = not before[0] and not before[1] and not tag
+            own = keys[0] if self.map_dependent else keys[-1]
+            if alone and not edits_bin:
+                key = own
+            else:
+                # The first variant not kept yet, else the oldest is replaced.
+                # One that leaves the map's BIN alone serves whatever its state
+                variants = variant_keys(keys[0], tag if edits_bin else "")
+                free = [k for k in variants if not self.plans.is_current(k, index.toc_id)]
+                key = free[0] if free else self.plans.oldest(variants)
+            self.check()  # nothing read once the build was called off is kept
+            self.plans.put(key, Plan(list(chunks), set(used_pool), set(used_slots), tables, meta, attachment))
+        except OSError as e:
+            log.debug(f"[WADALIGN] Could not keep a placement: {e}")
 
     def is_champion_package(self, package_path: Path) -> bool:
         """Whether the package has files for a champion's WADs (a skin, a
@@ -1069,95 +1122,55 @@ class PatchBuilder:
         return False
 
     def add_base(self, packages: List[Path]) -> List[bool]:
-        """Place, as one, the packages every game of a selection shares (the
-        map, font, announcer, interface mods: all but the champion's), and keep
-        their combined placement (plans.group_key) with the map's BIN as they
-        leave it: the next build with the same ones on this map only reads it
-        back, where each game placed anew those that edit the map's BIN.
-        Whether each was placed. Only on a builder nothing was added to."""
-        packages = [Path(p) for p in packages]
-        if not packages:
-            return []
-        key = None
-        if self.plans is not None and not self.chunks_by_wad and not self.skins and self.map_bin is None:
-            from .plans import group_key, package_key
+        """Place the packages every game of a selection shares (the map, font,
+        announcer, interface mods: all but the champion's), each from its own
+        kept placement (add), in an order that only depends on the packages:
+        the map's BIN then goes through the same states whichever of them are
+        selected with it. Whether each was placed."""
+        from .plans import package_key
 
-            keys = [package_key(p, self.map_id) for p in packages]
-            if all(keys):
-                key = group_key(keys, self.map_id)
-                plan = self.plans.get(key, self.game_index().toc_id)
-                if plan is not None and self._load_group(plan, packages):
-                    self.context = key
-                    log.debug(f"[WADALIGN] Placed {len(packages)} package(s) from their kept placement together: "
-                              f"{len(plan.chunks)} slot(s)")
-                    return [bool(ok) for ok in plan.meta["placed"]]
-        placed = [self.add(p) for p in packages]
-        if key is not None:
-            self._save_group(key, placed)
-            self.context = key
+        packages = [Path(p) for p in packages]
+        order = sorted(range(len(packages)), key=lambda i: (package_key(packages[i], None) or "", i))
+        placed = [False] * len(packages)
+        for i in order:
+            placed[i] = self.add(packages[i])
         return placed
 
-    def _save_group(self, key: str, placed: List[bool]) -> None:
-        from .plans import Plan
-
-        try:
-            index = self.game_index()
-            chunks = [(path, slot, data) for path, rows in self.chunks_by_wad.values() for slot, data in rows]
-            wads = {os.path.abspath(w) for w, _s, _d in chunks}
-            meta: Dict[str, object] = {"group": True, "placed": [bool(ok) for ok in placed],
-                                       "map_rebuilt": bool(self.map_rebuilt)}
-            attachment = b""
-            if self.map_bin is not None and self.map_bin[3] != self.map_bin[2]:
-                attachment = self.map_bin[3]
-                meta["map_wad"] = os.path.relpath(self.map_bin[0], self.final_dir).replace(os.sep, "/")
-                wads.add(os.path.abspath(self.map_bin[0]))
-            wads.add(self.global_wad)  # a group with nothing to write is still of this game version
-            self.plans.put(key, Plan(chunks, set(self.used_pool), set(self.used_slots),
-                                     {w: index.toc_id(w) for w in wads}, meta, attachment))
-        except OSError as e:
-            log.debug(f"[WADALIGN] Could not keep the packages' placement together: {e}")
-
-    def _load_group(self, plan, packages: List[Path]) -> bool:
-        placed = plan.meta.get("placed")
-        if not plan.meta.get("group") or not isinstance(placed, list) or len(placed) != len(packages):
-            return False
-        map_bin = None
-        if plan.attachment:
-            if self.map_id is None or not plan.meta.get("map_wad"):
-                return False
-            map_wad = os.path.abspath(self.final_dir / str(plan.meta["map_wad"]))
-            slot = self._slots(map_wad)[0].get(path_hash(f"data/maps/shipping/map{self.map_id}/map{self.map_id}.bin"))
-            if slot is None:
-                return False
-            with open(map_wad, "rb") as fh:
-                fh.seek(slot["off"])
-                chunk = fh.read(slot["csz"])
-            if holds_patch(chunk):
-                return False  # the game's own BIN is not there to start from
-            map_bin = (map_wad, slot, decompress(chunk), plan.attachment)
-        for wad_path, slot, data in plan.chunks:
-            self.chunks_by_wad.setdefault(_wkey(wad_path), (os.path.abspath(wad_path), []))[1].append((slot, data))
-        self.used_pool |= plan.used_pool
-        self.used_slots |= plan.used_slots
-        self.skins += [p.name for p, ok in zip(packages, placed) if ok]
-        if map_bin is not None:
-            self.map_bin = map_bin
-        self.map_rebuilt = self.map_rebuilt or bool(plan.meta.get("map_rebuilt"))
-        return True
-
-    def _place_planned(self, key: str, label: str) -> Optional[bool]:
-        """Places a package from its kept placement: when it was made on this
-        game version and none of its slots is taken in this build. False when
-        it has none, None when it has one whose slots are taken."""
+    def _place_planned(self, key: str, label: str, tag: str = "") -> bool:
+        """Places a package from the placement kept under *key*: when it was
+        made on this game version, none of its slots is taken in this build,
+        and the map's BIN, if it edits it, is in the state it was made from
+        (*tag*). False otherwise."""
         plan = self.plans.get(key, self.game_index().toc_id)
         if plan is None or plan.meta.get("group"):
             return False
         if plan.used_pool & self.used_pool or plan.used_slots & self.used_slots:
-            return None
+            return False
+        map_bin = None
+        if plan.attachment:
+            if plan.meta.get("bin_before", "") != tag or self.map_id is None or not plan.meta.get("map_wad"):
+                return False
+            if self.map_bin is not None:
+                map_bin = self.map_bin[:3] + (plan.attachment,)
+            else:
+                map_wad = os.path.abspath(self.final_dir / str(plan.meta["map_wad"]))
+                slot = self._slots(map_wad)[0].get(
+                    path_hash(f"data/maps/shipping/map{self.map_id}/map{self.map_id}.bin"))
+                if slot is None:
+                    return False
+                with open(map_wad, "rb") as fh:
+                    fh.seek(slot["off"])
+                    chunk = fh.read(slot["csz"])
+                if holds_patch(chunk):
+                    return False  # the game's own BIN is not there to start from
+                map_bin = (map_wad, slot, decompress(chunk), plan.attachment)
         for wad_path, slot, data in plan.chunks:
             self.chunks_by_wad.setdefault(_wkey(wad_path), (os.path.abspath(wad_path), []))[1].append((slot, data))
         self.used_pool |= plan.used_pool
         self.used_slots |= plan.used_slots
+        if map_bin is not None:
+            self.map_bin = map_bin
+            self.map_rebuilt = self.map_rebuilt or bool(plan.meta.get("map_rebuilt"))
         self.skins.append(label)
         log.debug(f"[WADALIGN] Placed {label} from its kept placement: {len(plan.chunks)} slot(s)")
         return True

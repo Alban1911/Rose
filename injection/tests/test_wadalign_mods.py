@@ -842,25 +842,87 @@ class FontHostTests(ModCase):
 
 
 class GroupTests(ModCase):
-    """The mods every game shares are placed as one group, kept and read back."""
+    """The mods every game shares are placed one by one, each from its own
+    kept placement: selecting or deselecting one places nothing again."""
 
-    def test_a_group_is_read_back_and_a_package_after_it_keeps_its_own_plan(self):
-        plans = self.root / "plans"
-        font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 1)}})
-        rift = mod_package(self.root / "rift.fantome", {"Map11.wad.client": {MAP_BIN: prop(size=5000)}})
+    def setUp(self):
+        super().setUp()
+        self.plans = self.root / "plans"
+        self.font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 1)}})
+        self.rift = mod_package(self.root / "rift.fantome", {"Map11.wad.client": {MAP_BIN: prop(size=5000)}})
 
-        def build(packages):
-            b = PatchBuilder(self.final, 11, plan_dir=plans)
-            self.assertEqual(b.add_base(packages), [True] * len(packages))
-            return b, [(Path(w.game).name, [(s.off, s.data) for s in w.slots]) for w in b.patch().wads]
-        _b, first = build([font, rift])
-        with patch.object(mods_module.ModPlacer, "place", side_effect=AssertionError("placed again")):
-            b, again = build([font, rift])
+    def build(self, packages):
+        b = PatchBuilder(self.final, 11, plan_dir=self.plans)
+        self.assertEqual(b.add_base(packages), [True] * len(packages))
+        return b, {Path(w.game).name: [(s.off, s.data) for s in w.slots] for w in b.patch().wads}
+
+    def placing_nothing(self):
+        return patch.object(mods_module.ModPlacer, "place", side_effect=AssertionError("placed again"))
+
+    def test_the_same_selection_is_read_back(self):
+        _b, first = self.build([self.font, self.rift])
+        with self.placing_nothing():
+            b, again = self.build([self.font, self.rift])
         self.assertEqual(again, first)
-        self.assertEqual(b.skins, ["font.fantome", "rift.fantome"])
-        # Another order or another set is another group
-        with patch.object(PatchBuilder, "_load_group", side_effect=AssertionError("read back")):
-            build([rift, font])
+        self.assertEqual(sorted(b.skins), ["font.fantome", "rift.fantome"])
+
+    def test_the_order_they_are_given_in_changes_nothing(self):
+        _b, first = self.build([self.font, self.rift])
+        with self.placing_nothing():
+            _b, again = self.build([self.rift, self.font])
+        self.assertEqual(again, first)
+
+    def test_deselecting_one_places_nothing_again(self):
+        _b, both = self.build([self.font, self.rift])
+        with self.placing_nothing():
+            _b, font_only = self.build([self.font])
+            _b, rift_only = self.build([self.rift])
+        self.assertEqual(sorted(font_only), ["Bootstrap.windows.wad.client"])
+        self.assertIn("Map11.wad.client", rift_only)
+        # Each writes what it wrote with the other
+        for alone in (font_only, rift_only):
+            for name, slots in alone.items():
+                self.assertEqual([s for s in both[name] if s in slots], slots)
+
+    def test_selecting_another_keeps_the_placements_of_those_that_were(self):
+        _b, font_only = self.build([self.font])
+        placed = []
+        real = mods_module.ModPlacer.place
+
+        def place(placer, files):
+            placed.append(placer.label)
+            return real(placer, files)
+
+        with patch.object(mods_module.ModPlacer, "place", place):
+            _b, both = self.build([self.font, self.rift])
+        self.assertEqual(placed, ["rift.fantome"])  # the font is read back
+        for name, slots in font_only.items():
+            self.assertEqual(both[name], slots)
+
+    def test_kept_placements_alone_build_what_was_placed_before_and_nothing_else(self):
+        """The patch ready before a build of seconds: a package is read back or left out"""
+        _b, font_only = self.build([self.font])
+        with self.placing_nothing():
+            b = PatchBuilder(self.final, 11, plan_dir=self.plans)
+            self.assertTrue(b.add_kept(self.font))
+            self.assertFalse(b.add_kept(self.rift))  # never placed: not placed now
+            self.assertFalse(b.kept_only)
+        self.assertEqual(b.skins, ["font.fantome"])
+        self.assertEqual({Path(w.game).name: [(s.off, s.data) for s in w.slots] for w in b.patch().wads}, font_only)
+
+    def test_a_kept_placement_whose_slots_are_taken_leaves_the_patch_as_it_was(self):
+        _b, _both = self.build([self.font, self.rift])
+        b = PatchBuilder(self.final, 11, plan_dir=self.plans)
+        self.assertTrue(b.add_kept(self.rift))
+        before = (set(b.used_pool), set(b.used_slots), list(b.skins), b.map_bin)
+        taken = PatchBuilder(self.final, 11, plan_dir=self.plans)
+        taken.add_kept(self.font)
+        b.used_slots |= taken.used_slots  # another package holds the font's slots
+        b.used_pool |= taken.used_pool
+        with self.placing_nothing():
+            self.assertFalse(b.add_kept(self.font))
+        self.assertEqual((b.used_pool - taken.used_pool, b.used_slots - taken.used_slots, b.skins, b.map_bin),
+                         (before[0] - taken.used_pool, before[1] - taken.used_slots, before[2], before[3]))
 
     def test_the_shared_slots_have_two_sides_so_placements_made_apart_do_not_meet(self):
         hosts = [f"assets/ux/tft/side_{i}.tex" for i in range(24)]
@@ -903,6 +965,113 @@ class PlanTests(ModCase):
         b = PatchBuilder(self.final, 12, plan_dir=plans)
         self.assertTrue(b.add(rift))
         self.assertEqual(b.patch().wads, [])  # placed anew for map 12: nothing of it is for that map
+
+    def small_patch(self, changed=None):
+        """The game gets a small patch: Bootstrap has one more file (its slots move), and *changed* differs."""
+        import os
+        import time
+        boot = self.final / "Bootstrap.windows.wad.client"
+        files = {
+            path_hash(FONT_SMALL): make_frame(noise(3000, 2), 3),
+            path_hash(FONT_BIG): make_frame(noise(9000, 3), 3),
+            path_hash(FONT_CONFIG): make_frame(noisy_prop([FONT_SMALL, FONT_BIG], seed=11), 3),
+            path_hash("assets/ux/fonts/another.ttf"): make_frame(noise(700, 8), 3),
+        }
+        if changed:
+            files[path_hash(changed)] = make_frame(noise(9000, 77), 3)
+        make_wad(boot, files)
+        os.utime(boot, ns=(time.time_ns(), time.time_ns() + 10**9))
+
+    def slots_of(self, patch_):
+        return [(Path(w.game).name, [s.data for s in w.slots]) for w in patch_.wads]
+
+    def test_a_small_patch_that_leaves_its_slots_alone_keeps_the_placement(self):
+        """A mod is not refreshed at every small patch of the game: only when
+        a file it writes changed. Its slots are found again where they moved."""
+        import injection.wadalign.plans as plans_module
+        from injection.wadalign.wad import wad_toc_file
+
+        plans = self.root / "plans"
+        boot = self.final / "Bootstrap.windows.wad.client"
+        font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 1)}})
+        first = self.build(font, plans)
+        was_at = wad_toc_file(str(boot))[1][path_hash(FONT_BIG)]["off"]
+        self.small_patch()
+        now_at = wad_toc_file(str(boot))[1][path_hash(FONT_BIG)]["off"]
+        self.assertNotEqual(now_at, was_at, "the patch moved the slot")
+        for session in ("the same session", "a new one"):
+            with self.subTest(session), \
+                    patch.object(mods_module.ModPlacer, "place", side_effect=AssertionError("placed anew")):
+                b = PatchBuilder(self.final, 11, plan_dir=plans)
+                key = plans_module.package_keys(font, 11)[-1]
+                self.assertTrue(b.plans.is_current(key, b.game_index().toc_id))  # no refresh asked
+                self.assertTrue(b.add(font))
+                again = b.patch()
+                self.assertEqual(self.slots_of(again), self.slots_of(first))
+                self.assertEqual([s.off for w in again.wads for s in w.slots], [now_at])
+            plans_module._CACHES.clear()
+
+    def test_a_small_patch_to_a_file_it_writes_drops_the_placement(self):
+        import injection.wadalign.plans as plans_module
+
+        plans = self.root / "plans"
+        font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 1)}})
+        first = self.build(font, plans)
+        self.small_patch(changed=FONT_BIG)
+        plans_module._CACHES.clear()
+        b = PatchBuilder(self.final, 11, plan_dir=plans)
+        self.assertFalse(b.plans.is_current(plans_module.package_keys(font, 11)[-1], b.game_index().toc_id))
+        self.assertTrue(b.add(font))  # placed anew, on the file as it is now
+        self.assertNotEqual(self.slots_of(b.patch()), self.slots_of(first))
+
+    def test_a_new_game_version_drops_every_placement(self):
+        import injection.wadalign.plans as plans_module
+
+        plans = self.root / "plans"
+        font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {FONT_BIG: ttf(6000, 1)}})
+        with patch.object(plans_module, "game_version", return_value="16.24"):
+            self.build(font, plans)
+            b = PatchBuilder(self.final, 11, plan_dir=plans)
+            key = plans_module.package_keys(font, 11)[-1]
+            self.assertTrue(b.plans.is_current(key, b.game_index().toc_id))
+        plans_module._CACHES.clear()
+        with patch.object(plans_module, "game_version", return_value="16.25"):
+            b = PatchBuilder(self.final, 11, plan_dir=plans)
+            self.assertFalse(b.plans.is_current(key, b.game_index().toc_id))
+            self.assertIsNone(b.plans.get(key, b.game_index().toc_id))
+
+    def test_a_package_with_nothing_kept_is_tried_again_when_its_wad_changes(self):
+        import injection.wadalign.plans as plans_module
+
+        boot = str(self.final / "Bootstrap.windows.wad.client")
+        cache = plans_module.PlanCache(self.root / "plans", self.final)
+        toc_id = PatchBuilder(self.final, 11).game_index().toc_id
+        cache.mark_done("nothing-kept", {boot: toc_id(boot)})
+        self.assertTrue(cache.is_current("nothing-kept", toc_id))
+        self.small_patch()
+        self.assertFalse(cache.is_current("nothing-kept", toc_id))
+
+    def test_a_placement_that_keeps_the_maps_bin_does_not_outlive_the_maps_wad(self):
+        """The BIN it keeps was made from the game's: not after that changed"""
+        import os
+        import time
+        import injection.wadalign.plans as plans_module
+
+        map_wad = self.final / "Maps" / "Shipping" / "Map11.wad.client"
+        boot = str(self.final / "Bootstrap.windows.wad.client")
+        toc_id = PatchBuilder(self.final, 11).game_index().toc_id
+        cache = plans_module.PlanCache(self.root / "plans", self.final)
+        tables = {boot: toc_id(boot), str(map_wad): toc_id(str(map_wad))}
+        for key, meta, attachment in (("edits-the-bin", {"map_wad": "Maps/Shipping/Map11.wad.client"}, b"the BIN"),
+                                      ("leaves-it", {}, b"")):
+            cache.put(key, plans_module.Plan([], set(), set(), dict(tables), meta, attachment))
+            self.assertTrue(cache.is_current(key, toc_id))
+        make_wad(map_wad, {path_hash(MAP_BIN): make_frame(noise(1500, 9), 3),
+                           path_hash("data/maps/another.bin"): make_frame(noise(300, 5), 3)})
+        os.utime(map_wad, ns=(time.time_ns(), time.time_ns() + 10**9))
+        for cache in (cache, plans_module.PlanCache(self.root / "plans", self.final)):  # from memory, from disk
+            self.assertFalse(cache.is_current("edits-the-bin", toc_id))
+            self.assertTrue(cache.is_current("leaves-it", toc_id))  # it writes no slot of that WAD
 
     def test_a_kept_placement_gives_the_same_patch_and_a_game_update_drops_it(self):
         import injection.wadalign.plans as plans_module

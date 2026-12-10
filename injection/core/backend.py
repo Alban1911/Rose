@@ -120,8 +120,12 @@ def place_and_keep(final_dir: Path, package: Path, map_id: Optional[int] = None,
         kept = any(plans.is_current(key, index.toc_id) for key in keys)
         if keys and not kept:
             # Nothing to keep (it edits the map's BIN, or none of it places): not
-            # tried again on this map before the game updates (its Global table stands for it)
-            plans.mark_done(keys[0], {global_wad: index.toc_id(global_wad)})
+            # tried again on this map before the game updates the WADs it is for
+            # (Global when it is for none the game has)
+            from ..wadalign.mods import package_wads
+
+            own = {wad for wad in map(builder.game_wad, package_wads(package)) if wad} or {global_wad}
+            plans.mark_done(keys[0], {wad: index.toc_id(wad) for wad in own})
         return placed, kept, builder.map_dependent
 
     notes = _LeftOutNotes()
@@ -235,6 +239,25 @@ def add_all(builder: PatchBuilder, packages: List[Path]) -> List[int]:
     return sorted(placed)
 
 
+def add_kept(builder: PatchBuilder, packages: List[Path], only_champions: bool = False) -> Tuple[List[int], int]:
+    """Adds to a new builder what the placements kept give without placing
+    anything (PatchBuilder.add_kept: milliseconds): the champion's packages
+    first (the skin), then each other package whose own kept placement fits
+    beside them. The indexes of the packages placed, and how many of them are
+    the champion's. Nothing when the champion has packages and none is kept."""
+    from ..wadalign.plans import package_key
+
+    champions = [i for i, package in enumerate(packages) if builder.is_champion_package(package)]
+    placed = [i for i in champions if builder.add_kept(packages[i])]
+    if (champions and not placed) or only_champions:
+        return placed, len(placed)
+    held = len(placed)
+    others = sorted((i for i in range(len(packages)) if i not in champions),
+                    key=lambda i: (package_key(packages[i], None) or "", i))
+    placed += [i for i in others if builder.add_kept(packages[i])]
+    return sorted(placed), held
+
+
 def index_dir() -> Path:
     """Where the game's object index is kept (rebuilt once per game patch)."""
     return state_dir() / "index"
@@ -291,6 +314,7 @@ class _Prepared:
     key: Tuple
     patch: Patch
     placed: List[int]  # the indexes of the packages it holds
+    champions: int = 0  # how many of them are a champion's (the skin)
 
 
 def _packages_key(packages: List[Path], map_id: Optional[int]) -> Optional[Tuple]:
@@ -421,12 +445,16 @@ class WadAlignBackend:
         # holding only mods still selected is written (_take_ready_part)
         self._ready_parts: List[_Prepared] = []
         self._prepare_wanted: Optional[Callable[[], List[Path]]] = None
+        # A build ahead replaced by a smaller selection finishes the package it is placing (prepare)
+        self._prepare_finishes = False
         self._prepare_wake = threading.Condition()
         self._prepare_worker: Optional[threading.Thread] = None
         # Set by the injection while it waits for the files: a build ahead stops then
         self._prepare_cancel = threading.Event()
         # A newer selection replaced the one being built ahead: that build stops
         self._prepare_superseded = threading.Event()
+        # The threshold waits for the build under way only while it reads kept placements back
+        self._prepare_hurry = threading.Event()
         self._preparing_key: Optional[Tuple] = None
         self._planning: Optional[threading.Thread] = None
         self._plan_queue: List[Path] = []
@@ -515,16 +543,20 @@ class WadAlignBackend:
             return game.may_run()
 
         # A build ahead of other packages stops now: the game starts soon. One of
-        # these very packages goes on (it is further along than a new build),
-        # unless a part of the selection is ready to write: a build still
-        # running at the threshold ends after the game has started
+        # these very packages goes on (it is further along than a new build).
+        # When a part of the selection is ready to write, it goes on only
+        # while it reads kept placements back (milliseconds, and the whole
+        # selection): one that places a package anew would end after the game
+        # has started
         wanted_key = _packages_key(packages, self.map_id_source())
         ready = self._prepared is not None and self._prepared.key == wanted_key
-        if (self._preparing_key is None or self._preparing_key != wanted_key
-                or (not ready and self._best_ready_part(packages)[0] is not None)):
+        if self._preparing_key is None or self._preparing_key != wanted_key:
             self._prepare_cancel.set()
+        elif not ready and self._best_ready_part(packages)[0] is not None:
+            self._prepare_hurry.set()
         with _FILES_LOCK:
             self._prepare_cancel.clear()
+            self._prepare_hurry.clear()
             if self._closing:
                 log.info("[BACKEND] Rose is closing: nothing applied")
                 return False
@@ -560,6 +592,13 @@ class WadAlignBackend:
                     log.warning(f"[BACKEND] The selection was not ready in time: applying {', '.join(patch.skins)}; "
                                 f"not in this game: {', '.join(missing)}")
             self._ready_parts = []
+            if patch is None:
+                # Nothing ready: what the kept placements give in milliseconds,
+                # before a build of seconds that the game would not wait for
+                patch, missing = self._build_from_kept(packages)
+                if patch is not None and missing:
+                    log.warning(f"[BACKEND] The selection was not ready in time: applying {', '.join(patch.skins)}; "
+                                f"not in this game: {', '.join(missing)}")
             if patch is None:
                 patch = self._build(packages)
                 if patch is None:
@@ -608,6 +647,31 @@ class WadAlignBackend:
                  f"({built}, write {(t_end - t_apply) * 1000:.0f} ms, {(t_end - t0) * 1000:.0f} ms in all)")
         return True
 
+    def _build_from_kept(self, packages: List[Path]) -> Tuple[Optional[Patch], List[str]]:
+        """The patch the kept placements give for *packages* without placing
+        anything: all of them when they were placed together before, else the
+        champion's (the skin) and each other that fits beside them; and the
+        names of those it does not hold. (None, []) when they give nothing:
+        the selection is then built, which takes seconds."""
+        try:
+            def builder() -> PatchBuilder:
+                return PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None, index_dir=index_dir(),
+                                    plan_dir=plan_dir())
+            whole = builder()
+            whole.kept_only = True
+            placed = add_all(whole, packages)
+            if len(placed) < len(packages):
+                whole = builder()
+                placed, _held = add_kept(whole, packages)
+            if not placed or not whole.skins:
+                return None, []
+            patch = whole.patch()
+            patch.skins = [packages[i].name for i in placed]
+            return patch, [p.name for i, p in enumerate(packages) if i not in placed]
+        except Exception as e:  # noqa: BLE001 - the build says what is wrong
+            log.debug(f"[BACKEND] Could not build from the kept placements: {e}")
+            return None, []
+
     def _build(self, packages: List[Path]) -> Optional[Patch]:
         """The patch for *packages*, or None (logged) when none can be applied."""
         try:
@@ -642,10 +706,19 @@ class WadAlignBackend:
             if preparing is not None:
                 try:
                     wanted = [Path(p) for p in packages() if is_package(p)]
-                    same = _packages_key(wanted, self.map_id_source()) == preparing
+                    key = _packages_key(wanted, self.map_id_source())
                 except Exception:  # noqa: BLE001 - the worker reads it again
-                    same = False
-                if not same:
+                    key = None
+                if key == preparing:
+                    # Put back as it was (a mod deselected, then selected again):
+                    # the build under way is the one wanted, it goes on
+                    self._prepare_superseded.clear()
+                else:
+                    # A mod was deselected: the package being placed is finished
+                    # and its placement kept (seconds of work, for a skin placed
+                    # around the others), and the smaller selection reads it back
+                    fewer = (key is not None and key[0] == preparing[0] and set(key[1]) <= set(preparing[1]))
+                    self._prepare_finishes = fewer and (self._prepare_finishes or not self._prepare_superseded.is_set())
                     self._prepare_superseded.set()
             self._prepare_wake.notify()
             if self._prepare_worker is None:
@@ -683,13 +756,40 @@ class WadAlignBackend:
             with self._prepare_wake:
                 if self._prepare_wanted is None:
                     self._prepare_superseded.clear()
-            builder = PatchBuilder(
-                self.final_dir, key[0], cache_dir=None, index_dir=index_dir(), plan_dir=plan_dir(),
-                cancelled=lambda: self._prepare_cancel.is_set() or self._prepare_superseded.is_set())
+                    self._prepare_finishes = False
+
+            def builder_now() -> PatchBuilder:
+                return PatchBuilder(
+                    self.final_dir, key[0], cache_dir=None, index_dir=index_dir(), plan_dir=plan_dir(),
+                    cancelled=lambda: self._prepare_cancel.is_set() or (
+                        self._prepare_hurry.is_set() and not reading_back) or (
+                        self._prepare_superseded.is_set() and not (placing_anew and self._prepare_finishes)))
+
+            def superseded() -> None:
+                if self._prepare_superseded.is_set():
+                    raise BuildCancelled()
+            placing_anew = False
+            reading_back = True  # nothing placed anew so far: done in milliseconds
+            builder = builder_now()
             self._preparing_key = key
             try:
-                self._prepare_champions_alone(packages, key[0], builder)
+                # Read back from the placements kept, when these packages were
+                # placed together before: a build of milliseconds
+                builder.kept_only = True
                 placed = add_all(builder, packages)
+                builder.kept_only = False
+                if len(placed) < len(packages):
+                    # One of them is placed anew, which takes seconds: first
+                    # what is ready to write whatever happens meanwhile
+                    reading_back = False
+                    builder.check()  # the threshold does not wait for that
+                    self._prepare_floor(packages, key, builder)
+                    superseded()
+                    builder = builder_now()
+                    placing_anew = True
+                    placed = add_all(builder, packages)
+                    placing_anew = False
+                    superseded()  # what was placed is kept: the selection asked for since reads it back
                 if not placed:
                     return
                 patch = builder.patch()
@@ -699,7 +799,8 @@ class WadAlignBackend:
                     self.store.keep_originals(patch)
                 if self._prepared is not None:
                     self._keep_ready_part(self._prepared)  # the selection before this one
-                self._prepared = _Prepared(key, patch, placed)
+                self._prepared = _Prepared(key, patch, placed, sum(
+                    1 for i in placed if builder.is_champion_package(packages[i])))
             except BuildCancelled:
                 why = "the selection changed" if self._prepare_superseded.is_set() else "the injection goes now"
                 log.info(f"[BACKEND] Building ahead stopped after {time.perf_counter() - t0:.2f}s: {why}")
@@ -777,6 +878,15 @@ class WadAlignBackend:
                 base = [p for p in wanted if is_package(p) and not first.is_champion_package(p)]
                 if base and any(first.add_base(base)):
                     first.patch()  # places the map's BIN as they leave it, kept by its bytes
+                    # And the selection without each of them: the one that is
+                    # deselected next. Read back, but for a mod that edits the
+                    # map's BIN after the one left out, and the BIN itself
+                    for left_out in base if len(base) > 1 else []:
+                        if busy():
+                            return
+                        without = builder()
+                        if any(without.add_base([p for p in base if p != left_out])):
+                            without.patch()
                 self._base_done.add(done_key)
             except (BuildCancelled, GameFilesPatched):
                 return
@@ -903,51 +1013,60 @@ class WadAlignBackend:
         return result
 
     def _keep_ready_part(self, prepared: _Prepared) -> None:
-        """Keep a patch built ahead as a part of a later selection (three at most)."""
-        self._ready_parts = [p for p in self._ready_parts if p.key != prepared.key][-2:] + [prepared]
+        """Keep a patch built ahead as a part of a later selection (five at most)."""
+        self._ready_parts = [p for p in self._ready_parts if p.key != prepared.key][-4:] + [prepared]
 
-    def _prepare_champions_alone(self, packages: List[Path], map_id: Optional[int],
-                                 selection: PatchBuilder) -> None:
-        """Under the files lock, before a selection is built: the patch of its
-        champion's mods alone (the skin), read back from their kept placement.
-        Whatever is selected or deselected next to it in the last seconds, the
-        skin at least is ready to write. Nothing when it is not kept (a build
-        of seconds), or when a ready patch already holds no more than them."""
-        from ..wadalign.plans import shared_plans
-
+    def _prepare_floor(self, packages: List[Path], key: Tuple, selection: PatchBuilder) -> None:
+        """Under the files lock, before a selection that takes seconds is
+        built: the patches ready to write whatever is selected or deselected
+        meanwhile, read back from the placements kept. One of the champion's
+        mods alone (the skin), one of them with each other selected mod whose
+        own kept placement fits beside them. Nothing when the skin's placement
+        is not kept (a build of seconds), or for a patch that is ready already."""
         champions = [p for p in packages if selection.is_champion_package(p)]
         if not champions or len(champions) == len(packages):
             return
-        key = _packages_key(champions, map_id)
-        if key is None or any(p.key == key for p in self._ready_parts + ([self._prepared] if self._prepared else [])):
-            return
-        plans = shared_plans(plan_dir(), self.final_dir)
-        index = shared_game_index(self.final_dir, index_dir())
-        if not all(planned_for(plans, index, p, map_id or 11) for p in champions):
-            return
-        builder = PatchBuilder(self.final_dir, map_id, cache_dir=None, index_dir=index_dir(),
-                               cancelled=selection.cancelled, plan_dir=plan_dir())
-        placed = [i for i, p in enumerate(champions) if builder.add(p)]
-        if not placed:
-            return
-        patch = builder.patch()
-        self.store.keep_originals(patch)
-        self._keep_ready_part(_Prepared(key, patch, placed))
+
+        def ready(part_key: Tuple) -> bool:
+            return any(p.key == part_key for p in self._ready_parts)
+
+        def builder() -> PatchBuilder:
+            return PatchBuilder(self.final_dir, key[0], cache_dir=None, index_dir=index_dir(),
+                                cancelled=selection.cancelled, plan_dir=plan_dir())
+        skin_key, floor_key = (key[0], key[1], "skin"), (key[0], key[1], "floor")
+        if not ready(skin_key):
+            alone = builder()
+            placed, held = add_kept(alone, packages, only_champions=True)
+            if not placed:
+                return
+            patch = alone.patch()
+            self.store.keep_originals(patch)
+            self._keep_ready_part(_Prepared(skin_key, patch, placed, held))
+        if not ready(floor_key):
+            beside = builder()
+            placed, held = add_kept(beside, packages)
+            if len(placed) > held:
+                patch = beside.patch()
+                self.store.keep_originals(patch)
+                self._keep_ready_part(_Prepared(floor_key, patch, placed, held))
 
     def _best_ready_part(self, packages: List[Path]) -> Tuple[Optional[_Prepared], List[Tuple], Dict]:
-        """The biggest patch built ahead that holds only packages of
-        *packages* (the selection at the threshold), the files it holds and
-        the selection's names by file; (None, [], {}) when there is none.
-        Never one holding a package that is not selected any more."""
+        """The best patch built ahead that holds only packages of *packages*
+        (the selection at the threshold), the files it holds and the
+        selection's names by file; (None, [], {}) when there is none. One with
+        the champion's mods (the skin) before one without, then the one that
+        holds the most. Never one holding a package that is not selected any
+        more."""
         key = _packages_key(packages, self.map_id_source())
         if key is None:
             return None, [], {}
         names = {pid: packages[i].name for i, pid in enumerate(key[1])}
-        best, best_ids = None, []
+        best, best_ids, best_rank = None, [], (False, 0)
         for candidate in list(self._ready_parts) + ([self._prepared] if self._prepared is not None else []):
             ids = [candidate.key[1][i] for i in candidate.placed]
-            if candidate.key[0] == key[0] and ids and all(pid in names for pid in ids) and len(ids) > len(best_ids):
-                best, best_ids = candidate, ids
+            rank = (candidate.champions > 0, len(ids))
+            if candidate.key[0] == key[0] and ids and all(pid in names for pid in ids) and rank > best_rank:
+                best, best_ids, best_rank = candidate, ids, rank
         return best, best_ids, names
 
     def _take_ready_part(self, packages: List[Path]) -> Tuple[Optional[Patch], List[str]]:

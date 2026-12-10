@@ -129,10 +129,24 @@
     currentSkinMods = [];
   }
 
+  // From the injection threshold to the game: Rose took the selection and
+  // writes it, a change would not be applied. The button and the open wheel
+  // are greyed out and take no click (Rose tells when it begins)
+  let modsLocked = false;
+
+  function setModsLocked(locked) {
+    modsLocked = Boolean(locked);
+    if (button) button.classList.toggle("rose-mods-locked", modsLocked);
+    if (panel) panel.classList.toggle("rose-mods-locked", modsLocked);
+  }
+
   function handlePhaseChange(data) {
     const phase = String(data?.phase || "");
     const previousPhase = currentPhase;
     currentPhase = phase;
+    if (phase !== previousPhase) {
+      setModsLocked(false);  // another champion select, or none
+    }
 
     // The lobby's map: a map mod of another map is neither listed nor counted
     const gameMap = Number(data?.mapId);
@@ -152,6 +166,14 @@
       previousPhase !== "ChampSelect"
     ) {
       resetCustomSkinSessionState();
+      // What is selected, as Rose has it now: a mod added, refreshed or
+      // deleted since the wheel last asked is counted before it is opened
+      requestMaps();
+      requestFonts();
+      requestAnnouncers();
+      for (const tab of OTHER_CATEGORY_TABS) {
+        requestCategoryMods(tab.id);
+      }
     } else if (
       phase !== "ChampSelect" &&
       previousPhase === "ChampSelect"
@@ -700,6 +722,22 @@
       flex-shrink: 0;
     }
 
+    /* From the injection threshold to the game: greyed out, nothing is picked */
+    .${PANEL_CLASS}.rose-mods-locked .rose-custom-wheel-modal {
+      filter: grayscale(1);
+      opacity: 0.45;
+    }
+    .${PANEL_CLASS}.rose-mods-locked,
+    .${PANEL_CLASS}.rose-mods-locked * {
+      cursor: default !important;
+    }
+    .rose-custom-wheel-button.rose-mods-locked {
+      filter: grayscale(1);
+      opacity: 0.4;
+      pointer-events: none;
+      cursor: default;
+    }
+
     .${PANEL_CLASS} .rose-wheel-right-title {
       font-weight: 700;
       color: #f0e6d2;
@@ -1032,6 +1070,7 @@
     button.addEventListener("click", (event) => {
       event.stopPropagation();
       event.preventDefault();
+      if (modsLocked) return;
       isOpen ? closePanel() : openPanel();
     });
 
@@ -1283,6 +1322,15 @@
     const rightTitle = document.createElement("div");
     rightTitle.className = "rose-wheel-right-title";
     rightTitle.textContent = tr("Custom Mods");
+
+    // A click in the wheel does nothing while the mods are locked: stopped
+    // here, before anything in it hears it
+    panel.addEventListener("click", (event) => {
+      if (modsLocked) {
+        event.stopPropagation();
+        event.preventDefault();
+      }
+    }, true);
 
     const headerButtons = document.createElement("div");
     headerButtons.style.display = "flex";
@@ -3030,6 +3078,7 @@
         }
       });
       bridge.subscribe("champion-locked", (data) => handleChampionLocked({ detail: data }));
+      bridge.subscribe("custom-mods-locked", (data) => setModsLocked(data && data.locked));
       bridge.subscribe("custom-mod-state", (data) => {
         if (!data) return;
         if (!data.active) {
