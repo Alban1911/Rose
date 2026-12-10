@@ -29,7 +29,7 @@ import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -57,6 +57,11 @@ STATE_FILE = ".skin_sync_state.json"
 MANIFEST_COPY = ".skin_manifest.json"
 
 DOWNLOAD_WORKERS = 4
+DOWNLOAD_PROBE_WORKERS = 6
+DOWNLOAD_SAMPLE_S = 5.0
+DOWNLOAD_SAMPLE_FILES = 32
+DOWNLOAD_PROBE_MIN_FILES = 128
+DOWNLOAD_PROBE_GAIN = 1.15
 # Checking files on disk is bound by opening them, not by hashing: more threads
 VERIFY_WORKERS = 8
 DOWNLOAD_ATTEMPTS = 3
@@ -110,6 +115,47 @@ class SyncResult:
     removed: int = 0
     throttled: bool = False
     pending: List[str] = field(default_factory=list)
+
+
+class _DownloadConcurrency:
+    """One bounded probe per large transfer; compare only committed bytes."""
+
+    def __init__(self, workers: int, count: int, now: float):
+        self.base = self.limit = workers
+        self.maximum = (
+            DOWNLOAD_PROBE_WORKERS
+            if workers == DOWNLOAD_WORKERS and count >= DOWNLOAD_PROBE_MIN_FILES
+            else workers
+        )
+        self.enabled = self.maximum != workers
+        self.baseline = None
+        self.start = now
+        self.bytes = self.files = 0
+
+    def observe(self, now: float, size: int, files: int, had_error: bool, remaining: int) -> None:
+        if not self.enabled:
+            return
+        if had_error:
+            self.limit = self.base
+            self.enabled = False
+            return
+        self.bytes += size
+        self.files += files
+        elapsed = now - self.start
+        if elapsed < DOWNLOAD_SAMPLE_S or self.files < DOWNLOAD_SAMPLE_FILES:
+            return
+        rate = self.bytes / elapsed
+        if self.baseline is None:
+            if remaining < DOWNLOAD_SAMPLE_FILES or not rate:
+                self.enabled = False
+                return
+            self.baseline = rate
+            self.limit = self.maximum
+        elif rate < self.baseline * DOWNLOAD_PROBE_GAIN:
+            self.limit = self.base
+            self.enabled = False
+        self.start = now
+        self.bytes = self.files = 0
 
 
 class SkinSync:
@@ -400,8 +446,16 @@ class SkinSync:
                 except (requests.RequestException, OSError) as e:
                     detail = str(e)
                     if attempt + 1 < DOWNLOAD_ATTEMPTS:
+                        self._local.download_retried = True
                         time.sleep(min(2 ** attempt, 4))
         return "failed", detail
+
+    def _download_with_retry_status(
+        self, manifest: Manifest, entry: Tuple[str, Path, str, int],
+    ) -> Tuple[str, Optional[str], bool]:
+        self._local.download_retried = False
+        outcome, detail = self._download(manifest, *entry)
+        return outcome, detail, self._local.download_retried
 
     def download(self, manifest: Manifest, state: dict, todo: List[Tuple[str, Path, str, int]]) -> SyncResult:
         result = SyncResult(complete=False, commit=manifest.commit)
@@ -413,41 +467,63 @@ class SkinSync:
         log.info(f"[SKINS] Downloading {len(todo)} files ({_format_size(total_bytes)})")
         self._emit(15, f"Downloading {len(todo)} skin files...", force=True)
         last_flush = time.monotonic()
-        with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="SkinSync") as pool:
-            futures = {
-                pool.submit(self._download, manifest, path, local, sha, size): (path, local, sha, size)
-                for path, local, sha, size in todo
-            }
-            for future in as_completed(futures):
-                path, local, sha, size = futures[future]
-                try:
-                    outcome, detail = future.result()
-                except Exception as e:  # a worker must never take the sync down
-                    outcome, detail = "failed", str(e)
-                done_bytes += size
-                if outcome == "ok":
-                    result.downloaded += 1
+        concurrency = _DownloadConcurrency(self.workers, len(todo), last_flush)
+        remaining = iter(todo)
+        with ThreadPoolExecutor(max_workers=concurrency.maximum, thread_name_prefix="SkinSync") as pool:
+            futures = {}
+            while True:
+                while len(futures) < concurrency.limit and not self._stop.is_set():
+                    entry = next(remaining, None)
+                    if entry is None:
+                        break
+                    futures[pool.submit(self._download_with_retry_status, manifest, entry)] = entry
+                if not futures:
+                    break
+                completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+                verified_bytes = verified_files = 0
+                had_error = False
+                for future in completed:
+                    path, local, sha, size = futures.pop(future)
                     try:
-                        stat = local.stat()
-                        state["files"][path] = [sha, stat.st_size, stat.st_mtime_ns]
-                    except OSError:
-                        pass
-                else:
-                    result.pending.append(path)
-                    if outcome == "failed":
-                        result.failed += 1
-                        log.warning(f"[SKINS] Could not download {path}: {detail}")
-                    elif outcome == "throttled" and not result.throttled:
-                        result.throttled = True
-                        log.warning(f"[SKINS] GitHub is throttling the downloads ({detail}) - "
-                                    "the rest is downloaded next start")
-                if time.monotonic() - last_flush >= STATE_FLUSH_S:
-                    self._save_state(state)
-                    last_flush = time.monotonic()
-                self._emit(
-                    15 + 80 * done_bytes / total_bytes,
-                    f"Downloading skins... {_format_size(done_bytes)} / {_format_size(total_bytes)}",
+                        outcome, detail, retried = future.result()
+                    except Exception as e:  # a worker must never take the sync down
+                        outcome, detail, retried = "failed", str(e), False
+                    had_error |= retried or outcome != "ok"
+                    done_bytes += size
+                    if outcome == "ok":
+                        verified_bytes += size
+                        verified_files += 1
+                        result.downloaded += 1
+                        try:
+                            stat = local.stat()
+                            state["files"][path] = [sha, stat.st_size, stat.st_mtime_ns]
+                        except OSError:
+                            pass
+                    else:
+                        result.pending.append(path)
+                        if outcome == "failed":
+                            result.failed += 1
+                            log.warning(f"[SKINS] Could not download {path}: {detail}")
+                        elif outcome == "throttled" and not result.throttled:
+                            self._stop.set()
+                            result.throttled = True
+                            log.warning(f"[SKINS] GitHub is throttling the downloads ({detail}) - "
+                                        "the rest is downloaded next start")
+                    if time.monotonic() - last_flush >= STATE_FLUSH_S:
+                        self._save_state(state)
+                        last_flush = time.monotonic()
+                    self._emit(
+                        15 + 80 * done_bytes / total_bytes,
+                        f"Downloading skins... {_format_size(done_bytes)} / {_format_size(total_bytes)}",
+                    )
+                previous_limit = concurrency.limit
+                concurrency.observe(
+                    time.monotonic(), verified_bytes, verified_files, had_error,
+                    len(todo) - result.downloaded - len(result.pending),
                 )
+                if concurrency.limit != previous_limit and not self._stop.is_set():
+                    log.debug(f"[SKINS] Download concurrency: {previous_limit} → {concurrency.limit}")
+        result.pending.extend(path for path, *_ in remaining)
         result.complete = not result.pending
         return result
 
