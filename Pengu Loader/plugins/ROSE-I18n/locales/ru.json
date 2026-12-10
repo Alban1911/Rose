@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Моды добавлены, у некоторых не хватает частей",
   "You can still use it, but it may not look complete in game.": "Им всё ещё можно пользоваться, но в игре он может выглядеть не полностью.",
   "You can still use them, but they may not look complete in game.": "Ими всё ещё можно пользоваться, но в игре они могут выглядеть не полностью.",
-  "OK, I understand": "Хорошо, понятно"
+  "OK, I understand": "Хорошо, понятно",
+  "A game from earlier is still running": "Предыдущая игра всё ещё запущена",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Что это значит: игра, в которую вы играли раньше, так и не закрылась: она по-прежнему работает в фоне и держит файлы League открытыми, поэтому Rose не смог записать образ.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Решение: откройте диспетчер задач, завершите League of Legends.exe (или перезагрузите ПК) и сыграйте снова."
 }

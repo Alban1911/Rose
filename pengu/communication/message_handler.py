@@ -840,6 +840,7 @@ class MessageHandler:
             own_texts = {
                 "INJECTION_GAME_RUNNING": "The game had already started",
                 "INJECTION_FILES_LOCKED": "A game file was in use by another program",
+                "INJECTION_OLD_GAME_RUNNING": "A game from earlier is still running",
                 "GAME_FILES_NEED_REPAIR": "League's files could not be restored",
             }
 

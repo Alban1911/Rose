@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "已新增模組，其中部分缺少內容",
   "You can still use it, but it may not look complete in game.": "你仍可以使用它，但在遊戲中可能顯示不完整。",
   "You can still use them, but they may not look complete in game.": "你仍可以使用它們，但在遊戲中可能顯示不完整。",
-  "OK, I understand": "好的，我知道了"
+  "OK, I understand": "好的，我知道了",
+  "A game from earlier is still running": "之前的遊戲仍在執行",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "這表示：你之前玩過的一場遊戲一直沒有關閉，它仍在背景執行並占用 League 的檔案，所以 Rose 無法寫入造型。",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "解決方法：開啟工作管理員，結束 League of Legends.exe（或重新啟動電腦），然後再玩一場。"
 }

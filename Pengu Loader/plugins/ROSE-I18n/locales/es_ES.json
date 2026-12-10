@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Mods añadidos, algunos con partes que faltan",
   "You can still use it, but it may not look complete in game.": "Puedes seguir usándolo, pero puede que no se vea completo en la partida.",
   "You can still use them, but they may not look complete in game.": "Puedes seguir usándolos, pero puede que no se vean completos en la partida.",
-  "OK, I understand": "Vale, entendido"
+  "OK, I understand": "Vale, entendido",
+  "A game from earlier is still running": "Una partida anterior sigue en ejecución",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Qué significa: una partida que jugaste antes nunca se cerró: sigue ejecutándose en segundo plano y mantiene abiertos los archivos de League, así que Rose no pudo escribir el aspecto.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Solución: abre el Administrador de tareas, finaliza League of Legends.exe (o reinicia el PC) y vuelve a jugar."
 }

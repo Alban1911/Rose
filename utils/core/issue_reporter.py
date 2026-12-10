@@ -35,6 +35,7 @@ _ALLOWED_CODES = {
     'GAME_FILES_NEED_REPAIR',  # The game's files could not be restored after a game: repair League
     'INJECTION_FILES_LOCKED',  # A game file was held by another program (antivirus) when the skin was written
     'INJECTION_GAME_RUNNING',  # The game had started before the skin was written
+    'INJECTION_OLD_GAME_RUNNING',  # A game that never exited still holds the game's files
     'PENGU_ACTIVATION_FAILED',  # Pengu Loader could not be activated: Rose is missing from the client
     'PENGU_INJECTION_FAILED',   # Pengu Loader was activated, but its DLL is not in the League client
 }

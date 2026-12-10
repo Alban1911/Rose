@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Modok hozzáadva, némelyik hiányzó részekkel",
   "You can still use it, but it may not look complete in game.": "Továbbra is használhatod, de a játékban lehet, hogy nem lesz teljes.",
   "You can still use them, but they may not look complete in game.": "Továbbra is használhatod őket, de a játékban lehet, hogy nem lesznek teljesek.",
-  "OK, I understand": "Rendben, értem"
+  "OK, I understand": "Rendben, értem",
+  "A game from earlier is still running": "Egy korábbi játék még fut",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Mit jelent: egy korábban játszott játék sosem zárult be: továbbra is fut a háttérben, és nyitva tartja a League fájljait, ezért a Rose nem tudta beírni a skint.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Megoldás: nyisd meg a Feladatkezelőt, állítsd le a League of Legends.exe folyamatot (vagy indítsd újra a gépet), majd játssz újra."
 }

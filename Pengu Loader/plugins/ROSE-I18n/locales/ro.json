@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Moduri adăugate, unele cu părți lipsă",
   "You can still use it, but it may not look complete in game.": "Îl poți folosi în continuare, dar s-ar putea să nu arate complet în joc.",
   "You can still use them, but they may not look complete in game.": "Le poți folosi în continuare, dar s-ar putea să nu arate complet în joc.",
-  "OK, I understand": "OK, am înțeles"
+  "OK, I understand": "OK, am înțeles",
+  "A game from earlier is still running": "Un joc de mai devreme încă rulează",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Ce înseamnă: un joc jucat mai devreme nu s-a închis niciodată: încă rulează în fundal și ține deschise fișierele League, așa că Rose nu a putut scrie skinul.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Soluție: deschide Managerul de activități, închide League of Legends.exe (sau repornește PC-ul), apoi joacă din nou."
 }

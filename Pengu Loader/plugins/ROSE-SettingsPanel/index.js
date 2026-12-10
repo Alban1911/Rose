@@ -6182,6 +6182,16 @@
           };
         }
 
+        if (code === "INJECTION_OLD_GAME_RUNNING") {
+          return {
+            title: t("A game from earlier is still running"),
+            details: [
+              t("What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin."),
+              t("Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again."),
+            ],
+          };
+        }
+
         if (code === "INJECTION_GAME_RUNNING") {
           return {
             title: t("The game had already started"),

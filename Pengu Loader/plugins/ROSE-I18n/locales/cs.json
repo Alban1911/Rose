@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Mody přidány, některé s chybějícími částmi",
   "You can still use it, but it may not look complete in game.": "Stále ho můžete používat, jen ve hře nemusí vypadat úplně.",
   "You can still use them, but they may not look complete in game.": "Stále je můžete používat, jen ve hře nemusí vypadat úplně.",
-  "OK, I understand": "OK, rozumím"
+  "OK, I understand": "OK, rozumím",
+  "A game from earlier is still running": "Hra z dřívějška stále běží",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Co to znamená: hra, kterou jste hráli dříve, se nezavřela: stále běží na pozadí a drží soubory Leaguu otevřené, takže Rose nemohl skin zapsat.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Řešení: otevřete Správce úloh, ukončete League of Legends.exe (nebo restartujte počítač) a hrajte znovu."
 }

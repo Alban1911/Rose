@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Τα mods προστέθηκαν, ορισμένα με τμήματα που λείπουν",
   "You can still use it, but it may not look complete in game.": "Μπορείτε ακόμα να το χρησιμοποιήσετε, αλλά ίσως να μη φαίνεται ολοκληρωμένο στο παιχνίδι.",
   "You can still use them, but they may not look complete in game.": "Μπορείτε ακόμα να τα χρησιμοποιήσετε, αλλά ίσως να μη φαίνονται ολοκληρωμένα στο παιχνίδι.",
-  "OK, I understand": "Εντάξει, κατάλαβα"
+  "OK, I understand": "Εντάξει, κατάλαβα",
+  "A game from earlier is still running": "Ένα προηγούμενο παιχνίδι εκτελείται ακόμα",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Τι σημαίνει: ένα παιχνίδι που παίξατε πριν δεν έκλεισε ποτέ: εκτελείται ακόμα στο παρασκήνιο και κρατά ανοιχτά τα αρχεία του League, οπότε το Rose δεν μπόρεσε να γράψει το skin.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Λύση: ανοίξτε τη Διαχείριση εργασιών, τερματίστε το League of Legends.exe (ή επανεκκινήστε τον υπολογιστή) και παίξτε ξανά."
 }

@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Đã thêm mod, một số bị thiếu phần",
   "You can still use it, but it may not look complete in game.": "Bạn vẫn có thể dùng nó, nhưng trong trận có thể không hiển thị đầy đủ.",
   "You can still use them, but they may not look complete in game.": "Bạn vẫn có thể dùng chúng, nhưng trong trận có thể không hiển thị đầy đủ.",
-  "OK, I understand": "OK, tôi hiểu rồi"
+  "OK, I understand": "OK, tôi hiểu rồi",
+  "A game from earlier is still running": "Một trận trước đó vẫn đang chạy",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Nghĩa là: một trận bạn chơi trước đó chưa bao giờ đóng lại: nó vẫn chạy ngầm và giữ các tệp của League mở, nên Rose không thể ghi trang phục.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Cách khắc phục: mở Trình quản lý tác vụ, kết thúc League of Legends.exe (hoặc khởi động lại máy), rồi chơi lại."
 }

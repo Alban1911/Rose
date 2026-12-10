@@ -7,7 +7,7 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from injection.core import backend as backend_module
 from injection.core.backend import WadAlignBackend, _packages
@@ -99,14 +99,14 @@ class ApplyTests(BackendCase):
 
     def test_nothing_is_written_when_the_game_starts_during_the_build(self):
         pids = iter([[], [4242]])
-        self.game_running(lambda: next(pids, [4242]))
+        self.game_running(lambda *_: next(pids, [4242]))
         self.builder(placed())
         self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
         self.backend.store.apply.assert_not_called()
 
     def test_the_write_is_cancelled_if_the_game_appears(self):
         pids = iter([[], [], [4242]])
-        self.game_running(lambda: next(pids, [4242]))
+        self.game_running(lambda *_: next(pids, [4242]))
         self.builder(placed())
         seen = []
         self.backend.store.apply.side_effect = lambda patch, **kw: seen.append(kw["cancelled"]())
@@ -182,7 +182,7 @@ class RestoreTests(BackendCase):
         self.backend.store.applied.return_value = True
         pids = iter([[4242], [4242], []])
         waited = []
-        self.game_running(lambda: next(pids))
+        self.game_running(lambda *_: next(pids))
         with patch.object(backend_module, "_wait_for_exit", side_effect=lambda p: waited.append(p) or True):
             self.backend.restore()
             self.backend._exit_watch.join(5)
@@ -250,7 +250,7 @@ class StartupTests(BackendCase):
     def test_startup_waits_for_a_running_game_then_restores(self):
         store = self.store()
         pids = iter([[4242], []])
-        self.game_running(lambda: next(pids))
+        self.game_running(lambda *_: next(pids))
         done = threading.Event()
         store.restore.side_effect = lambda **_: done.set() or True
         with patch.object(backend_module, "_wait_for_exit", return_value=True) as wait:
@@ -798,6 +798,100 @@ class NeedsRefreshTests(BackendCase):
             self.backend.plan_base(lambda map_id: [self.mods / "1001"], start=False)
         placed.assert_not_called()
         self.assertIsNone(self.backend._planning)
+
+
+class LeftoverGameTests(BackendCase):
+    """A game whose process never exited (stuck in the background) is not the
+    next game: Rose used to refuse every later injection as if the game had
+    already started, and kept the first game's patch applied (issue #615)."""
+
+    OLD = (4242, 100.0)
+
+    def setUp(self):
+        super().setUp()
+        self.processes = [(4242, "League of Legends.exe"), (7, "explorer.exe")]
+        self.started = {4242: 100.0}
+        self.real_after_exit = backend_module._restore_after_exit
+        for target, kwargs in (
+            ("utils.system.process_list.running_processes", {"side_effect": lambda: list(self.processes)}),
+            ("injection.core.backend._process_id",
+             {"side_effect": lambda pid: (pid, self.started[pid]) if pid in self.started else None}),
+            ("injection.core.backend._restore_after_exit", {}),
+        ):
+            p = patch(target, **kwargs)
+            mock = p.start()
+            self.addCleanup(p.stop)
+            if target.endswith("_restore_after_exit"):
+                self.after_exit = mock
+        (self.root / "Game" / "DATA" / "FINAL").mkdir(parents=True)
+        # Game 1 ran with a patch: Rose watches its process
+        self.backend.store.applied.return_value = True
+        self.backend.watch_game()
+        self.backend._exit_watch.join(5)
+
+    def test_a_game_that_never_exited_is_not_the_next_game(self):
+        builder = self.builder(placed())
+        with self.assertLogs("tracer", level="WARNING") as logs:
+            self.assertTrue(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertIn("A game from earlier still runs in the background (PID 4242)", "\n".join(logs.output))
+        self.backend.store.restore.assert_called()  # the first game's patch, taken out
+        self.backend.store.apply.assert_called_once_with(builder.return_value.patch.return_value,
+                                                         lock_timeout=5.0, cancelled=ANY)
+        self.assertNotIn("INJECTION_GAME_RUNNING", self.codes())
+
+    def test_a_new_game_process_still_counts(self):
+        self.processes.append((5151, "League of Legends.exe"))
+        self.started[5151] = 200.0
+        self.builder(placed())
+        self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertIn("INJECTION_GAME_RUNNING", self.codes())
+
+    def test_a_pid_windows_gave_again_is_a_new_game(self):
+        self.started[4242] = 300.0  # the old one exited, a new process got its PID
+        self.builder(placed())
+        self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertIn("INJECTION_GAME_RUNNING", self.codes())
+
+    def test_the_next_game_is_watched_beside_the_leftover(self):
+        self.processes.append((5151, "League of Legends.exe"))
+        self.started[5151] = 200.0
+        release = threading.Event()
+        self.after_exit.side_effect = lambda *a: release.wait(5)
+        self.backend.watch_game()  # the watch of game 1 waits for 4242 forever
+        release.set()
+        self.backend._exit_watch.join(5)
+        last = self.after_exit.call_args
+        self.assertEqual(last.args[1], [5151])
+        self.assertEqual(last.args[3], frozenset({self.OLD}))
+
+    def test_after_the_next_game_its_patch_goes_back_without_waiting_for_the_leftover(self):
+        with patch.object(backend_module, "_wait_for_exit", return_value=True), \
+                patch.object(backend_module, "_restore", return_value=True) as restore:
+            self.real_after_exit(self.backend.store, [5151], None, frozenset({self.OLD}))
+        restore.assert_called_once()
+
+    def test_the_build_ahead_takes_the_earlier_patch_out_first(self):
+        applied = [True]
+        self.backend.store.applied.side_effect = lambda: applied[0]
+        self.backend.store.restore.side_effect = lambda **_: applied.__setitem__(0, False) or True
+        builder = self.builder(placed())
+        self.backend._prepare_now([self.mods / "1001"])
+        self.backend.store.restore.assert_called_once()
+        self.assertEqual(builder.call_count, 1)  # built ahead from the game's own files
+
+    def test_files_the_leftover_holds_are_reported_as_its(self):
+        self.backend.store.restore.side_effect = backend_module.WadLocked("Map11.wad.client is in use")
+        self.builder(placed())
+        self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertEqual(self.codes(), ["INJECTION_OLD_GAME_RUNNING"])
+
+    def test_a_game_that_exited_is_forgotten(self):
+        self.processes = [(7, "explorer.exe")]
+        self.assertEqual(self.backend.leftover_games(), frozenset())
+        self.processes.append((4242, "League of Legends.exe"))  # its PID again, for a new game
+        self.started[4242] = 400.0
+        self.assertEqual(self.backend.leftover_games(), frozenset())
+        self.assertEqual(self.backend._games_seen, set())
 
 
 class GameCheckTests(unittest.TestCase):

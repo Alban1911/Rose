@@ -33,7 +33,7 @@ import zipfile
 from ctypes import wintypes
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from config import GAME_EXECUTABLE_NAMES
 from utils.core.issue_reporter import report_issue
@@ -271,17 +271,36 @@ def _files_busy() -> bool:
     return False
 
 
-def _game_pids() -> Optional[List[int]]:
+# A process: its PID and when it started (a PID alone is reused by Windows)
+ProcessId = Tuple[int, float]
+
+
+def _process_id(pid: int) -> Optional[ProcessId]:
+    """The process *pid* is now, or None when Windows does not tell when it started."""
+    import psutil
+
+    try:
+        return pid, psutil.Process(pid).create_time()
+    except Exception:  # noqa: BLE001 - gone, or not told: never taken for a known one
+        return None
+
+
+def _game_pids(leftovers: FrozenSet[ProcessId] = frozenset()) -> Optional[List[int]]:
     """The PIDs of running game processes (League of Legends.exe), or None
-    when Windows gives no process list."""
+    when Windows gives no process list. Those in *leftovers* (games of
+    earlier champion selects still running: WadAlignBackend.leftover_games)
+    are not listed."""
     from utils.system.process_list import running_processes
 
     names = {n.lower() for n in GAME_EXECUTABLE_NAMES}
     try:
-        return [pid for pid, exe in running_processes() if exe.lower() in names]
+        pids = [pid for pid, exe in running_processes() if exe.lower() in names]
     except OSError as e:
         log.warning(f"[BACKEND] Cannot list the running processes: {e}")
         return None
+    if leftovers:
+        pids = [pid for pid in pids if _process_id(pid) not in leftovers]
+    return pids
 
 
 # Python's thread switch interval while an injection runs (apply_mods)
@@ -295,15 +314,17 @@ GAME_CHECK_EVERY_S = 0.05
 class _GameCheck:
     """Whether the game runs, for one injection: the process list is read
     again once its last answer is older than GAME_CHECK_EVERY_S, and a game
-    that was seen stays seen."""
+    that was seen stays seen. A game of an earlier champion select still
+    running (*leftovers*) is not this one."""
 
-    def __init__(self):
+    def __init__(self, leftovers: FrozenSet[ProcessId] = frozenset()):
         self._at = 0.0
         self._runs: Optional[bool] = None
+        self._leftovers = leftovers
 
     def may_run(self) -> bool:
         if self._runs is not True and (self._runs is None or time.monotonic() - self._at >= GAME_CHECK_EVERY_S):
-            self._runs = _game_may_run()
+            self._runs = _game_may_run(self._leftovers)
             self._at = time.monotonic()
         return bool(self._runs)
 
@@ -330,9 +351,9 @@ def _packages_key(packages: List[Path], map_id: Optional[int]) -> Optional[Tuple
     return map_id, tuple(ids)
 
 
-def _game_may_run() -> bool:
+def _game_may_run(leftovers: FrozenSet[ProcessId] = frozenset()) -> bool:
     """Whether the game runs, or might (no process list): no time to write its files."""
-    pids = _game_pids()
+    pids = _game_pids(leftovers)
     return pids is None or bool(pids)
 
 
@@ -365,6 +386,16 @@ def _wait_for_exit(pids: List[int]) -> bool:
     return True
 
 
+def _report_leftover_game(error: Exception) -> None:
+    report_issue(
+        "INJECTION_OLD_GAME_RUNNING",
+        "warning",
+        "Injection failed: a game from earlier is still running in the background.",
+        details={"error": str(error)},
+        hint="Close League of Legends.exe in Task Manager (or restart the PC), then play again.",
+    )
+
+
 def _report_repair(error: Exception) -> None:
     report_issue(
         "GAME_FILES_NEED_REPAIR",
@@ -391,14 +422,16 @@ def _restore(store: PatchStore, final_dir: Optional[Path] = None) -> bool:
         return False
 
 
-def _restore_after_exit(store: PatchStore, pids: List[int], final_dir: Optional[Path] = None) -> None:
+def _restore_after_exit(store: PatchStore, pids: List[int], final_dir: Optional[Path] = None,
+                        leftovers: FrozenSet[ProcessId] = frozenset()) -> None:
     """Wait for the game to exit, then restore. A game started again meanwhile
-    (a reconnect) is waited for too."""
+    (a reconnect) is waited for too; a game of an earlier champion select
+    still running (*leftovers*) is not."""
     while pids:
         if not _wait_for_exit(pids):
             log.warning("[BACKEND] The skin is taken out at the next lobby, game or Rose start instead")
             return
-        pids = _game_pids() or []
+        pids = _game_pids(leftovers) or []
     if _restore(store, final_dir):
         log.info("[BACKEND] The game's files are back to their own")
 
@@ -437,6 +470,12 @@ class WadAlignBackend:
         self.last_injection_timing: Optional[dict] = None
         self._closing = False
         self._exit_watch: Optional[threading.Thread] = None
+        self._exit_watch_pids: List[int] = []  # the game processes it waits for
+        # The game processes of the games Rose applied a patch to: one still
+        # running at a later champion select's threshold is a leftover (it
+        # never exited), not that game
+        self._games_seen: Set[ProcessId] = set()
+        self._leftovers_told: FrozenSet[ProcessId] = frozenset()
         # Building ahead: one worker, woken for the latest selection only
         self._prepared: Optional[_Prepared] = None
         # Other patches built ahead in this champion select, newest last: an
@@ -531,7 +570,8 @@ class WadAlignBackend:
         if not packages:
             return False
 
-        game = _GameCheck()
+        leftovers = self.leftover_games()
+        game = _GameCheck(leftovers)
 
         def cancelled() -> bool:
             """Whether to stop now: Rose closes, the injection was stopped, the game started."""
@@ -577,6 +617,11 @@ class WadAlignBackend:
             except PatchRecordLost as e:
                 # The build below refuses any game file that still holds a patch
                 log.error(f"[BACKEND] The earlier patch's record was lost: {e}")
+            except WadLocked as e:
+                log.error(f"[BACKEND] Could not take an earlier patch out: {e}")
+                if leftovers:
+                    _report_leftover_game(e)
+                return False
             except Exception as e:  # noqa: BLE001
                 log.error(f"[BACKEND] Could not take an earlier patch out: {e}", exc_info=True)
                 return False
@@ -622,6 +667,9 @@ class WadAlignBackend:
                     self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
             except WadLocked as e:
                 log.error(f"[BACKEND] {e}: nothing applied")
+                if leftovers:
+                    _report_leftover_game(e)
+                    return False
                 report_issue(
                     "INJECTION_FILES_LOCKED",
                     "warning",
@@ -748,7 +796,10 @@ class WadAlignBackend:
             return
         t0 = time.perf_counter()
         with _FILES_LOCK:
-            # The build must read the game's own files
+            # The build must read the game's own files. A patch an earlier
+            # game kept because its process never exited is taken out now
+            if self.store.applied() and not self._closing:
+                self._restore_past_leftovers()
             if self._closing or self.store.applied():
                 return
             # What was asked for since the worker took this selection is newer
@@ -1122,20 +1173,61 @@ class WadAlignBackend:
         """The game has started: take the applied patch out the moment its
         process exits, whatever ends it (the game's end, a crash, Alt+F4).
         Nothing when no game process is found yet: a patch is never taken out
-        before a game that is still to load it (the next event asks again)."""
+        before a game that is still to load it (the next event asks again).
+        A game of an earlier champion select still running is not this one:
+        the watch is this game's."""
         with _FILES_LOCK:
             if not self.store.applied():
                 return
-            if self._exit_watch is not None and self._exit_watch.is_alive():
-                return
-            pids = _game_pids()
+            leftovers = self.leftover_games()
+            pids = _game_pids(leftovers)
             if not pids:
                 return
+            if (self._exit_watch is not None and self._exit_watch.is_alive()
+                    and set(self._exit_watch_pids) & set(pids)):
+                return  # this game is watched already
+            ids = [i for i in map(_process_id, pids) if i is not None]
+            self._games_seen.update(ids)
             log.info("[BACKEND] The game runs: its files are restored when it exits")
+            self._exit_watch_pids = list(pids)
             self._exit_watch = threading.Thread(target=_restore_after_exit,
-                                                args=(self.store, pids, self.final_dir),
+                                                args=(self.store, pids, self.final_dir, leftovers),
                                                 daemon=True, name="WadAlignRestoreAfterGame")
             self._exit_watch.start()
+
+    def leftover_games(self) -> FrozenSet[ProcessId]:
+        """The game processes of earlier games (those Rose applied a patch to)
+        that still run. Called at a champion select, when this game has not
+        started: one still running never exited (stuck in the background)."""
+        if not self._games_seen:
+            return frozenset()
+        running = _game_pids()
+        if running is None:
+            return frozenset()  # no process list: nothing is known to be a leftover
+        now = {i for i in map(_process_id, running) if i is not None}
+        leftovers = frozenset(self._games_seen & now)
+        self._games_seen &= now  # the ones that exited are forgotten
+        if leftovers and leftovers != self._leftovers_told:
+            log.warning("[BACKEND] A game from earlier still runs in the background (PID "
+                        f"{', '.join(str(pid) for pid, _t in sorted(leftovers))}): it is not this game")
+        self._leftovers_told = leftovers
+        return leftovers
+
+    def _restore_past_leftovers(self) -> None:
+        """Under the files lock, in a champion select: the patch of an earlier
+        game whose process never exited (only leftovers run) goes back now, so
+        this game's selection is built ahead from the game's own files."""
+        leftovers = self.leftover_games()
+        if not leftovers or _game_pids(leftovers) != []:
+            return
+        try:
+            if self.store.restore(lock_timeout=5.0, final_dir=self.final_dir):
+                log.info("[BACKEND] The earlier game's patch is taken out (its process still runs in the background)")
+        except WadLocked as e:
+            log.warning(f"[BACKEND] The earlier game's patch cannot be taken out yet: {e}")
+            _report_leftover_game(e)
+        except Exception as e:  # noqa: BLE001 - the threshold tries again
+            log.warning(f"[BACKEND] The earlier game's patch cannot be taken out yet: {e}")
 
     def stop(self) -> None:
         """The injection is over (the user stopped it, the game ended): take the skin out."""

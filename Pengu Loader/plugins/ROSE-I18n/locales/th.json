@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "เพิ่มม็อดแล้ว บางม็อดมีส่วนที่ขาดหายไป",
   "You can still use it, but it may not look complete in game.": "คุณยังใช้ม็อดนี้ได้ แต่ในเกมอาจแสดงผลไม่ครบ",
   "You can still use them, but they may not look complete in game.": "คุณยังใช้ม็อดเหล่านี้ได้ แต่ในเกมอาจแสดงผลไม่ครบ",
-  "OK, I understand": "ตกลง เข้าใจแล้ว"
+  "OK, I understand": "ตกลง เข้าใจแล้ว",
+  "A game from earlier is still running": "เกมก่อนหน้ายังทำงานอยู่",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "ความหมาย: เกมที่คุณเล่นก่อนหน้านี้ไม่เคยปิดลง ยังทำงานอยู่เบื้องหลังและเปิดไฟล์ของ League ค้างไว้ Rose จึงเขียนสกินไม่ได้",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "วิธีแก้: เปิดตัวจัดการงาน ปิด League of Legends.exe (หรือรีสตาร์ทพีซี) แล้วเล่นอีกครั้ง"
 }

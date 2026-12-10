@@ -232,5 +232,8 @@
   "Mods added, some with missing parts": "Mod ditambahkan, beberapa dengan bagian yang hilang",
   "You can still use it, but it may not look complete in game.": "Kamu tetap bisa memakainya, tapi mungkin tidak tampil lengkap di dalam game.",
   "You can still use them, but they may not look complete in game.": "Kamu tetap bisa memakainya, tapi mungkin tidak tampil lengkap di dalam game.",
-  "OK, I understand": "Oke, saya mengerti"
+  "OK, I understand": "Oke, saya mengerti",
+  "A game from earlier is still running": "Game sebelumnya masih berjalan",
+  "What it means: a game you played before never closed: it still runs in the background and keeps League's files open, so Rose could not write the skin.": "Artinya: game yang kamu mainkan sebelumnya tidak pernah tertutup: masih berjalan di latar belakang dan membuka file League, jadi Rose tidak bisa menuliskan skin.",
+  "Fix: open Task Manager, end League of Legends.exe (or restart your PC), then play again.": "Solusi: buka Task Manager, akhiri League of Legends.exe (atau mulai ulang PC), lalu main lagi."
 }
