@@ -129,6 +129,31 @@ class PlacementTests(BuildCase):
         self.assertNotIn(tibbers_off, slots)
 
 
+class CustomSkinFilesTests(BuildCase):
+    """A custom skin with its own textures or effects goes to the general mod
+    rules: the skin rules placed skin0.bin and left every texture out."""
+
+    def placement(self, files):
+        pkg = package(self.root / "custom.fantome", "Annie", files)
+        builder = PatchBuilder(self.final, 11)
+        with patch.object(PatchBuilder, "_place_mod", return_value=([], set(), set(), None)) as as_mod, \
+                self.assertLogs("tracer", level="INFO") as logs:
+            self.assertTrue(builder.add(pkg))
+        return as_mod, "\n".join(logs.output)
+
+    def test_a_skin_with_its_own_texture_is_placed_as_a_mod(self):
+        texture = b"DDS |" + noise(3000, 7)
+        as_mod, logs = self.placement({SKIN0: skin_bin(), "assets/custom/annie/glow.dds": texture})
+        as_mod.assert_called_once()
+        self.assertIn("1 of its files are not a skin's", logs)
+
+    def test_an_editor_s_text_files_change_nothing(self):
+        """JSON and text BINs the game never reads: the skin rules still place it"""
+        as_mod, _logs = self.placement({SKIN0: skin_bin(), "editor/design.json": b'{\n  "entries": []}',
+                                        "editor/skin0.py": b"#PROP_text\ntype: string = \"PROP\""})
+        as_mod.assert_not_called()
+
+
 class GameFilesTests(BuildCase):
     def test_game_files_that_still_hold_a_patch_are_refused(self):
         p = build_patch([self.skin], self.final, 11)

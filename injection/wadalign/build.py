@@ -1277,6 +1277,18 @@ class PatchBuilder:
         anim0_ph = path_hash(anim0_path)
         replacements: Dict[str, str] = {}
 
+        # Files these rules do not place (a custom skin's own textures, meshes,
+        # effects, BINs of shared WADs): the general mod rules host them and
+        # point the BINs at them, where these rules would leave them out. Text
+        # files (an editor's JSON, text BINs) the game never reads
+        own_kinds = (SKN_MAGIC, b"PROP", b"BKHD")
+        foreign = [ph for ph, (wname, dec) in mod_files.items()
+                   if ph != skin0_ph and dec[:1] not in b"{[#"
+                   and not (wname.lower().startswith(champion.lower() + ".") and dec[:4] in own_kinds)
+                   and dec[:4] != b"BKHD"]
+        if foreign:
+            raise PackageError(f"{len(foreign)} of its files are not a skin's (its own textures, meshes or effects)")
+
         # 1. Handle non-skin0 entries first (animations, .skn, .bnk)
         skin0_raw = mod_files[skin0_ph][1]
         # Plaintext paths referenced inside skin0.bin, to match hash -> original path
