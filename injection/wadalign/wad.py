@@ -161,8 +161,13 @@ def prefix_budget(csz: int) -> int:
 
     This is tighter than `csz - 8`: the 32 solved bytes must land after the prefix,
     either in the last partial block (tail) or in the last full block (block).
+    Below 240 bytes the solver writes a disjoint 16-byte window instead.
     """
     if csz <= 240:
+        if 129 <= csz <= 240:
+            return ((csz - 32) // 16) * 16
+        if csz == 32 or 48 <= csz <= 128:
+            return csz - 16
         return 0
     nb_blocks = (csz - 1) // 1024
     last_start = nb_blocks * 1024

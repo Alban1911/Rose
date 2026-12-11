@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import zstandard
 
-from injection.wadalign import build as build_module
+from injection.wadalign import build as build_module, wad
 from injection.wadalign.build import GLOBAL_BORROW_SLOTS, GameFilesPatched, PatchBuilder, build_patch
 from injection.wadalign.propbin import PropBin
 from injection.wadalign.wad import (
@@ -370,3 +370,127 @@ class SkinGameDataTests(BuildCase):
         builder = PatchBuilder(self.final, 11)
         self.assertTrue(builder.add(self.skin))
         self.assertEqual(builder.skins, ["1001.fantome"])
+
+
+class SmallAndMidSolverTests(unittest.TestCase):
+    """The closed-form solver for the 32-byte and 48..240-byte round groups."""
+
+    SMALL = (32, 48, 64, 65, 96, 97, 128)
+    MID = (129, 143, 144, 159, 160, 175, 200, 240)
+
+    def budget(self, total_len):
+        return total_len - 16 if total_len in self.SMALL else ((total_len - 32) // 16) * 16
+
+    def test_prefix_budget_and_construction_for_every_length(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        for total_len in self.SMALL:
+            with self.subTest(total_len=total_len):
+                budget = self.budget(total_len)
+                self.assertEqual(wad.prefix_budget(total_len), budget)
+                self.assertEqual(choose_construction(0, total_len), "small")
+                self.assertEqual(choose_construction(budget, total_len), "small")
+                self.assertIsNone(choose_construction(budget + 1, total_len))
+        for total_len in self.MID:
+            with self.subTest(total_len=total_len):
+                budget = self.budget(total_len)
+                self.assertEqual(wad.prefix_budget(total_len), budget)
+                self.assertEqual(choose_construction(0, total_len), "mid")
+                self.assertEqual(choose_construction(budget, total_len), "mid")
+                self.assertIsNone(choose_construction(budget + 1, total_len))
+
+    def test_the_solver_hits_the_target_and_keeps_the_prefix(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        for total_len in self.SMALL + self.MID:
+            budget = self.budget(total_len)
+            for prefix_len in (0, min(5, budget), budget):
+                with self.subTest(total_len=total_len, prefix_len=prefix_len):
+                    prefix = noise(prefix_len, total_len * 13 + prefix_len)
+                    target = random.Random(total_len * 31 + prefix_len).getrandbits(64)
+                    mode = choose_construction(prefix_len, total_len)
+                    self.assertIn(mode, ("small", "mid"))
+                    out = solve_xxh3_64_suffix(prefix, total_len, target, zero_filler=True)
+                    self.assertEqual(len(out), total_len)
+                    self.assertEqual(xx3(out), target)
+                    self.assertEqual(out[:prefix_len], prefix)
+
+    def test_invalid_lengths_and_overlong_prefixes_are_rejected(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        target = 0x0123456789ABCDEF
+        for total_len in (0, 1, 16, 31, 33, 40, 47):
+            with self.subTest(total_len=total_len):
+                self.assertEqual(wad.prefix_budget(total_len), 0)
+                self.assertIsNone(choose_construction(0, total_len))
+                with self.assertRaises(ValueError):
+                    solve_xxh3_64_suffix(b"", total_len, target)
+        for total_len in (32, 128, 240):
+            budget = self.budget(total_len)
+            with self.subTest(total_len=total_len):
+                self.assertIsNone(choose_construction(budget + 1, total_len))
+                with self.assertRaises(ValueError):
+                    solve_xxh3_64_suffix(bytes(budget + 1), total_len, target)
+
+    def test_zero_filler_is_the_all_zero_filler(self):
+        for total_len in (32, 48, 96, 128, 129, 160, 240):
+            budget = self.budget(total_len)
+            with self.subTest(total_len=total_len):
+                prefix = noise(budget, total_len + budget)
+                target = random.Random(total_len).getrandbits(64)
+                zeros = solve_xxh3_64_suffix(prefix, total_len, target, zero_filler=True)
+                same = solve_xxh3_64_suffix(
+                    prefix, total_len, target, filler=bytes(total_len - len(prefix)))
+                self.assertEqual(zeros, same)
+                self.assertEqual(xx3(zeros), target)
+                self.assertEqual(zeros[:len(prefix)], prefix)
+
+
+class ZeroFillerTests(unittest.TestCase):
+    """`zero_filler` writes the same bytes as an explicit all-zero filler, in
+    every construction and across the batched 1024-byte block walk."""
+
+    CASES = (
+        ("small", 96, None),
+        ("mid", 200, None),
+        ("tail", 500, 1),
+        ("block", 1100, 1),
+        ("last32", 2048, 1920),
+        ("tail, several batches", 300_000, 5000),
+    )
+
+    def test_zero_filler_matches_explicit_zero_filler(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        small_budget = lambda total: ((total - 32) // 16) * 16 if total > 128 else total - 16
+        for name, total_len, prefix_len in self.CASES:
+            if prefix_len is None:
+                prefix_len = small_budget(total_len)
+            with self.subTest(name):
+                self.assertEqual(choose_construction(prefix_len, total_len), name.split(",")[0])
+                prefix = noise(prefix_len, total_len + prefix_len)
+                target = random.Random(total_len * 3 + prefix_len).getrandbits(64)
+                zeros = solve_xxh3_64_suffix(prefix, total_len, target, zero_filler=True)
+                same = solve_xxh3_64_suffix(
+                    prefix, total_len, target, filler=bytes(total_len - prefix_len))
+                self.assertEqual(zeros, same)
+                self.assertEqual(xx3(zeros), target)
+                self.assertEqual(zeros[:prefix_len], prefix)
+
+
+class TinySlotAlignmentTests(unittest.TestCase):
+    """A tiny payload still gets a small (<= 240 B) zstd slot's exact bytes."""
+
+    def test_a_tiny_payload_fits_a_small_zstd_slot(self):
+        maker = build_module.ChunkMaker()
+        payload = b"a tiny payload"
+        for csz in (64, 80, 128, 144, 200, 240):
+            with self.subTest(csz=csz):
+                slot = {"csz": csz, "usz": len(payload),
+                        "ck": xx3(noise(csz, csz)), "type": 3, "dup": 0}
+                aligned, _level, mode = maker.aligned(payload, slot, f"tiny-{csz}")
+                self.assertEqual(len(aligned), csz)
+                self.assertEqual(xx3(aligned), slot["ck"])
+                self.assertEqual(decompress(aligned), payload)
+                self.assertTrue(holds_patch(aligned))
+                self.assertIn(mode, ("small", "mid"))

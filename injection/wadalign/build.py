@@ -608,9 +608,11 @@ class ChunkMaker:
         mode = choose_construction(len(prefix), slot["csz"])
         if mode is None:
             raise ValueError(f"{key}: no closed-form window for csz {slot['csz']}")
-        need = slot["csz"] - len(prefix)
-        filler = bytes(need) if zero_filler else det_filler(key, need)
-        aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], filler=filler)
+        if zero_filler:
+            aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], zero_filler=True)
+        else:
+            need = slot["csz"] - len(prefix)
+            aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], filler=det_filler(key, need))
         if xx3(aligned) != slot["ck"]:
             raise AssertionError(f"{key}: aligned digest mismatch")
         if decompress(aligned) != payload:
@@ -629,7 +631,7 @@ class ChunkMaker:
             raise ValueError(f"{key}: not an uncompressed slot")
         if len(data) + 2048 > size:
             raise ValueError(f"{key}: {len(data):,} B leave no room in an uncompressed slot of {size:,} B")
-        out = solve_xxh3_64_suffix(data, size, slot["ck"], filler=bytes(size - len(data)))
+        out = solve_xxh3_64_suffix(data, size, slot["ck"], zero_filler=True)
         if xx3(out) != slot["ck"] or out[:len(data)] != data:
             raise AssertionError(f"{key}: uncompressed slot alignment mismatch")
         return out
