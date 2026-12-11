@@ -73,6 +73,14 @@ class TexTests(unittest.TestCase):
         out = bgra_tex_as_dxt5(tex(8, 8, TEX_BGRA8, self.pixels))
         self.assertEqual(tex_info(out), (8, 8, TEX_DXT5, False))
 
+    def test_incompatible_output_headers_are_rejected(self):
+        source = tex(8, 8, TEX_BGRA8, self.pixels)
+        for header in (self.game_header[:-1], b"NOPE" + self.game_header[4:],
+                       tex(4, 8, TEX_DXT5, b""), tex(8, 4, TEX_DXT5, b""),
+                       tex(8, 8, TEX_BGRA8, b""), tex(8, 8, TEX_DXT5, b"", flags=1)):
+            with self.subTest(header=header):
+                self.assertIsNone(bgra_tex_as_dxt5(source, header))
+
     def test_what_is_not_a_plain_uncompressed_texture_is_left_alone(self):
         self.assertIsNone(bgra_tex_as_dxt5(tex(8, 8, TEX_DXT5, bytes(64))))  # compressed already
         self.assertIsNone(bgra_tex_as_dxt5(tex(8, 8, TEX_BGRA8, self.pixels, flags=1)))  # with mipmaps
@@ -80,6 +88,36 @@ class TexTests(unittest.TestCase):
         self.assertIsNone(bgra_tex_as_dxt5(tex(6, 6, TEX_BGRA8, bytes(6 * 6 * 4))))  # not whole blocks
         self.assertIsNone(bgra_tex_as_dxt5(b"DDS " + bytes(200)))
         self.assertIsNone(tex_info(b"TEX"))
+
+
+class MipTextureTests(unittest.TestCase):
+    def test_supplied_header_must_describe_the_whole_mip_chain(self):
+        source = tex(8, 8, TEX_BGRA8, bytes(4 * (1 + 4 + 16 + 64)), flags=1)
+        self.assertIsNone(bgra_tex_as_dxt5(source, tex(8, 8, TEX_DXT5, b"")))
+        header = tex(8, 8, TEX_DXT5, b"", flags=5)  # Extra non-mip flags are preserved.
+        self.assertEqual(bgra_tex_as_dxt5(source, header)[:TEX_HEADER], header)
+
+    def test_complete_chains_store_smallest_mip_first(self):
+        for size in (8, 16):
+            with self.subTest(size=size):
+                levels = [1 << i for i in range(size.bit_length())]
+                mips = [image(n, n, lambda x, y, n=n: (255 if n == 1 else 0, 255 if n == 2 else 0,
+                                                        0 if n < 4 else 8 * x, 255)) for n in levels]
+                source = tex(size, size, TEX_BGRA8, b"".join(mip.tobytes() for mip in mips), flags=5)
+                out = bgra_tex_as_dxt5(source)
+                self.assertEqual(out[:TEX_HEADER], tex(size, size, TEX_DXT5, b"", flags=5))
+                self.assertEqual(len(out), TEX_HEADER + sum(16 * ((n + 3) // 4) ** 2 for n in levels))
+                pos = TEX_HEADER
+                for n, mip in zip(levels, mips):
+                    padded = max(4, n)
+                    end = pos + padded * padded
+                    result = decode_dxt5(out[pos:end], padded, padded)[:n, :n]
+                    if n < 4:
+                        np.testing.assert_array_equal(result, mip)
+                    else:
+                        self.assertLessEqual(np.abs(result.astype(int) - mip.astype(int)).max(), 5)
+                    pos = end
+
 
 
 if __name__ == "__main__":

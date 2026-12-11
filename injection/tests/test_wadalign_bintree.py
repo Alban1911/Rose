@@ -84,5 +84,35 @@ class HashWidthTests(unittest.TestCase):
         self.assertEqual(decode_object(2, blob), obj)
 
 
+class ConcurrentRewriteTests(unittest.TestCase):
+    def test_interleaved_rewrites_use_their_own_offsets(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, local
+        from unittest.mock import patch
+        from injection.wadalign import bintree
+
+        def blob(left, right):
+            fields = [Field(i, Value(LIST, (STRING, [scalar(STRING, text)])))
+                      for i, text in enumerate((left, right))]
+            return encode_object(BinObject(1, 2, fields))
+
+        source = blob("left", "right")
+        replacements = {b"left": b"new-left", b"right": b"new-right"}
+        barrier, state = Barrier(2), local()
+        untouched = bintree._untouched
+
+        def interleave(*args):
+            if not getattr(state, "arrived", False):
+                state.arrived = True
+                barrier.wait(timeout=5)
+            return untouched(*args)
+
+        with patch.object(bintree, "_untouched", interleave), ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(bintree.rewrite_paths, source, replacements, {}, [source.index(key)])
+                       for key in replacements]
+            self.assertEqual([f.result() for f in futures], [blob("new-left", "right"), blob("left", "new-right")])
+
+
+
 if __name__ == "__main__":
     unittest.main()
