@@ -1512,12 +1512,14 @@ class PatchBuilder:
         chunks.append((champ_wad, champ_s0_slot, aligned_stub))
 
         # 4. The other characters' BINs, at their own paths: in their own slot
-        # when they fit, else hosted in Global and linked from it like skin0.bin
+        # when they fit, else hosted in Global and linked from it like skin0.bin.
+        # The same path in the map's WADs gets the same (_map_twins)
         for ph, dec in own_bins:
             before = (set(used_pool), set(used_slots), len(chunks))
+            twins, on_maps = self._map_twins(ph, used_slots)
             try:
-                self._place_own_bin(ph, dec, champion, champ_wad, champ_ents[ph], label,
-                                    take, alloc_global_slot, used_pool, chunks)
+                written = self._place_own_bin(ph, dec, champion, [(champ_wad, champ_ents[ph])] + twins, label,
+                                              take, alloc_global_slot, used_pool, chunks)
             except ValueError as e:
                 used_pool.clear()
                 used_pool.update(before[0])
@@ -1525,25 +1527,75 @@ class PatchBuilder:
                 used_slots.update(before[1])
                 del chunks[before[2]:]
                 log.warning(f"[WADALIGN] {label}: left out BIN {ph:#018x} (another character's): {e}")
+                continue
+            if on_maps and self.map_id is not None:
+                # Which copies it goes in depends on the map (one played
+                # without a copy is no placement for one with it)
+                self.map_dependent = True
 
         log.info(f"[WADALIGN] Placed {label} ({champion}): skin0.bin in {len(links)} Global slot(s), "
                  f"{len(chunks)} slot(s) in all")
         return chunks, used_pool, used_slots, map_bin
 
-    def _place_own_bin(self, ph: int, dec: bytes, champion: str, champ_wad: str, slot: dict, label: str,
-                       take, alloc_global_slot, used_pool: Set[int], chunks: list) -> None:
-        """Place another character's BIN at its own path: in its own slot when
-        it fits, else in Global slots its own slot links to. Raises ValueError
-        when it fits neither (the caller undoes what it took)."""
-        take(champ_wad, ph)
+    def _map_twins(self, ph: int, used_slots: Set[Tuple[str, int]]) -> Tuple[List[Tuple[str, dict]], bool]:
+        """The free zstd slots of path *ph* in the map's WADs (every map's when
+        the map is not known), and whether any map's WAD has the path. The game
+        ships some sub-characters' BINs there too, the same bytes as in the
+        champion's WAD: Malzahar's Voidling, Zyra's seeds, Zed's shadow,
+        Syndra's spheres in Map11; Shaco's box in Map11, Map12 and Map30. With
+        only the champion's copy written, players saw the Voidling and the seeds
+        keep the game's skin (Rose #628, #634), so the game is taken to read
+        the map's copy; written in both, either serves."""
+        maps_dir = self.final_dir / "Maps" / "Shipping"
         try:
-            padded = pad_prop_exact(dec, slot["usz"])
-            aligned, lv, mode = self.chunks.aligned(padded, slot, f"{champion}|bin|{ph}")
-            chunks.append((champ_wad, slot, aligned))
-            log.debug(f"[WADALIGN] {label}: BIN {ph:#018x} in its own slot ({mode}, lv{lv})")
-            return
-        except ValueError:
-            pass
+            names = sorted(os.listdir(maps_dir))
+        except OSError:
+            return [], False
+        this_map = f"map{self.map_id}." if self.map_id is not None else "map"
+        out, on_maps = [], False
+        for name in names:
+            low = name.lower()
+            if not (low.startswith("map") and low.endswith(".wad.client")):
+                continue
+            path = os.path.abspath(maps_dir / name)
+            ents, shared_offs = self._slots(path)
+            e = ents.get(ph)
+            if e is None:
+                continue
+            on_maps = True
+            if (low.startswith(this_map) and e["type"] == 3 and not e["dup"] and e["off"] not in shared_offs
+                    and (_wkey(path), ph) not in used_slots):
+                out.append((path, e))
+        return out, on_maps
+
+    def _place_own_bin(self, ph: int, dec: bytes, champion: str, targets: List[Tuple[str, dict]], label: str,
+                       take, alloc_global_slot, used_pool: Set[int], chunks: list) -> int:
+        """Place another character's BIN at its own path, in each slot of
+        *targets* ([(WAD, slot)]: the champion's, then the map's copies): in
+        the slot when it fits, else in Global slots the slot links to. How many
+        slots it went in. Raises ValueError when the champion's slot takes
+        neither (the caller undoes what it took); a map's copy that takes
+        neither stays the game's."""
+        own_wad = targets[0][0]
+        take(own_wad, ph)
+        written = 0
+        pending: List[Tuple[str, dict, str]] = []
+        for wad_path, slot in targets:
+            key = champion if wad_path == own_wad else os.path.basename(wad_path)
+            try:
+                padded = pad_prop_exact(dec, slot["usz"])
+                aligned, lv, mode = self.chunks.aligned(padded, slot, f"{key}|bin|{ph}")
+            except ValueError:
+                pending.append((wad_path, slot, key))
+                continue
+            if wad_path != own_wad:
+                take(wad_path, ph)
+            chunks.append((wad_path, slot, aligned))
+            written += 1
+            log.debug(f"[WADALIGN] {label}: BIN {ph:#018x} in its own slot in "
+                      f"{os.path.basename(wad_path)} ({mode}, lv{lv})")
+        if not pending:
+            return written
         hosts = None
         object_count = PropBin.parse(dec).object_count
         for n_parts in range(1, min(4, object_count) + 1):
@@ -1556,7 +1608,12 @@ class PatchBuilder:
                 used_pool.clear()
                 used_pool.update(taken)
         if hosts is None:
-            raise PackageError(f"{len(dec):,} B fit neither its slot nor Global's")
+            if pending[0][0] == own_wad:
+                raise PackageError(f"{len(dec):,} B fit neither its slot nor Global's")
+            for wad_path, _slot, _key in pending:
+                log.warning(f"[WADALIGN] {label}: BIN {ph:#018x} stays the game's in "
+                            f"{os.path.basename(wad_path)}: it fits neither its slot nor Global's")
+            return written
         links = []
         for part, gpath, gph, gslot in hosts:
             aligned, lv, mode = self.chunks.aligned(pad_prop_exact(part, gslot["usz"]), gslot, f"Global|bin|{gph}")
@@ -1567,9 +1624,22 @@ class PatchBuilder:
             link_b = link.encode("latin1")
             stub += struct.pack("<H", len(link_b)) + link_b
         stub += struct.pack("<I", 0)
-        aligned, lv, mode = self.chunks.aligned(pad_prop_exact(stub, slot["usz"]), slot, f"{champion}|stub|{ph}")
-        chunks.append((champ_wad, slot, aligned))
-        log.debug(f"[WADALIGN] {label}: BIN {ph:#018x} in {len(links)} Global slot(s), linked from its own")
+        for wad_path, slot, key in pending:
+            try:
+                aligned, lv, mode = self.chunks.aligned(pad_prop_exact(stub, slot["usz"]), slot, f"{key}|stub|{ph}")
+            except ValueError as e:
+                if wad_path == own_wad:
+                    raise
+                log.warning(f"[WADALIGN] {label}: BIN {ph:#018x} stays the game's in "
+                            f"{os.path.basename(wad_path)}: {e}")
+                continue
+            if wad_path != own_wad:
+                take(wad_path, ph)
+            chunks.append((wad_path, slot, aligned))
+            written += 1
+            log.debug(f"[WADALIGN] {label}: BIN {ph:#018x} in {len(links)} Global slot(s), "
+                      f"linked from {os.path.basename(wad_path)}")
+        return written
 
     # -- the patch
 

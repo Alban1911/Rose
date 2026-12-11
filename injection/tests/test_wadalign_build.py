@@ -20,7 +20,7 @@ from injection.wadalign import build as build_module
 from injection.wadalign.build import GLOBAL_BORROW_SLOTS, GameFilesPatched, PatchBuilder, build_patch
 from injection.wadalign.propbin import PropBin
 from injection.wadalign.wad import (
-    content_digest, decompress, holds_patch, make_frame, path_hash, xx3, zstd_frame_end,
+    content_digest, decompress, holds_patch, make_frame, path_hash, wad_toc_file, xx3, zstd_frame_end,
 )
 from injection.wadalign.xxh3_align import solve_xxh3_64_suffix
 
@@ -127,6 +127,76 @@ class PlacementTests(BuildCase):
         slots = {s.off for w in builder.patch().wads for s in w.slots}
         tibbers_off = 272 + 32 * 2 + len(make_frame(noise(2000, 100), 3))
         self.assertNotIn(tibbers_off, slots)
+
+
+class MapTwinTests(BuildCase):
+    """A sub-character's BIN the game also ships in a map's WAD (Malzahar's
+    Voidling, Zyra's seeds in Map11) goes in the map's copy too."""
+
+    def setUp(self):
+        super().setUp()
+        game_tibbers = make_frame(noise(1000, 101), 3)
+        make_wad(self.final / "Champions" / "Annie.wad.client", {
+            path_hash(SKIN0): make_frame(noise(2000, 100), 3),
+            path_hash(TIBBERS): game_tibbers,
+        })
+        for n in (11, 12):
+            make_wad(self.final / "Maps" / "Shipping" / f"Map{n}.wad.client", {
+                path_hash(f"data/maps/shipping/map{n}/map{n}.bin"): make_frame(noise(500, 200 + n), 3),
+                path_hash(TIBBERS): game_tibbers,
+            })
+        make_wad(self.final / "Maps" / "Shipping" / "Map30.wad.client", {  # no copy
+            path_hash("data/maps/shipping/map30/map30.bin"): make_frame(noise(500, 230), 3),
+        })
+
+    def tibbers(self, p):
+        """{WAD name: what the patch writes at Tibbers' path in it}."""
+        out = {}
+        for w in p.wads:
+            slot = wad_toc_file(w.game)[1].get(path_hash(TIBBERS))
+            for s in w.slots:
+                if slot and s.off == slot["off"]:
+                    out[Path(w.game).name] = decompress(s.data)
+        return out
+
+    def place(self, tibbers_size: int, map_id):
+        pkg = package(self.root / "1004.fantome", "Annie", {SKIN0: skin_bin(), TIBBERS: skin_bin(tibbers_size)})
+        builder = PatchBuilder(self.final, map_id)
+        self.assertTrue(builder.add(pkg))
+        return builder, self.tibbers(builder.patch())
+
+    def test_a_bin_that_fits_goes_in_the_map_s_copy_too(self):
+        builder, written = self.place(500, 11)
+        self.assertEqual(set(written), {"Annie.wad.client", "Map11.wad.client"})
+        self.assertEqual(written["Annie.wad.client"], written["Map11.wad.client"])
+        self.assertFalse(PropBin.parse(written["Map11.wad.client"]).dependencies)
+        self.assertTrue(builder.map_dependent)
+
+    def test_a_bin_hosted_in_global_is_linked_from_the_map_s_copy_too(self):
+        builder, written = self.place(1200, 11)
+        self.assertEqual(set(written), {"Annie.wad.client", "Map11.wad.client"})
+        links = [PropBin.parse(b).dependencies for b in written.values()]
+        self.assertEqual(links[0], links[1])
+        self.assertEqual(len(links[0]), 1)
+        self.assertIn(links[0][0].decode(), GLOBAL_BORROW_SLOTS)
+        # One Global copy serves both: skin0.bin's part and Tibbers'
+        self.assertEqual(len(builder.used_pool), 2)
+
+    def test_an_unknown_map_writes_every_map_s_copy(self):
+        builder, written = self.place(500, None)
+        self.assertEqual(set(written), {"Annie.wad.client", "Map11.wad.client", "Map12.wad.client"})
+        self.assertFalse(builder.map_dependent)
+
+    def test_a_placement_kept_on_a_map_without_a_copy_is_not_used_on_one_with_it(self):
+        plans_dir = self.root / "plans"
+        pkg = package(self.root / "1004.fantome", "Annie", {SKIN0: skin_bin(), TIBBERS: skin_bin(500)})
+        arena = PatchBuilder(self.final, 30, plan_dir=plans_dir)
+        self.assertTrue(arena.add(pkg))
+        self.assertEqual(set(self.tibbers(arena.patch())), {"Annie.wad.client"})
+        self.assertTrue(arena.map_dependent)
+        rift = PatchBuilder(self.final, 11, plan_dir=plans_dir)
+        self.assertTrue(rift.add(pkg))
+        self.assertEqual(set(self.tibbers(rift.patch())), {"Annie.wad.client", "Map11.wad.client"})
 
 
 class CustomSkinFilesTests(BuildCase):

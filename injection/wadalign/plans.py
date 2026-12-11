@@ -55,8 +55,9 @@ class Plan:
 RULES = 12
 # The skin rules' own version, for Rose's skin packages (named by their skin
 # or chroma ID): their placements alone are made again when it changes. 2:
-# Rose 1.6.2 placed some of them by the general mod rules (Viego, Jinx...)
-SKIN_RULES = 2
+# Rose 1.6.2 placed some of them by the general mod rules (Viego, Jinx...). 3:
+# a sub-character's BIN goes in the map's copy of it too (Malzahar's Voidling)
+SKIN_RULES = 3
 # The rules' version for packages with files in the interface's WADs
 # (mods.has_interface_wads): their placements alone are made again when it
 # changes. 1: an interface BIN is no longer put in borrowed slots in parts (a
