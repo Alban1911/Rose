@@ -12,6 +12,9 @@ from unittest.mock import patch
 import config
 import utils.integration.pengu_loader as pengu_loader
 
+# The tests replace it (a developer's own standalone Pengu is never kept)
+_REAL_EXTERNAL = pengu_loader._external_pengu_with_rose_plugins
+
 
 def _ansi_can_encode(text):
     try:
@@ -424,6 +427,37 @@ class PenguLoaderIntegrationTests(unittest.TestCase):
         run.assert_not_called()
         restart_client.assert_not_called()
         self.assertFalse(self.session_file.exists())
+
+    def _other_loader(self, name, core_bytes):
+        """A loader folder with Rose's plugins whose core.dll holds *core_bytes*."""
+        folder = Path(self.temp_dir.name) / name
+        for plugin in ('ROSE-SkinMonitor', 'ROSE-UI'):
+            (folder / 'plugins' / plugin).mkdir(parents=True)
+            (folder / 'plugins' / plugin / 'index.js').write_text('plugin', encoding='utf-8')
+        (folder / 'Pengu Loader.exe').write_bytes(b'loader')
+        (folder / 'core.dll').write_bytes(core_bytes)
+        return folder
+
+    def test_a_standalone_pengu_with_rose_plugins_is_kept(self):
+        standalone = self._other_loader('Pengu', b'MZ pengu core')
+        with patch.object(pengu_loader, '_external_pengu_with_rose_plugins', _REAL_EXTERNAL), \
+                patch.object(pengu_loader, '_registered_pengu_core', return_value=standalone / 'core.dll'):
+            self.assertEqual(pengu_loader._external_pengu_with_rose_plugins(), standalone)
+
+    def test_another_roses_loader_is_not_kept_as_a_standalone_pengu(self):
+        # The installed Rose's loader, left registered but switched off when it
+        # quit: a Rose run from source kept it as it was, and the client
+        # started without the plugins
+        installed = self._other_loader('Installed Rose', b'MZ' + 'Rose Loader core module'.encode('utf-16-le'))
+        with patch.object(pengu_loader, '_external_pengu_with_rose_plugins', _REAL_EXTERNAL), \
+                patch.object(pengu_loader, '_registered_pengu_core', return_value=installed / 'core.dll'):
+            self.assertIsNone(pengu_loader._external_pengu_with_rose_plugins())
+
+    def test_the_loader_rose_ships_is_a_rose_loader(self):
+        shipped = Path(pengu_loader.__file__).resolve().parents[2] / 'Pengu Loader' / 'core.dll'
+        if not shipped.is_file():
+            self.skipTest('no loader in this checkout')
+        self.assertTrue(pengu_loader._is_rose_loader(shipped))
 
     def test_the_bundled_copy_is_not_another_loader(self):
         bundled = Path(self.temp_dir.name) / 'Program Files' / 'Rose' / '_internal' / 'Pengu Loader'

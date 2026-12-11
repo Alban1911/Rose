@@ -839,10 +839,25 @@ def _remove_hook(core: Path) -> bool:
     return True
 
 
+def _is_rose_loader(core: Path) -> bool:
+    """Whether *core* is a Rose Loader core.dll, as its version information
+    names it: another Rose's (the installed one, or a copy run from source),
+    which reads the config.ini every Rose shares."""
+    try:
+        return 'Rose Loader'.encode('utf-16-le') in core.read_bytes()
+    except OSError:
+        return False
+
+
 def _external_pengu_with_rose_plugins() -> Optional[Path]:
-    """Keep an already configured standalone Pengu installation in place."""
+    """Keep an already configured standalone Pengu installation in place.
+
+    Not another Rose's loader: quitting, that Rose leaves its hook registered
+    but switched off in the config.ini both read (disabled=1), and kept as it
+    was, the client started without the plugins. This Rose takes the hook
+    over with its own loader instead (the two never run at once)."""
     core = _hook_of_another_loader()
-    if core is None:
+    if core is None or _is_rose_loader(core):
         return None
     external = core.parent
     if ((external / 'Pengu Loader.exe').is_file()
