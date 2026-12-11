@@ -69,12 +69,17 @@ def decompress(buf: bytes) -> bytes:
         return reader.read()
 
 
-def _decompress_bounded(buf: bytes, limit: int) -> bytes:
-    with _decompressor().stream_reader(io.BytesIO(buf), read_across_frames=True) as reader:
-        out = reader.read(limit + 1)
-    if len(out) > limit:
-        raise ValueError("decompressed data exceeds limit")
-    return out
+def _decompress_bounded(source, limit: int) -> bytes:
+    # Don't allocate the whole declared budget when the actual stream is small.
+    out = io.BytesIO()
+    with _decompressor().stream_reader(source, read_across_frames=True, closefd=False) as reader:
+        while True:
+            block = reader.read(min(128 * 1024, limit - out.tell() + 1))
+            if not block:
+                return out.getvalue()
+            if len(block) > limit - out.tell():
+                raise ValueError("decompressed data exceeds limit")
+            out.write(block)
 
 
 def decompress_prefix(buf: bytes, n: int = 4) -> bytes:
@@ -295,12 +300,30 @@ def _subchunks(chunk, table, first, count):
 
 
 def _has_subchunks(table, first, count):
-    return table is not None and first >= 0 and count > 0 and (first + count) * _SUBCHUNK.size <= len(table)
+    if first < 0 or count < 0:
+        raise ValueError("invalid SubChunkTOC range")
+    if not table or not count:
+        return False
+    if (first + count) * _SUBCHUNK.size > len(table):
+        raise ValueError("invalid SubChunkTOC range")
+    return True
 
 
-def decompress_subchunks(chunk: bytes, first_index: int, count: int, subchunk_toc: Optional[bytes]) -> bytes:
+def decompress_subchunks(chunk: bytes, first_index: int, count: int, subchunk_toc: Optional[bytes],
+                         *, expected_size: Optional[int] = None) -> bytes:
+    if expected_size is not None and expected_size < 0:
+        raise ValueError("invalid WAD entry size")
     if not _has_subchunks(subchunk_toc, first_index, count):
-        return decompress(chunk)
+        if expected_size is None:
+            return decompress(chunk)
+        data = _decompress_bounded(chunk, expected_size)
+        if len(data) != expected_size:
+            raise ValueError("decoded size does not match WAD entry")
+        return data
+    if expected_size is not None:
+        rows = memoryview(subchunk_toc)[first_index * _SUBCHUNK.size:(first_index + count) * _SUBCHUNK.size]
+        if sum(decoded for _, decoded, _ in _SUBCHUNK.iter_unpack(rows)) != expected_size:
+            raise ValueError("SubChunkTOC decoded sizes do not match WAD entry")
     parts = []
     for sub, raw, decoded in _subchunks(chunk, subchunk_toc, first_index, count):
         if decoded > _MAX_SUBCHUNK_BYTES:
@@ -314,6 +337,8 @@ def decompress_subchunks(chunk: bytes, first_index: int, count: int, subchunk_to
 
 def decompress_subchunks_prefix(chunk: bytes, first_index: int, count: int,
                                subchunk_toc: Optional[bytes], n: int = 64) -> bytes:
+    if n < 0:
+        raise ValueError("negative prefix size")
     if n == 0:
         return b""
     if not _has_subchunks(subchunk_toc, first_index, count):
@@ -335,14 +360,37 @@ def _without_client(name: str) -> str:
     return name[:-7] if name.lower().endswith(".client") else name
 
 
+def _check_table_extent(entry, file_size):
+    offset, stored = entry["off"], entry["csz"]
+    if offset < 0 or stored < 0 or offset + stored > file_size:
+        raise ValueError("SubChunkTOC outside archive")
+    if entry["type"] == 0 and stored > _MAX_SUBCHUNK_TOC_BYTES:
+        raise ValueError("SubChunkTOC exceeds size limit")
+
+
+class _TableSlice:
+    """Expose just one compressed table to the decoder without buffering it all."""
+
+    def __init__(self, stream, size):
+        self.stream = stream
+        self.remaining = size
+
+    def read(self, size):
+        size = min(size, self.remaining)
+        data = self.stream.read(size)
+        if len(data) != size:
+            raise ValueError("truncated SubChunkTOC")
+        self.remaining -= size
+        return data
+
+
 def find_subchunk_toc_in_wad(wad_name: str, raw: bytes, toc: Toc) -> Optional[bytes]:
     for stem in dict.fromkeys((_without_client(wad_name), wad_name)):
         entry = toc.get(path_hash(f"{stem}.SubChunkTOC"))
         if entry is not None and entry["type"] in (0, 3):
-            if entry["type"] == 0 and entry["csz"] > _MAX_SUBCHUNK_TOC_BYTES:
-                raise ValueError("SubChunkTOC exceeds size limit")
-            chunk = raw[entry["off"]:entry["off"] + entry["csz"]]
-            return _decompress_bounded(chunk, _MAX_SUBCHUNK_TOC_BYTES) if entry["type"] == 3 else chunk
+            _check_table_extent(entry, len(raw))
+            chunk = memoryview(raw)[entry["off"]:entry["off"] + entry["csz"]]
+            return _decompress_bounded(chunk, _MAX_SUBCHUNK_TOC_BYTES) if entry["type"] == 3 else bytes(chunk)
     return None
 
 
@@ -364,8 +412,11 @@ def _store_table(cache, key, value):
     with _tables_lock:
         cache[key] = value
         cache.move_to_end(key)
-        if len(cache) > 64:
-            cache.popitem(last=False)
+        byte_count = sum(len(table) for table in cache.values() if table is not None)
+        while len(cache) > 64 or byte_count > _MAX_SUBCHUNK_TOC_BYTES:
+            _, oldest = cache.popitem(last=False)
+            if oldest is not None:
+                byte_count -= len(oldest)
     return value
 
 
@@ -377,11 +428,16 @@ def load_subchunk_toc(wad_path: str, final_dir: Optional[str] = None) -> Optiona
         if os.path.isfile(sibling):
             with open(sibling, "rb") as f:
                 st = os.fstat(f.fileno())
+                if st.st_size > _MAX_SUBCHUNK_TOC_BYTES:
+                    raise ValueError("SubChunkTOC exceeds size limit")
                 key = (os.path.normcase(sibling), st.st_mtime_ns, st.st_size)
                 hit = _cached_table(_sibling_tables, key)
                 if hit is not _MISSING:
                     return hit
-                return _store_table(_sibling_tables, key, f.read())
+                table = f.read(st.st_size + 1)
+                if len(table) != st.st_size:
+                    raise ValueError("SubChunkTOC size changed while reading")
+                return _store_table(_sibling_tables, key, table)
 
     head, raw_toc = read_head_and_toc(abs_wad)
     h = hashlib.sha1(head)
@@ -405,13 +461,14 @@ def load_subchunk_toc(wad_path: str, final_dir: Optional[str] = None) -> Optiona
     for name in names:
         entry = toc.get(path_hash(name))
         if entry is not None and entry["type"] in (0, 3):
-            if entry["type"] == 0 and entry["csz"] > _MAX_SUBCHUNK_TOC_BYTES:
-                raise ValueError("SubChunkTOC exceeds size limit")
             with open(abs_wad, "rb") as f:
+                _check_table_extent(entry, os.fstat(f.fileno()).st_size)
                 f.seek(entry["off"])
-                result = f.read(entry["csz"])
-            if entry["type"] == 3:
-                result = _decompress_bounded(result, _MAX_SUBCHUNK_TOC_BYTES)
+                source = _TableSlice(f, entry["csz"])
+                if entry["type"] == 3:
+                    result = _decompress_bounded(source, _MAX_SUBCHUNK_TOC_BYTES)
+                else:
+                    result = source.read(entry["csz"])
             break
     return _store_table(_embedded_tables, key, result)
 
@@ -430,7 +487,8 @@ def read_wad_entry(wad_path: str, e: dict, chunk: bytes, final_dir: Optional[str
     if e["type"] == 3:
         return decompress(chunk)
     if e["type"] == 4:
-        return decompress_subchunks(chunk, *_entry_subchunks(wad_path, e, final_dir))
+        return decompress_subchunks(chunk, *_entry_subchunks(wad_path, e, final_dir),
+                                   expected_size=e.get("usz"))
     raise ValueError(f"unsupported WAD entry type {e['type']}")
 
 
