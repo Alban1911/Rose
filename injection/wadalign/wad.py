@@ -14,6 +14,7 @@ import io
 import os
 import struct
 import threading
+from collections import OrderedDict
 from typing import Optional, Dict, Tuple
 
 import xxhash
@@ -22,7 +23,9 @@ import zstandard
 from .xxh3_align import _tail_plan
 
 HEADER_SIZE = 272
-ENTRY_SIZE = 32
+_TOC_ENTRY = struct.Struct("<QIIIBBHQ")
+ENTRY_SIZE = _TOC_ENTRY.size
+_ZSTD_TLS = threading.local()
 SKIP_MAGIC = 0x184D2A50
 
 Toc = Dict[int, dict]
@@ -52,10 +55,24 @@ def path_hash(path: str) -> int:
     return xxhash.xxh64_intdigest(path.lower().encode())
 
 
+def _decompressor() -> zstandard.ZstdDecompressor:
+    if not hasattr(_ZSTD_TLS, "decoder"):
+        _ZSTD_TLS.decoder = zstandard.ZstdDecompressor()
+    return _ZSTD_TLS.decoder
+
+
 def decompress(buf: bytes) -> bytes:
-    return zstandard.ZstdDecompressor().stream_reader(
-        io.BytesIO(buf), read_across_frames=True
-    ).read()
+    with _decompressor().stream_reader(io.BytesIO(buf), read_across_frames=True) as reader:
+        return reader.read()
+
+
+
+def decompress_prefix(buf: bytes, n: int = 4) -> bytes:
+    try:
+        with _decompressor().stream_reader(io.BytesIO(buf), read_across_frames=True) as reader:
+            return reader.read(n)
+    except zstandard.ZstdError:
+        return b""
 
 
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -100,18 +117,33 @@ def holds_patch(chunk: bytes) -> bool:
     return 0x184D2A50 <= magic <= 0x184D2A5F
 
 
-def make_frame(data: bytes, level: int = 3, size_hint: Optional[int] = None) -> bytes:
-    """*data* as a zstd frame. With *size_hint*, the compression settings are
-    those for that many bytes: a file padded with zeros then compresses as the
-    file alone does, plus a few bytes per block of zeros."""
+def _compressor(level: int, size_hint: Optional[int]) -> zstandard.ZstdCompressor:
     if size_hint is None:
-        return zstandard.ZstdCompressor(
-            level=level, write_content_size=True, write_checksum=False
-        ).compress(data)
-    # At least a 128 KiB window: the zeros after a small file then come in full blocks
-    params = zstandard.ZstdCompressionParameters.from_level(
-        level, source_size=max(128 * 1024, size_hint), write_content_size=1, write_checksum=0)
-    return zstandard.ZstdCompressor(compression_params=params).compress(data)
+        if not hasattr(_ZSTD_TLS, "encoders"):
+            _ZSTD_TLS.encoders = {}
+        cache = _ZSTD_TLS.encoders
+        if level not in cache:
+            cache[level] = zstandard.ZstdCompressor(level=level, write_content_size=True, write_checksum=False)
+        return cache[level]
+
+    if not hasattr(_ZSTD_TLS, "sized_encoders"):
+        _ZSTD_TLS.sized_encoders = OrderedDict()
+    cache = _ZSTD_TLS.sized_encoders
+    size = max(128 * 1024, size_hint)
+    key = (level, size)
+    if key not in cache:
+        params = zstandard.ZstdCompressionParameters.from_level(
+            level, source_size=size, write_content_size=1, write_checksum=0)
+        cache[key] = zstandard.ZstdCompressor(compression_params=params)
+        if len(cache) > 32:
+            cache.popitem(last=False)
+    cache.move_to_end(key)
+    return cache[key]
+
+
+def make_frame(data: bytes, level: int = 3, size_hint: Optional[int] = None) -> bytes:
+    """Compress data with the Zstd parameters for the optional source size."""
+    return _compressor(level, size_hint).compress(data)
 
 
 def det_filler(key: str, n: int) -> bytes:
@@ -161,12 +193,12 @@ def prefix_budget(csz: int) -> int:
 
 def _parse_toc(toc: bytes, count: int) -> Toc:
     entries: Toc = {}
-    for i in range(count):
-        o = i * ENTRY_SIZE
-        ph, off, csz, usz = struct.unpack_from("<QIII", toc, o)
-        entries[ph] = dict(idx=i, off=off, csz=csz, usz=usz,
-                           ck=struct.unpack_from("<Q", toc, o + 24)[0],
-                           type=toc[o + 20] & 0xF, dup=toc[o + 21])
+    if len(toc) < count * ENTRY_SIZE:
+        raise struct.error("truncated table of contents")
+    rows = _TOC_ENTRY.iter_unpack(memoryview(toc)[:count * ENTRY_SIZE])
+    for i, (ph, off, csz, usz, type_byte, dup, _sub_lo, ck) in enumerate(rows):
+        entries[ph] = {"idx": i, "off": off, "csz": csz, "usz": usz, "ck": ck,
+                       "type": type_byte & 0xF, "dup": dup}
     return entries
 
 
@@ -216,7 +248,9 @@ def cached_toc(path: str) -> Toc:
     """
     key = os.path.normcase(os.path.abspath(path))
     head, raw = read_head_and_toc(path)
-    stamp = hashlib.sha1(head + raw).digest()
+    h = hashlib.sha1(head)
+    h.update(raw)
+    stamp = h.digest()
     with _toc_cache_lock:
         hit = _toc_cache.get(key)
         if hit and hit[0] == stamp:
@@ -225,3 +259,4 @@ def cached_toc(path: str) -> Toc:
     with _toc_cache_lock:
         _toc_cache[key] = (stamp, toc)
     return toc
+

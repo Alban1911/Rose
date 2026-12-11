@@ -1654,7 +1654,9 @@ class PatchBuilder:
         for src, chunks in ordered:
             self.check()
             head, toc = read_head_and_toc(src)
-            wp = WadPatch(game=src, size=os.path.getsize(src), toc_sha256=sha256(head + toc))
+            digest = hashlib.sha256(head)
+            digest.update(toc)
+            wp = WadPatch(game=src, size=os.path.getsize(src), toc_sha256=digest.hexdigest())
             rows = sorted(chunks, key=lambda c: c[0]["off"])
             for (slot, _data), (after, _d) in zip(rows, rows[1:]):
                 if slot["off"] + slot["csz"] > after["off"]:
@@ -1675,9 +1677,14 @@ class PatchBuilder:
                 if orig == data or holds_patch(orig):
                     raise GameFilesPatched(f"{os.path.basename(src)} still holds a patch (slot at {slot['off']})")
                 return SlotPatch(slot["off"], slot["csz"], data, content_digest(orig), content_digest(data), orig)
-            # Tens of MB to hash twice: the hashes run outside the GIL
-            with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 2) - 1))) as pool:
-                wp.slots.extend(pool.map(checked, zip(rows, originals)))
+            pairs = zip(rows, originals)
+            if len(rows) <= 1:
+                wp.slots.extend(map(checked, pairs))
+            else:
+                # Tens of MB to hash twice: the hashes run outside the GIL
+                workers = min(8, len(rows), max(2, (os.cpu_count() or 2) - 1))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    wp.slots.extend(pool.map(checked, pairs))
             wads.append(wp)
         return Patch(wads=wads, skins=list(self.skins), final_dir=str(self.final_dir))
 

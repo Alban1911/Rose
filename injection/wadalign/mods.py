@@ -69,7 +69,6 @@ import collections
 import functools
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-import io
 import json
 import os
 import re
@@ -91,7 +90,7 @@ from .bintree import (
 )
 from .propbin import PropBin
 from .textures import TEX_BGRA8, TEX_DXT5, TEX_HEADER, bgra_tex_as_dxt5, tex_info
-from .wad import decompress, holds_patch, make_frame, path_hash, prefix_budget, read_head_and_toc, wad_toc_data
+from .wad import decompress, decompress_prefix, holds_patch, make_frame, path_hash, prefix_budget, read_head_and_toc, wad_toc_data
 
 log = get_logger()
 
@@ -614,11 +613,7 @@ def pad_payload(data: bytes, usz: int, dummy_index: int = 100) -> bytes:
 
 def _starts_with(chunk: bytes, n: int = 4) -> bytes:
     """The first *n* bytes a zstd chunk holds, without decompressing all of it."""
-    try:
-        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(chunk)) as reader:
-            return reader.read(n)
-    except zstandard.ZstdError:
-        return b""
+    return decompress_prefix(chunk, n)
 
 
 # The mods whose left-out parts were logged this session
@@ -661,7 +656,9 @@ def bin_index(wad_path: str, toc: dict, check=lambda: None) -> Dict[int, List[Tu
     are read (a build's: it raises when the build is called off; nothing is
     kept then)."""
     head, raw_toc = read_head_and_toc(wad_path)
-    key = (os.path.normcase(os.path.abspath(wad_path)), hashlib.sha1(head + raw_toc).digest())
+    digest = hashlib.sha1(head)
+    digest.update(raw_toc)
+    key = (os.path.normcase(os.path.abspath(wad_path)), digest.digest())
     with _bin_index_lock:
         hit = _bin_index_cache.get(key)
     if hit is not None:

@@ -140,12 +140,12 @@ class OriginalsPack:
         try:
             with open(self.path, "rb") as f:
                 while end + self._HEAD <= size:
-                    f.seek(end)
                     head = f.read(self._HEAD)
                     n = struct.unpack_from("<Q", head, 20)[0] if len(head) == self._HEAD else 0
                     if len(head) != self._HEAD or head[:4] != self._MAGIC or end + self._HEAD + n > size:
                         break
                     index[head[4:20].hex()] = (end + self._HEAD, n)
+                    f.seek(n, os.SEEK_CUR)
                     end += self._HEAD + n
         except FileNotFoundError:
             size = 0
@@ -237,10 +237,16 @@ class OriginalsPack:
             self._index, self._end, self._size, self._checked = {}, 0, 0, set()
 
 
+def _toc_sha256(head: bytes, toc: bytes) -> str:
+    digest = hashlib.sha256(head)
+    digest.update(toc)
+    return digest.hexdigest()
+
+
 def _toc_id(path: str) -> str:
     """Hash of a WAD's header and table of contents: which version of it the game has."""
     head, toc = read_head_and_toc(path)
-    return _sha256(head + toc)
+    return _toc_sha256(head, toc)
 
 
 def _write_durably(path: Path, data: bytes) -> None:
@@ -403,7 +409,7 @@ class PatchStore:
                 f = _open_rw(w.game, lock_timeout, cancelled)
                 opened.callback(f.close)
                 st = os.fstat(f.fileno())
-                if st.st_size != w.size or _sha256(b"".join(head_and_toc_of(f, name))) != w.toc_sha256:
+                if st.st_size != w.size or _toc_sha256(*head_and_toc_of(f, name)) != w.toc_sha256:
                     raise PatchError(f"{name} is not the version the patch was built for (did the game update?)")
                 rows = []
                 for s in w.slots:
@@ -526,13 +532,16 @@ class PatchStore:
                 game = self._locate(w, state, final_dir)
                 if game is None:
                     raise PatchError(f"its folder is not there ({os.path.dirname(w['game'])})")
-                if not os.path.exists(game):
+                try:
+                    stream = open(game, "rb")
+                except FileNotFoundError:
                     log.info(f"[WADALIGN] {name} is gone (game update or repair): nothing to restore")
                     continue
-                if os.path.getsize(game) != w["size"] or _toc_id(game) != w["toc_sha256"]:
-                    log.info(f"[WADALIGN] {name} is another version now (game update or repair): nothing to restore")
-                    continue
-                with open(game, "rb") as f:
+                with stream as f:
+                    if (os.fstat(f.fileno()).st_size != w["size"] or
+                            _toc_sha256(*head_and_toc_of(f, name)) != w["toc_sha256"]):
+                        log.info(f"[WADALIGN] {name} is another version now (game update or repair): nothing to restore")
+                        continue
                     changed = False
                     for s in w["slots"]:
                         f.seek(s["off"])

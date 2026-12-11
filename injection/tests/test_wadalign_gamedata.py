@@ -2,9 +2,11 @@
 import json
 import struct
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import xxhash
 
@@ -13,6 +15,7 @@ from injection.wadalign.bintree import (
     BinObject, Field, Struct, Value, decode_object, encode_object, fnv1a, scalar,
 )
 from injection.wadalign.gamedata import apply_edits, parse_path, read_declarations
+from injection.wadalign.objindex import GameIndex, WadIndex
 from injection.wadalign.propbin import PropBin
 
 SKIN = "Maps/Shipping/Map11/MapSkins/Winter"
@@ -212,6 +215,39 @@ class ObjectTests(unittest.TestCase):
         _rewrite_own_path(hashed, source, fnv1a(source), "0x12345678", 0x12345678)
         self.assertEqual(value(hashed, "self").data, (0x12345678).to_bytes(4, "little"))
         self.assertEqual(value(hashed, "path").data, source.upper().encode())
+
+
+class IndexTests(unittest.TestCase):
+    def test_warm_builds_two_wads_in_parallel_and_round_trips_the_disk_format(self):
+        from injection.tests.test_wadalign_build import make_wad
+        from injection.wadalign.wad import make_frame
+
+        with tempfile.TemporaryDirectory() as root:
+            final, cache = Path(root) / "FINAL", Path(root) / "cache"
+            index = GameIndex(final, cache)
+            paths = [final / "A.wad.client", final / "B.wad.client"]
+            frame = make_frame(game_bin())
+            for i, path in enumerate(paths):
+                make_wad(path, {20 + i: frame, 10 + i: frame})
+            barrier = threading.Barrier(2)
+            build = WadIndex.build
+            def synchronized_build(*args):
+                barrier.wait(timeout=10)
+                return build(*args)
+            with patch("injection.wadalign.objindex.os.cpu_count", return_value=4), \
+                    patch.object(WadIndex, "build", side_effect=synchronized_build):
+                self.assertTrue(index.warm())
+            for i, path in enumerate(paths):
+                expected = b"RWOI1" + struct.pack("<IIQQ", 2, 4, 10 + i, 20 + i)
+                for name in (SKIN, SHOP):
+                    expected += struct.pack("<IIII", fnv1a(name), 1, fnv1a(name), 0)
+                cached, = cache.glob(f"{path.name}.*.idx")
+                self.assertEqual(cached.read_bytes(), expected)
+                built = index.of(str(path))
+                restored = WadIndex.from_bytes(str(path), built.toc_id, expected)
+                self.assertEqual(restored.objects, {fnv1a(name): [20 + i, 10 + i] for name in (SKIN, SHOP)})
+                self.assertEqual(restored.to_bytes(), expected)
+                self.assertEqual(built.to_bytes(), expected)
 
 
 class LinkTests(unittest.TestCase):

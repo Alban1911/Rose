@@ -284,6 +284,28 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(content_digest(own), content_digest(bytes(own)))
 
 
+class WadCacheFormatTests(unittest.TestCase):
+    def test_cached_compressor_and_toc_match_original_formats(self):
+        from injection.wadalign.wad import _parse_toc
+
+        data = noise(12000, 13) + b" abc " * 12000
+        for hint in (None, 42, 250000):
+            for level in (1, 5):
+                if hint is None:
+                    encoder = zstandard.ZstdCompressor(level=level, write_content_size=True, write_checksum=False)
+                else:
+                    params = zstandard.ZstdCompressionParameters.from_level(
+                        level, source_size=max(hint, 128 * 1024), write_content_size=1, write_checksum=0)
+                    encoder = zstandard.ZstdCompressor(compression_params=params)
+                expected = encoder.compress(data)
+                self.assertEqual(make_frame(data, level, hint), expected)
+                self.assertEqual(make_frame(data, level, hint), expected)
+        row = struct.pack("<QIIIBBHQ", 2**59, 555, 22, 400, 0x34, 2, 170, 2**62)
+        self.assertEqual(_parse_toc(row + b"extra", 1), {
+            2**59: {"idx": 0, "off": 555, "csz": 22, "usz": 400, "ck": 2**62, "type": 4, "dup": 2}})
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
