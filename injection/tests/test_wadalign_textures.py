@@ -73,6 +73,14 @@ class TexTests(unittest.TestCase):
         out = bgra_tex_as_dxt5(tex(8, 8, TEX_BGRA8, self.pixels))
         self.assertEqual(tex_info(out), (8, 8, TEX_DXT5, False))
 
+    def test_incompatible_output_headers_are_rejected(self):
+        source = tex(8, 8, TEX_BGRA8, self.pixels)
+        for header in (self.game_header[:-1], b"NOPE" + self.game_header[4:],
+                       tex(4, 8, TEX_DXT5, b""), tex(8, 4, TEX_DXT5, b""),
+                       tex(8, 8, TEX_BGRA8, b""), tex(8, 8, TEX_DXT5, b"", flags=1)):
+            with self.subTest(header=header):
+                self.assertIsNone(bgra_tex_as_dxt5(source, header))
+
     def test_what_is_not_a_plain_uncompressed_texture_is_left_alone(self):
         self.assertIsNone(bgra_tex_as_dxt5(tex(8, 8, TEX_DXT5, bytes(64))))  # compressed already
         self.assertIsNone(bgra_tex_as_dxt5(tex(8, 8, TEX_BGRA8, self.pixels, flags=1)))  # with mipmaps
@@ -83,6 +91,12 @@ class TexTests(unittest.TestCase):
 
 
 class MipTextureTests(unittest.TestCase):
+    def test_supplied_header_must_describe_the_whole_mip_chain(self):
+        source = tex(8, 8, TEX_BGRA8, bytes(4 * (1 + 4 + 16 + 64)), flags=1)
+        self.assertIsNone(bgra_tex_as_dxt5(source, tex(8, 8, TEX_DXT5, b"")))
+        header = tex(8, 8, TEX_DXT5, b"", flags=5)  # Extra non-mip flags are preserved.
+        self.assertEqual(bgra_tex_as_dxt5(source, header)[:TEX_HEADER], header)
+
     def test_complete_chains_store_smallest_mip_first(self):
         for size in (8, 16):
             with self.subTest(size=size):

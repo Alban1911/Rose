@@ -140,6 +140,8 @@ def bgra_tex_as_dxt5(tex: bytes, header: Optional[bytes] = None) -> Optional[byt
         return None
     if header is None:
         header = tex[:9] + bytes([TEX_DXT5]) + tex[10:TEX_HEADER]
+    elif tex_info(header) != (width, height, TEX_DXT5, mipmaps):
+        return None  # The supplied header must describe the payload we encode.
     if not mipmaps:
         if len(tex) != TEX_HEADER + width * height * 4:
             return None
