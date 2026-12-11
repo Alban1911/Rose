@@ -82,5 +82,29 @@ class TexTests(unittest.TestCase):
         self.assertIsNone(tex_info(b"TEX"))
 
 
+class MipTextureTests(unittest.TestCase):
+    def test_complete_chains_store_smallest_mip_first(self):
+        for size in (8, 16):
+            with self.subTest(size=size):
+                levels = [1 << i for i in range(size.bit_length())]
+                mips = [image(n, n, lambda x, y, n=n: (255 if n == 1 else 0, 255 if n == 2 else 0,
+                                                        0 if n < 4 else 8 * x, 255)) for n in levels]
+                source = tex(size, size, TEX_BGRA8, b"".join(mip.tobytes() for mip in mips), flags=5)
+                out = bgra_tex_as_dxt5(source)
+                self.assertEqual(out[:TEX_HEADER], tex(size, size, TEX_DXT5, b"", flags=5))
+                self.assertEqual(len(out), TEX_HEADER + sum(16 * ((n + 3) // 4) ** 2 for n in levels))
+                pos = TEX_HEADER
+                for n, mip in zip(levels, mips):
+                    padded = max(4, n)
+                    end = pos + padded * padded
+                    result = decode_dxt5(out[pos:end], padded, padded)[:n, :n]
+                    if n < 4:
+                        np.testing.assert_array_equal(result, mip)
+                    else:
+                        self.assertLessEqual(np.abs(result.astype(int) - mip.astype(int)).max(), 5)
+                    pos = end
+
+
+
 if __name__ == "__main__":
     unittest.main()
