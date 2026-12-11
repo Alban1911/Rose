@@ -57,9 +57,7 @@ the paths inside are the same.
 A file at its own path whose slot is uncompressed (a voice pack, an audio
 bank) is written as it is, with room after it or its header padded.
 
-Not handled yet: a big file stored as sub-chunks one of which is uncompressed
-(needs the WAD's sub-chunk table), and GameData's object creation and .ptch
-override files.
+GameData .ptch override files are not yet applied during placement.
 """
 
 from __future__ import annotations
@@ -90,7 +88,11 @@ from .bintree import (
 )
 from .propbin import PropBin
 from .textures import TEX_BGRA8, TEX_DXT5, TEX_HEADER, bgra_tex_as_dxt5, tex_info
-from .wad import decompress, decompress_prefix, holds_patch, make_frame, path_hash, prefix_budget, read_head_and_toc, wad_toc_data
+from .wad import (
+    HEADER_SIZE, decompress, decompress_prefix, decompress_subchunks, find_subchunk_toc_in_wad,
+    holds_patch, make_frame, path_hash, prefix_budget, read_head_and_toc, read_wad_entry,
+    read_wad_entry_prefix, subchunk_meta, wad_toc_data,
+)
 
 log = get_logger()
 
@@ -253,18 +255,22 @@ def read_mod_files(path: Path, check=lambda: None) -> List[ModFile]:
         for wad_name, raw in archives.get(layer, []):
             # A mod often stores the same file under many paths (a font for
             # every language): the same bytes are decompressed once
-            seen: Dict[bytes, bytes] = {}
-            for ph, e in wad_toc_data(raw).items():
+            toc = wad_toc_data(raw)
+            table = find_subchunk_toc_in_wad(wad_name, raw, toc)
+            head = raw[:HEADER_SIZE]
+            raw_toc = memoryview(raw)[HEADER_SIZE:]
+            seen = {}
+            for ph, e in toc.items():
                 chunk = raw[e["off"]:e["off"] + e["csz"]]
                 # Type 3: one zstd frame; type 4: several (a big file in sub-chunks)
-                key = hashlib.sha1(chunk).digest() if e["type"] in (3, 4) else None
-                if key is None:
-                    data = chunk
-                elif key in seen:
+                data = chunk
+                if e["type"] in (3, 4):
+                    meta = subchunk_meta(head, raw_toc, e["idx"]) if e["type"] == 4 and table is not None else None
+                    key = (hashlib.sha1(chunk).digest(), meta)
+                    if key not in seen:
+                        check()
+                        seen[key] = decompress(chunk) if meta is None else decompress_subchunks(chunk, *meta, table)
                     data = seen[key]
-                else:
-                    check()
-                    data = seen[key] = decompress(chunk)
                 files[(wad_name.lower(), ph)] = ModFile(wad_name, ph, data)
         for wad_name, entries in folders.get(layer, {}).items():
             for ph, data in entries.items():
@@ -1352,9 +1358,7 @@ class ModPlacer:
         """{path hash: (game WAD, path hash)} of the *files* byte-identical to
         a file of *wads* at another path: one this build took, or *mine* (the
         files this package replaces), is no copy to point at. A borrowable one
-        is, once reserved (_reserve). A big file in sub-chunks (type 4) is read
-        when they are all zstd frames (one stored as is needs the WAD's
-        sub-chunk table: not read)."""
+        is, once reserved (_reserve)."""
         by_size: Dict[int, List[ModFile]] = {}
         for f in files:
             by_size.setdefault(len(f.data), []).append(f)
@@ -1382,7 +1386,10 @@ class ModPlacer:
                     chunk = fh.read(e["csz"])
                     if e["type"] == 3 and holds_patch(chunk):
                         continue
-                    head = chunk[:64] if e["type"] == 0 else _starts_with(chunk, 64)
+                    try:
+                        head = read_wad_entry_prefix(wad, e, chunk, 64, str(self.b.final_dir))
+                    except (zstandard.ZstdError, ValueError):
+                        continue
                     for f in cands:
                         if _same_empty_bank(f.data, head):
                             found[f.ph] = (wad, ph)
@@ -1390,8 +1397,8 @@ class ModPlacer:
                     if not cands:
                         continue
                     try:
-                        data = chunk if e["type"] == 0 else decompress(chunk)
-                    except zstandard.ZstdError:  # a sub-chunk stored as is
+                        data = read_wad_entry(wad, e, chunk, str(self.b.final_dir))
+                    except (zstandard.ZstdError, ValueError):
                         continue
                     for f in cands:
                         if f.data == data:

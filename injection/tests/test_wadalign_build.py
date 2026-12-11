@@ -284,7 +284,81 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(content_digest(own), content_digest(bytes(own)))
 
 
-class WadCacheFormatTests(unittest.TestCase):
+class SubchunkReaderTests(unittest.TestCase):
+    def test_subchunk_output_exceeds_declared_size(self):
+        chunk = make_frame(b"x" * 65)
+        table = struct.pack("<IIQ", len(chunk), 64, xx3(chunk))
+        with self.assertRaisesRegex(ValueError, "decompressed data exceeds limit"):
+            wad.decompress_subchunks(chunk, 0, 1, table)
+
+    @patch.object(wad, "_MAX_SUBCHUNK_TOC_BYTES", 64)
+    def test_compressed_embedded_table_exceeds_size_limit(self):
+        chunk = make_frame(bytes(65))
+        toc = {path_hash("test.wad.SubChunkTOC"): {"off": 0, "csz": len(chunk), "type": 3}}
+        with self.assertRaisesRegex(ValueError, "decompressed data exceeds limit"):
+            wad.find_subchunk_toc_in_wad("test.wad.client", chunk, toc)
+
+    def test_sibling_and_embedded_tables_preserve_subchunk_boundaries(self):
+        from injection.wadalign.wad import (
+            cached_toc, decompress_subchunks, find_subchunk_toc_in_wad, load_subchunk_toc,
+            read_wad_entry, read_wad_entry_prefix, subchunk_meta,
+        )
+
+        first, second, third = bytes(range(32)), b"second" * 100, b"third"
+        compressed = make_frame(second)
+        chunk = first + compressed + third
+        table = bytes(16) + b"".join(struct.pack("<IIQ", len(part), size, xx3(part))
+                                     for part, size in ((first, 32), (compressed, len(second)), (third, 5)))
+        with tempfile.TemporaryDirectory() as root:
+            wad = Path(root) / "nested" / "Test.wad.client"
+            wad.parent.mkdir()
+            head = bytearray(272)
+            head[:4] = b"RW\x03\x04"
+            struct.pack_into("<I", head, 268, 2)
+            offset = 272 + 64
+            decoded = first + second + third
+            rows = struct.pack("<QIIIBBHQ", 1, offset, len(chunk), len(decoded), 0x34, 0, 1, xx3(chunk))
+            embedded = make_frame(table)
+            name = "data/final/nested/Test.wad.SubChunkTOC"
+            rows += struct.pack("<QIIIBBHQ", path_hash(name), offset + len(chunk), len(embedded),
+                                len(table), 3, 0, 0, xx3(embedded))
+            raw = head + rows + chunk + embedded
+            wad.write_bytes(raw)
+            toc = cached_toc(wad)
+            entry = toc[1]
+            self.assertEqual(find_subchunk_toc_in_wad("data/final/nested/Test.wad.client", raw, toc), table)
+            self.assertEqual(load_subchunk_toc(wad, root), table)
+            self.assertIsNone(load_subchunk_toc(wad))
+            self.assertEqual(read_wad_entry(wad, entry, chunk, root), decoded)
+            self.assertEqual(build_module.read_entry(raw, entry, table, head, rows), decoded)
+            sibling = wad.with_suffix(".SubChunkTOC")
+            sibling.write_bytes(table)
+            self.assertEqual(load_subchunk_toc(wad), table)
+            self.assertEqual(read_wad_entry(wad, entry, chunk), decoded)
+            corrupt = chunk[:-1] + bytes([chunk[-1] ^ 1])
+            self.assertEqual(read_wad_entry_prefix(wad, entry, corrupt), decoded[:64])
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                read_wad_entry(wad, entry, corrupt)
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                read_wad_entry_prefix(wad, entry, corrupt, len(decoded))
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                decompress_subchunks(corrupt, 1, 3, table)
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                decompress_subchunks(chunk[:-1], 1, 3, table)
+            rows = bytearray(rows)
+            rows[21] = 2
+            self.assertEqual(subchunk_meta(head, rows, 0), (0x20001, 3))
+            head[3] = 3
+            self.assertEqual(subchunk_meta(head, rows, 0), (1, 3))
+
+    def test_multiframe_fallback_and_invalid_prefix(self):
+        from injection.wadalign.wad import decompress_prefix, decompress_subchunks, decompress_subchunks_prefix
+
+        chunk = make_frame(b"abc") + make_frame(b"de")
+        self.assertEqual(decompress_subchunks(chunk, 0, 2, None), b"abcde")
+        self.assertEqual(decompress_subchunks_prefix(chunk, 0, 2, b"", 4), b"abcd")
+        self.assertEqual(decompress_prefix(b"invalid"), b"")
+
     def test_cached_compressor_and_toc_match_original_formats(self):
         from injection.wadalign.wad import _parse_toc
 

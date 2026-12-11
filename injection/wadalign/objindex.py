@@ -24,7 +24,7 @@ from utils.core.logging import get_logger
 
 from .bintree import BinObject, decode_object
 from .propbin import PropBin
-from .wad import cached_toc, decompress, decompress_prefix, holds_patch, read_head_and_toc
+from .wad import cached_toc, decompress, decompress_prefix, holds_patch, read_head_and_toc, read_wad_entry
 
 log = get_logger()
 
@@ -276,7 +276,7 @@ def find_files(wads: List[str], hashes: set) -> Dict[int, str]:
     return found
 
 
-def read_file(wad: str, ph: int) -> Optional[bytes]:
+def read_file(wad: str, ph: int, final_dir: Optional[str] = None) -> Optional[bytes]:
     """A game file's bytes (decompressed), or None when it holds a patch."""
     e = cached_toc(wad).get(ph)
     if e is None:
@@ -311,7 +311,7 @@ class GameReader:
                     f.seek(e["off"])
                     raw = f.read(e["csz"])
                 if not holds_patch(raw):
-                    pb = PropBin.parse(decompress(raw))
+                    pb = PropBin.parse(read_wad_entry(wad, e, raw, str(self.index.final_dir)))
             self._bins[key] = pb
         return self._bins[key]
 

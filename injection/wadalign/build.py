@@ -52,12 +52,14 @@ from .wad import (
     SKIP_MAGIC,
     cached_toc,
     decompress,
+    decompress_subchunks,
     det_filler,
     holds_patch,
     make_frame,
     path_hash,
     prefix_budget,
     read_head_and_toc,
+    subchunk_meta,
     wad_toc_data,
     xx3,
 )
@@ -801,10 +803,14 @@ def read_package(path: Path) -> _Package:
     return _Package(champion, mod_files)
 
 
-def read_entry(raw: bytes, e: dict) -> bytes:
+def read_entry(raw: bytes, e: dict, subchunk_toc: Optional[bytes] = None,
+               head: Optional[bytes] = None, raw_toc: Optional[bytes] = None) -> bytes:
     """The bytes of TOC entry *e* of the WAD *raw* (decompressed when zstd)."""
     chunk = raw[e["off"]:e["off"] + e["csz"]]
-    return decompress(chunk) if e["type"] in (3, 4) else chunk  # 4: several zstd frames
+    if e["type"] == 4 and subchunk_toc is not None and head is not None and raw_toc is not None:
+        first, count = subchunk_meta(head, raw_toc, e["idx"])
+        return decompress_subchunks(chunk, first, count, subchunk_toc)
+    return decompress(chunk) if e["type"] in (3, 4) else chunk
 
 
 # One object index per game folder and index folder, for the session

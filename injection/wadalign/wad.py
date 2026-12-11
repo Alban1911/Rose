@@ -25,6 +25,9 @@ from .xxh3_align import _tail_plan
 HEADER_SIZE = 272
 _TOC_ENTRY = struct.Struct("<QIIIBBHQ")
 ENTRY_SIZE = _TOC_ENTRY.size
+_MAX_SUBCHUNK_TOC_BYTES = 64 * 1024 * 1024
+_MAX_SUBCHUNK_BYTES = 256 * 1024 * 1024
+_SUBCHUNK = struct.Struct("<IIQ")
 _ZSTD_TLS = threading.local()
 SKIP_MAGIC = 0x184D2A50
 
@@ -65,6 +68,13 @@ def decompress(buf: bytes) -> bytes:
     with _decompressor().stream_reader(io.BytesIO(buf), read_across_frames=True) as reader:
         return reader.read()
 
+
+def _decompress_bounded(buf: bytes, limit: int) -> bytes:
+    with _decompressor().stream_reader(io.BytesIO(buf), read_across_frames=True) as reader:
+        out = reader.read(limit + 1)
+    if len(out) > limit:
+        raise ValueError("decompressed data exceeds limit")
+    return out
 
 
 def decompress_prefix(buf: bytes, n: int = 4) -> bytes:
@@ -265,3 +275,171 @@ def cached_toc(path: str) -> Toc:
         _toc_cache[key] = (stamp, toc)
     return toc
 
+
+def subchunk_meta(head: bytes, raw_toc: bytes, idx: int) -> Tuple[int, int]:
+    offset = idx * ENTRY_SIZE + 20
+    kind, high, low = struct.unpack_from("<BBH", raw_toc, offset)
+    first = low | (high << 16) if (head[2], head[3]) >= (3, 4) else low
+    return first, kind >> 4
+
+
+def _subchunks(chunk, table, first, count):
+    pos = 0
+    for i in range(first, first + count):
+        stored, decoded, checksum = _SUBCHUNK.unpack_from(table, i * _SUBCHUNK.size)
+        sub = chunk[pos:pos + stored]
+        if len(sub) != stored or xx3(sub) != checksum:
+            raise ValueError("subchunk data does not match SubChunkTOC")
+        pos += stored
+        yield sub, stored == decoded, decoded
+
+
+def _has_subchunks(table, first, count):
+    return table is not None and first >= 0 and count > 0 and (first + count) * _SUBCHUNK.size <= len(table)
+
+
+def decompress_subchunks(chunk: bytes, first_index: int, count: int, subchunk_toc: Optional[bytes]) -> bytes:
+    if not _has_subchunks(subchunk_toc, first_index, count):
+        return decompress(chunk)
+    parts = []
+    for sub, raw, decoded in _subchunks(chunk, subchunk_toc, first_index, count):
+        if decoded > _MAX_SUBCHUNK_BYTES:
+            raise ValueError("subchunk exceeds size limit")
+        piece = sub if raw else _decompress_bounded(sub, decoded)
+        if len(piece) != decoded:
+            raise ValueError("subchunk decoded size mismatch")
+        parts.append(piece)
+    return b"".join(parts)
+
+
+def decompress_subchunks_prefix(chunk: bytes, first_index: int, count: int,
+                               subchunk_toc: Optional[bytes], n: int = 64) -> bytes:
+    if n == 0:
+        return b""
+    if not _has_subchunks(subchunk_toc, first_index, count):
+        return decompress_prefix(chunk, n)
+    parts = []
+    remaining = n
+    for sub, raw, decoded in _subchunks(chunk, subchunk_toc, first_index, count):
+        piece = sub[:remaining] if raw else decompress_prefix(sub, remaining)
+        if decoded and not piece:
+            raise ValueError("empty decoded subchunk")
+        parts.append(piece)
+        remaining -= len(piece)
+        if remaining == 0:
+            break
+    return b"".join(parts)
+
+
+def _without_client(name: str) -> str:
+    return name[:-7] if name.lower().endswith(".client") else name
+
+
+def find_subchunk_toc_in_wad(wad_name: str, raw: bytes, toc: Toc) -> Optional[bytes]:
+    for stem in dict.fromkeys((_without_client(wad_name), wad_name)):
+        entry = toc.get(path_hash(f"{stem}.SubChunkTOC"))
+        if entry is not None and entry["type"] in (0, 3):
+            if entry["type"] == 0 and entry["csz"] > _MAX_SUBCHUNK_TOC_BYTES:
+                raise ValueError("SubChunkTOC exceeds size limit")
+            chunk = raw[entry["off"]:entry["off"] + entry["csz"]]
+            return _decompress_bounded(chunk, _MAX_SUBCHUNK_TOC_BYTES) if entry["type"] == 3 else chunk
+    return None
+
+
+_sibling_tables = OrderedDict()
+_embedded_tables = OrderedDict()
+_tables_lock = threading.Lock()
+_MISSING = object()
+
+
+def _cached_table(cache, key):
+    with _tables_lock:
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        return _MISSING
+
+
+def _store_table(cache, key, value):
+    with _tables_lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        if len(cache) > 64:
+            cache.popitem(last=False)
+    return value
+
+
+def load_subchunk_toc(wad_path: str, final_dir: Optional[str] = None) -> Optional[bytes]:
+    abs_wad = os.path.abspath(wad_path)
+    base_path = _without_client(abs_wad)
+    for suffix in (".SubChunkTOC", ".subchunktoc"):
+        sibling = base_path + suffix
+        if os.path.isfile(sibling):
+            with open(sibling, "rb") as f:
+                st = os.fstat(f.fileno())
+                key = (os.path.normcase(sibling), st.st_mtime_ns, st.st_size)
+                hit = _cached_table(_sibling_tables, key)
+                if hit is not _MISSING:
+                    return hit
+                return _store_table(_sibling_tables, key, f.read())
+
+    head, raw_toc = read_head_and_toc(abs_wad)
+    h = hashlib.sha1(head)
+    h.update(raw_toc)
+    norm_final = os.path.normcase(os.path.abspath(final_dir)) if final_dir else ""
+    key = (os.path.normcase(abs_wad), norm_final, h.digest())
+    hit = _cached_table(_embedded_tables, key)
+    if hit is not _MISSING:
+        return hit
+    toc = cached_toc(abs_wad)
+    names = [_without_client(os.path.basename(abs_wad)) + ".SubChunkTOC"]
+    if final_dir:
+        try:
+            rel = os.path.relpath(abs_wad, final_dir).replace(os.sep, "/")
+        except ValueError:
+            pass  # Paths on separate Windows drives have no relative path.
+        else:
+            name = _without_client(rel) + ".SubChunkTOC"
+            names.extend((name, "data/final/" + name))
+    result = None
+    for name in names:
+        entry = toc.get(path_hash(name))
+        if entry is not None and entry["type"] in (0, 3):
+            if entry["type"] == 0 and entry["csz"] > _MAX_SUBCHUNK_TOC_BYTES:
+                raise ValueError("SubChunkTOC exceeds size limit")
+            with open(abs_wad, "rb") as f:
+                f.seek(entry["off"])
+                result = f.read(entry["csz"])
+            if entry["type"] == 3:
+                result = _decompress_bounded(result, _MAX_SUBCHUNK_TOC_BYTES)
+            break
+    return _store_table(_embedded_tables, key, result)
+
+
+def _entry_subchunks(wad_path, entry, final_dir):
+    table = load_subchunk_toc(wad_path, final_dir)
+    if table is None:
+        return 0, 0, None
+    first, count = subchunk_meta(*read_head_and_toc(wad_path), entry["idx"])
+    return first, count, table
+
+
+def read_wad_entry(wad_path: str, e: dict, chunk: bytes, final_dir: Optional[str] = None) -> bytes:
+    if e["type"] == 0:
+        return chunk
+    if e["type"] == 3:
+        return decompress(chunk)
+    if e["type"] == 4:
+        return decompress_subchunks(chunk, *_entry_subchunks(wad_path, e, final_dir))
+    raise ValueError(f"unsupported WAD entry type {e['type']}")
+
+
+def read_wad_entry_prefix(wad_path: str, e: dict, chunk: bytes, n: int = 64,
+                          final_dir: Optional[str] = None) -> bytes:
+    if e["type"] == 0:
+        return chunk[:n]
+    if e["type"] == 3:
+        return decompress_prefix(chunk, n)
+    if e["type"] == 4:
+        return decompress_subchunks_prefix(chunk, *_entry_subchunks(wad_path, e, final_dir), n)
+    raise ValueError(f"unsupported WAD entry type {e['type']}")

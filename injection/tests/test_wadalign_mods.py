@@ -16,7 +16,7 @@ from injection.wadalign.mods import (
     wanted_hashes,
 )
 from injection.wadalign.propbin import PropBin
-from injection.wadalign.wad import decompress, holds_patch, make_frame, path_hash
+from injection.wadalign.wad import decompress, holds_patch, make_frame, path_hash, xx3
 
 DUMMY_CLASS = 0x45CD899F  # the class of the objects a BIN is padded with
 FONT_SMALL = "ASSETS/UX/Fonts/Small.ttf"
@@ -313,6 +313,36 @@ class LayerTests(ModCase):
 
 
 MAP11_BIN = "data/maps/shipping/map11/map11.bin"
+
+
+class SubchunkArchiveTests(ModCase):
+    def test_archive_decoding_and_copy_lookup_use_each_entry_subchunk_range(self):
+        wad = self.final / "Mixed.wad.client"
+        prefix, rest = b"short prefix", b"compressed content" * 50
+        frame = make_frame(rest)
+        stored = prefix + frame
+        decoded = prefix + rest
+        # Two entries share the same stored bytes. Only the first decodes the frame.
+        table = b"".join(struct.pack("<IIQ", len(chunk), size, xx3(chunk))
+                         for chunk, size in ((prefix, len(prefix)), (frame, len(rest)), (stored, len(stored))))
+        table_hash = path_hash("Mixed.wad.SubChunkTOC")
+        header = bytearray(272)
+        header[:4] = b"RW\x03\x04"
+        struct.pack_into("<I", header, 268, 3)
+        off = len(header) + 3 * 32
+        rows = struct.pack("<QIIIBBHQ", 1, off, len(stored), len(decoded), 0x24, 0, 0, xx3(stored))
+        rows += struct.pack("<QIIIBBHQ", 2, off, len(stored), len(stored), 0x14, 0, 2, xx3(stored))
+        rows += struct.pack("<QIIIBBHQ", table_hash, off + len(stored), len(table), len(table), 0, 0, 0, xx3(table))
+        wad.write_bytes(header + rows + stored + table)
+        package = self.root / "mixed.fantome"
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.write(wad, "WAD/" + wad.name)
+        files = {f.ph: f.data for f in mods_module.read_mod_files(package)}
+        self.assertEqual(files, {1: decoded, 2: stored, table_hash: table})
+        placer = mods_module.ModPlacer(PatchBuilder(self.final, 11), set(), set(), "mixed")
+        candidates = [mods_module.ModFile(wad.name, 3, decoded),
+                      mods_module.ModFile(wad.name, 4, decoded[:-1] + b"!")]
+        self.assertEqual(placer._game_copies(candidates, [str(wad)]), {3: (str(wad), 1)})
 
 
 class FolderTests(ModCase):
