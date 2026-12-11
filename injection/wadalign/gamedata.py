@@ -621,6 +621,8 @@ class PtchData:
 
 
 def parse_ptch(data: bytes) -> PtchData:
+    if len(data) > _MAX_OVERRIDE_BYTES:
+        raise ValueError("override file exceeds size limit")
     if len(data) < 16 or data[:4] != b"PTCH":
         raise ValueError("not a PTCH file")
     pos = 4
@@ -662,6 +664,11 @@ def parse_ptch(data: bytes) -> PtchData:
         size = u32()
         if size < 6 or pos + size > len(data):
             raise ValueError("invalid PTCH object size")
+        # A field needs its four-byte name and one-byte kind even when its
+        # payload is empty. Do not interpret otherwise opaque replacements.
+        nfields = struct.unpack_from("<H", data, pos + 4)[0]
+        if nfields > (size - 6) // 5:
+            raise ValueError("PTCH object cannot fit its declared field headers")
         objects.append((class_hash, data[pos:pos + size]))
         pos += size
 
@@ -683,9 +690,11 @@ def parse_ptch(data: bytes) -> PtchData:
             width = end - cur - 2
         if width not in (4, 8):
             raise ValueError(f"invalid PTCH hash width {width}")
-        val, after = _read_value(data, cur, kind, width)
-        if after != end:
-            raise ValueError(f"PTCH record size mismatch ({after} != {end})")
+        # A short value must not read succeeding records before we detect it.
+        payload = memoryview(data)[cur:end]
+        val, used = _read_value(payload, 0, kind, width)
+        if used != len(payload):
+            raise ValueError(f"PTCH record size mismatch ({used} != {len(payload)})")
         patches.append(PtchRecord(obj_hash, path, val))
         pos = end
     return PtchData(deleted, objects, patches)
@@ -719,30 +728,18 @@ def make_override_reader(path: Path) -> Callable[[str, str], Optional[bytes]]:
 
         return read_package
 
-    entries = None
-
     def read_zip(layer: str, rel_path: str) -> Optional[bytes]:
-        nonlocal entries
         wanted = f"meta/game_data/{layer.lower()}/{_validate_override_path(rel_path).lower()}"
         with zipfile.ZipFile(path) as archive:
-            if entries is None:
-                index = {}
-                for name in archive.namelist():
-                    norm = name.replace("\\", "/")
-                    low = norm.lower()
-                    if not low.startswith("meta/game_data/"):
-                        continue
-                    if low in index and index[low] != name:
-                        index[low] = None
-                    else:
-                        index[low] = name
-                entries = index
-            if wanted not in entries:
+            # Use entries from this archive snapshot, not getinfo(name):
+            # name lookup silently selects the last of two identical names.
+            matches = (entry for entry in archive.infolist()
+                       if entry.filename.replace("\\", "/").lower() == wanted)
+            info = next(matches, None)
+            if info is None:
                 return None
-            name = entries[wanted]
-            if name is None:
+            if next(matches, None) is not None:
                 raise ValueError(f"ambiguous duplicate override entry {rel_path!r}")
-            info = archive.getinfo(name)
             if info.file_size > _MAX_OVERRIDE_BYTES:
                 raise ValueError("override file exceeds size limit")
             with archive.open(info) as fh:
