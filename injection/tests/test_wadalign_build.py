@@ -186,6 +186,19 @@ class SkinRulesKeyTests(BuildCase):
         self.assertNotEqual(before[0], after[0])
         self.assertEqual(before[1], after[1])
 
+    def test_only_packages_with_interface_files_change_key_with_the_interface_rules(self):
+        from injection.tests.test_wadalign_mods import mod_package
+        from injection.wadalign import plans
+
+        skin = package(self.root / "custom.fantome", "Annie", {SKIN0: skin_bin()})
+        font = mod_package(self.root / "font.fantome", {"Bootstrap.windows.wad.client": {"ux/fonts": noise(300, 2)}})
+        hud = mod_package(self.root / "hud.fantome", {"UI.wad.client": {"ux/hud/globals": noise(300, 3)}})
+        before = [plans.package_key(p, 11) for p in (skin, font, hud)]
+        with patch.object(plans, "UI_RULES", plans.UI_RULES + 1):
+            after = [plans.package_key(p, 11) for p in (skin, font, hud)]
+        self.assertEqual(before[:2], after[:2])
+        self.assertNotEqual(before[2], after[2])
+
 
 class CarrierSkinTests(BuildCase):
     """A custom skin put on a skin the player does not own: the custom skin

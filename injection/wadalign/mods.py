@@ -12,7 +12,8 @@ changing any archive's table of contents:
 2. a BIN that does not fit stays reachable at its own path: some of its
    objects go into borrowed slots, and its own slot keeps the others and links
    to those (ModPlacer.place_hosted: a map's BIN keeps its map skins and game
-   modes, which the game reads before following links);
+   modes, which the game reads before following links). Not the interface's
+   (UI.wad.client): one of its BINs fits its slot or is left out;
 3. any other file that does not fit (a font, a texture) goes once into a slot
    that holds it: one of the same files' own slots when several carry the same
    bytes, else a borrowed slot. The BINs that name it, the mod's own and the
@@ -159,6 +160,15 @@ _KEEP_IN_PLACE = {fnv1a("MapSkin"), fnv1a("GameModeMapData")}
 MAP_BINS = {path_hash(f"data/maps/shipping/map{n}/map{n}.bin") for n in range(100)}
 
 
+def links_borrowed_files(wad: str) -> bool:
+    """Whether a BIN of *wad* may link parts of itself put in borrowed slots:
+    any but the interface's (UI.wad.client, UI.fr_FR.wad.client). A cursor's or
+    health bars' BIN linking its parts there crashed the game as its loading
+    screen opened; a champion's, a map's or the fonts' (Bootstrap) BIN linking
+    them loads."""
+    return not os.path.basename(wad).lower().startswith("ui.")
+
+
 @dataclass
 class ModFile:
     wad: str  # the WAD's name in the package (Bootstrap.windows.wad.client)
@@ -302,6 +312,12 @@ def package_wads(path: Path) -> frozenset:
         return _package_wads(str(path), st.st_size, st.st_mtime_ns)
     except (OSError, ValueError, zipfile.BadZipFile):
         return frozenset()
+
+
+def has_interface_wads(path: Path) -> bool:
+    """Whether a package has files for the interface's WADs, whose BINs
+    links_borrowed_files refuses."""
+    return any(name.startswith("ui.") for name in package_wads(path))
 
 
 def package_maps(path: Path) -> List[int]:
@@ -1197,7 +1213,9 @@ class ModPlacer:
             return False
         if self.place_hosted(wad, ph, slot, data):
             return True
-        log.warning(f"[WADALIGN] {self.label}: left out BIN {ph:#018x} ({len(data):,} B): no slot holds it")
+        why = ("no slot holds it" if links_borrowed_files(wad)
+               else "it does not fit its slot, and the game cannot load an interface BIN in parts")
+        log.warning(f"[WADALIGN] {self.label}: left out BIN {ph:#018x} ({len(data):,} B): {why}")
         return False
 
     def place_hosted(self, wad: str, ph: int, slot: dict, data: bytes) -> bool:
@@ -1210,12 +1228,15 @@ class ModPlacer:
            particle definitions are most of its size;
         3. its biggest objects hosted, until the rest fits;
         4. every object hosted, its slot only linking them (not for a map's BIN).
-        """
+
+        Never the interface's (links_borrowed_files)."""
         try:
             self._write(wad, slot, data, f"mod|bin|{ph}")
             return True
         except ValueError:
             pass
+        if not links_borrowed_files(wad):
+            return False
         pb = PropBin.parse(data)
         objects = list(zip(pb.classes, pb.objects))
         movable = [i for i, (c, _o) in enumerate(objects) if c not in _KEEP_IN_PLACE]
