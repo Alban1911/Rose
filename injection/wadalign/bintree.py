@@ -369,16 +369,14 @@ def rewrite_paths(blob: bytes, strings: dict, files: dict, targets: Optional[Lis
 
     *targets* (sorted offsets in *blob* of the values to replace) lets a list,
     map or struct holding none of them be copied as it is, unread."""
-    global _TARGETS
     out = bytearray()
-    _TARGETS = targets
     try:
         path_hash, count = struct.unpack_from("<IH", blob, 0)
         out += blob[:6]
         pos = 6
         for _ in range(count):
             out += blob[pos:pos + 5]
-            pos = _rw(blob, pos + 5, blob[pos + 4], out, strings, files)
+            pos = _rw(blob, pos + 5, blob[pos + 4], out, strings, files, targets)
         if pos != len(blob):
             return None
     except (_Mismatch, struct.error, IndexError):
@@ -386,18 +384,16 @@ def rewrite_paths(blob: bytes, strings: dict, files: dict, targets: Optional[Lis
     return bytes(out)
 
 
-_TARGETS: Optional[List[int]] = None
-
-
-def _untouched(start: int, end: int) -> bool:
+def _untouched(start: int, end: int, targets: Optional[List[int]]) -> bool:
     """Whether no target lies in [start, end) (always False without targets)."""
-    if _TARGETS is None:
+    if targets is None:
         return False
-    i = bisect.bisect_left(_TARGETS, start)
-    return i == len(_TARGETS) or _TARGETS[i] >= end
+    i = bisect.bisect_left(targets, start)
+    return i == len(targets) or targets[i] >= end
 
 
-def _rw(buf: bytes, off: int, kind: int, out: bytearray, strings: dict, files: dict) -> int:
+def _rw(buf: bytes, off: int, kind: int, out: bytearray, strings: dict, files: dict,
+        targets: Optional[List[int]]) -> int:
     size = FIXED_SIZES.get(kind)
     if size is not None:
         if kind == FILE:
@@ -426,14 +422,14 @@ def _rw(buf: bytes, off: int, kind: int, out: bytearray, strings: dict, files: d
     if kind in CONTAINERS:
         item, size, count = struct.unpack_from("<BII", buf, off)
         end = off + 5 + size
-        if _untouched(off, end):
+        if _untouched(off, end, targets):
             out += buf[off:end]
             return end
         start = len(out)
         out += buf[off:off + 9]
         pos = off + 9
         for _ in range(count):
-            pos = _rw(buf, pos, item, out, strings, files)
+            pos = _rw(buf, pos, item, out, strings, files, targets)
         if pos != end:
             raise _Mismatch()
         struct.pack_into("<I", out, start + 1, len(out) - start - 5)
@@ -445,7 +441,7 @@ def _rw(buf: bytes, off: int, kind: int, out: bytearray, strings: dict, files: d
             return off + 4
         size, count = struct.unpack_from("<IH", buf, off + 4)
         end = off + 8 + size
-        if _untouched(off, end):
+        if _untouched(off, end, targets):
             out += buf[off:end]
             return end
         start = len(out)
@@ -453,7 +449,7 @@ def _rw(buf: bytes, off: int, kind: int, out: bytearray, strings: dict, files: d
         pos = off + 10
         for _ in range(count):
             out += buf[pos:pos + 5]
-            pos = _rw(buf, pos + 5, buf[pos + 4], out, strings, files)
+            pos = _rw(buf, pos + 5, buf[pos + 4], out, strings, files, targets)
         if pos != end:
             raise _Mismatch()
         struct.pack_into("<I", out, start + 4, len(out) - start - 8)
@@ -463,20 +459,20 @@ def _rw(buf: bytes, off: int, kind: int, out: bytearray, strings: dict, files: d
         out += buf[off:off + 2]
         pos = off + 2
         for _ in range(count):
-            pos = _rw(buf, pos, item, out, strings, files)
+            pos = _rw(buf, pos, item, out, strings, files, targets)
         return pos
     if kind == MAP:
         key_kind, value_kind, size, count = struct.unpack_from("<BBII", buf, off)
         end = off + 6 + size
-        if _untouched(off, end):
+        if _untouched(off, end, targets):
             out += buf[off:end]
             return end
         start = len(out)
         out += buf[off:off + 10]
         pos = off + 10
         for _ in range(count):
-            pos = _rw(buf, pos, key_kind, out, strings, files)
-            pos = _rw(buf, pos, value_kind, out, strings, files)
+            pos = _rw(buf, pos, key_kind, out, strings, files, targets)
+            pos = _rw(buf, pos, value_kind, out, strings, files, targets)
         if pos != end:
             raise _Mismatch()
         struct.pack_into("<I", out, start + 2, len(out) - start - 6)
