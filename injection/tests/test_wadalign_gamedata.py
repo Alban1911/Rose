@@ -12,9 +12,9 @@ import xxhash
 
 from injection.wadalign.bintree import (
     EMBED, F32, FILE, HASH, LINK, LIST, MAP, POINTER, STRING, U32, VEC3,
-    BinObject, Field, Struct, Value, decode_object, encode_object, fnv1a, scalar,
+    BinObject, Field, Struct, Value, decode_object, encode_object, encode_value, fnv1a, scalar,
 )
-from injection.wadalign.gamedata import apply_edits, parse_path, read_declarations
+from injection.wadalign.gamedata import apply_edits, make_override_reader, parse_path, parse_ptch, read_declarations
 from injection.wadalign.objindex import GameIndex, WadIndex
 from injection.wadalign.propbin import PropBin
 
@@ -215,6 +215,129 @@ class ObjectTests(unittest.TestCase):
         _rewrite_own_path(hashed, source, fnv1a(source), "0x12345678", 0x12345678)
         self.assertEqual(value(hashed, "self").data, (0x12345678).to_bytes(4, "little"))
         self.assertEqual(value(hashed, "path").data, source.upper().encode())
+
+
+def ptch(deleted=(), entries=(), records=()):
+    data = bytearray(b"PTCH" + struct.pack("<II", 1, len(deleted)))
+    for name in deleted:
+        data.extend(struct.pack("<I", fnv1a(name)))
+    data.extend(PropBin(3, [], [obj.class_hash for obj in entries],
+                        [encode_object(obj) for obj in entries]).to_bytes())
+    data.extend(struct.pack("<I", len(records)))
+    for name, path, val in records:
+        path_bytes = path.encode()
+        payload = struct.pack("<BH", val.kind, len(path_bytes)) + path_bytes + encode_value(val)
+        data.extend(struct.pack("<II", fnv1a(name), len(payload)) + payload)
+    return bytes(data)
+
+
+class OverrideTests(unittest.TestCase):
+    def test_deleted_objects_take_precedence_and_other_objects_are_added_or_replaced(self):
+        original, _ = objects(game_bin())
+        replacement = BinObject(fnv1a(SHOP), fnv1a("Replacement"), [])
+        new = winter_shop()
+        entries = [original[fnv1a(SKIN)], replacement, new]
+        blob = ptch(deleted=[SKIN], entries=entries)
+        parsed = parse_ptch(blob)
+        self.assertEqual(parsed.deleted, [fnv1a(SKIN)])
+        self.assertEqual(parsed.objects, [(obj.class_hash, encode_object(obj)) for obj in entries])
+        out, report = apply_edits(game_bin(), [("base", {"overrides": ["patch.ptch"]})],
+                                  lambda h: None, lambda layer, path: blob)
+        self.assertEqual(report.skipped, [])
+        self.assertEqual(report.objects, 3)
+        self.assertEqual(objects(out)[0], {replacement.path_hash: replacement, new.path_hash: new})
+
+    def test_records_update_fields_and_containers_and_skip_only_unresolved_paths(self):
+        wide_hash = Value(HASH, bytes.fromhex("1122334455667788"))
+        records = [
+            ("Maps/Unknown", "scale", scalar(F32, 99)),
+            (SKIN, "settings.count", scalar(U32, 42)),
+            (SKIN, "nonexistent.child", scalar(U32, 0)),
+            (SKIN, "resolvers[1]", scalar(STRING, "updated")),
+            (SKIN, "resolvers[2]", scalar(STRING, "out of range")),
+            (SHOP, "items{2}.n", scalar(U32, 22)),
+            (SKIN, "newHash", wide_hash),
+        ]
+        blob = ptch(records=records)
+        self.assertEqual([(r.object_hash, r.path, r.value) for r in parse_ptch(blob).patches],
+                         [(fnv1a(name), path, val) for name, path, val in records])
+        out, report = apply_edits(game_bin(), [("test", {"overrides": ["patch.ptch"]})],
+                                  lambda h: None, lambda layer, path: blob)
+        self.assertEqual(report.records, 4)
+        self.assertEqual(len(report.skipped), 3)
+        for diagnostic, reason in zip(report.skipped, ("MissingObject", "MissingProperty", "IndexOutOfRange")):
+            self.assertIn("OverrideRecordSkipped: " + reason, diagnostic)
+        objs, _ = objects(out)
+        skin = objs[fnv1a(SKIN)]
+        self.assertEqual(value(skin, "settings").data.get(fnv1a("count")).value.as_int(), 42)
+        self.assertEqual([v.data for v in value(skin, "resolvers").data[1]], [b"a", b"updated"])
+        self.assertEqual(value(skin, "newHash"), wide_hash)
+        self.assertEqual([v for _, v in value(objs[fnv1a(SHOP)], "items").data[2]], [item(1), item(22)])
+
+    def test_unreadable_files_and_invalid_headers_or_paths(self):
+        valid = ptch()
+        cases = [
+            ("missing.ptch", None, "OverrideUnreadable"),
+            ("magic.ptch", b"JUNK" + valid[4:], "OverrideInvalid"),
+            ("version.ptch", valid[:4] + struct.pack("<I", 2) + valid[8:], "OverrideInvalid"),
+            ("deps.ptch", valid[:20] + struct.pack("<I", 1) + valid[24:], "OverrideInvalid"),
+            ("../escape.ptch", valid, "OverrideInvalid"),
+            ("foo.rito", valid, "OverrideInvalid"),
+        ]
+        for path, blob, reason in cases:
+            with self.subTest(path=path):
+                reads = []
+                def read(layer, rel):
+                    reads.append(rel)
+                    return blob
+                out, report = apply_edits(game_bin(), [("module", {"overrides": [path]})], lambda h: None, read)
+                self.assertEqual(reads, [] if path in ("../escape.ptch", "foo.rito") else [path])
+                self.assertEqual(out, game_bin())
+                self.assertEqual(len(report.skipped), 1)
+                self.assertIn(reason, report.skipped[0])
+
+    @patch("injection.wadalign.gamedata._MAX_OVERRIDE_BYTES", 64)
+    def test_oversized_fantome_override_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "oversized.fantome"
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("META/game_data/base/patch.ptch", b"x" * 65)
+            read = make_override_reader(path)
+            with self.assertRaisesRegex(ValueError, "override file exceeds size limit"):
+                read("base", "patch.ptch")
+            data = game_bin()
+            out, report = apply_edits(data, [("module", {"overrides": ["patch.ptch"]}, "base")],
+                                      lambda h: None, read)
+            self.assertEqual(out, data)
+            self.assertEqual(len(report.skipped), 1)
+            self.assertIn("OverrideUnreadable", report.skipped[0])
+
+    def test_case_variant_override_entries_are_ambiguous(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "ambiguous.fantome"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("META/game_data/base/Patch.ptch", b"a")
+                archive.writestr("META/game_data/base/patch.ptch", b"b")
+            with self.assertRaisesRegex(ValueError, "ambiguous duplicate override entry"):
+                make_override_reader(path)("base", "patch.ptch")
+
+    def test_fantome_override_is_applied_before_clones_and_entry_edits(self):
+        copy = "Maps/WinterCopy"
+        body = {SKIN: {"scale": 3}, "objects": {copy: {"clone": SKIN}}, "overrides": ["patch.ptch"]}
+        declarations = {"version": 1, "modules": [{"target": "data/test.bin", "edits": [body]}]}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "override.fantome"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("META/info.json", json.dumps({"Layers": {"base": {"GameData": declarations}}}))
+                archive.writestr("META/game_data/base/patch.ptch", ptch(records=[(SKIN, "scale", scalar(F32, 2))]))
+            module, = read_declarations(path)
+            out, report = apply_edits(game_bin(), [(module.label, module.edits[0], module.layer)],
+                                      lambda h: None, make_override_reader(path))
+        self.assertEqual(report.skipped, [])
+        self.assertEqual((report.records, report.objects, report.properties), (1, 1, 1))
+        objs, _ = objects(out)
+        self.assertEqual(value(objs[fnv1a(copy)], "scale"), scalar(F32, 2))
+        self.assertEqual(value(objs[fnv1a(SKIN)], "scale"), scalar(F32, 3))
 
 
 class IndexTests(unittest.TestCase):
