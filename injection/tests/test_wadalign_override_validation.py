@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from injection.wadalign import gamedata
-from injection.wadalign.bintree import NONE, U32, encode_value, scalar
+from injection.wadalign.bintree import NONE, OPTION, U32, encode_value, scalar
 
 
 def document(objects=(), records=()):
@@ -61,6 +61,18 @@ class OverrideValidationTests(unittest.TestCase):
         self.assertEqual([r.value for r in parsed.patches], values)
         self.assertEqual([(bytes(c.args[0]), c.args[1]) for c in decode.call_args_list],
                          [(encode_value(v), 0) for v in values])
+
+    def test_option_records_hold_at_most_one_value(self):
+        # Build the record directly: encode_value already rejects two items.
+        def option_record(count):
+            body = struct.pack("<BHcBB", OPTION, 1, b"a", U32, count) + struct.pack("<I", 7) * count
+            return document()[:-4] + struct.pack("<III", 1, 1, len(body)) + body
+
+        for count in (0, 1):
+            value = gamedata.parse_ptch(option_record(count)).patches[0].value
+            self.assertEqual(value.data, (U32, [scalar(U32, 7)] * count))
+        with self.assertRaisesRegex(ValueError, "at most one"):
+            gamedata.parse_ptch(option_record(2))
 
     def test_direct_reader_enforces_byte_limit(self):
         raw = document()

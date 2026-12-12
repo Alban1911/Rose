@@ -686,8 +686,12 @@ def parse_ptch(data: bytes) -> PtchData:
         width = 4
         if kind == HASH:
             width = end - cur
-        elif kind == OPTION and cur + 2 <= end and data[cur:cur + 2] == bytes((HASH, 1)):
-            width = end - cur - 2
+        elif kind == OPTION and cur + 2 <= end:
+            item, count = data[cur:cur + 2]
+            if count > 1:
+                raise ValueError("a PTCH option holds at most one value")
+            if item == HASH and count == 1:
+                width = end - cur - 2
         if width not in (4, 8):
             raise ValueError(f"invalid PTCH hash width {width}")
         # A short value must not read succeeding records before we detect it.
