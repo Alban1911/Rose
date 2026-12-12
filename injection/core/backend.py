@@ -407,7 +407,7 @@ def _report_repair(error: Exception) -> None:
 
 
 def _restore(store: PatchStore, final_dir: Optional[Path] = None) -> bool:
-    """Restore under the files lock; never raises. True when nothing is left applied."""
+    """Return True only when the store confirms recovery; a lost record needs repair."""
     with _FILES_LOCK:
         try:
             if store.restore(final_dir=final_dir):
@@ -416,7 +416,6 @@ def _restore(store: PatchStore, final_dir: Optional[Path] = None) -> bool:
         except PatchRecordLost as e:
             log.error(f"[BACKEND] Could not restore the game's files: {e}")
             _report_repair(e)
-            return True  # nothing left to restore from
         except Exception as e:  # noqa: BLE001 - the record stays for the next restore
             log.error(f"[BACKEND] Restoring the game's files failed: {e}", exc_info=True)
         return False

@@ -49,6 +49,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from utils.core.issue_reporter import report_issue
 from utils.core.logging import get_logger
 
 from .build import Patch
@@ -132,24 +133,28 @@ class OriginalsPack:
         except OSError:
             return 0
 
-    def _scan(self) -> None:
+    def _scan(self, *, strict: bool = False) -> None:
         """Read the entries the file holds (its headers); changes nothing in it."""
         index: dict = {}
         end = 0
-        size = self.size()
+        size = 0 if strict else self.size()
         try:
             with open(self.path, "rb") as f:
+                if strict:
+                    size = os.fstat(f.fileno()).st_size
                 while end + self._HEAD <= size:
-                    f.seek(end)
                     head = f.read(self._HEAD)
                     n = struct.unpack_from("<Q", head, 20)[0] if len(head) == self._HEAD else 0
                     if len(head) != self._HEAD or head[:4] != self._MAGIC or end + self._HEAD + n > size:
                         break
                     index[head[4:20].hex()] = (end + self._HEAD, n)
+                    f.seek(n, os.SEEK_CUR)
                     end += self._HEAD + n
         except FileNotFoundError:
             size = 0
         except OSError as e:
+            if strict:
+                raise
             log.debug(f"[WADALIGN] The kept originals cannot be read: {e}")
             index, end = {}, 0
         self._index, self._end, self._size = index, end, size
@@ -167,7 +172,7 @@ class OriginalsPack:
         with self._lock:
             return digest in self._checked
 
-    def _read(self, digest: str) -> Optional[bytes]:
+    def _read(self, digest: str, *, strict: bool = False) -> Optional[bytes]:
         where = (self._index or {}).get(digest)
         if where is None:
             return None
@@ -175,7 +180,11 @@ class OriginalsPack:
             with open(self.path, "rb") as f:
                 f.seek(where[0])
                 data = f.read(where[1])
+        except FileNotFoundError:
+            return None
         except OSError:
+            if strict:
+                raise
             return None
         return data if len(data) == where[1] and content_digest(data) == digest else None
 
@@ -214,13 +223,13 @@ class OriginalsPack:
             self._end = self._size = at
 
     def read(self, digest: str) -> Optional[bytes]:
-        """The bytes kept under *digest*, checked; None when they are not there."""
+        """Return verified bytes or None if absent/damaged; propagate access errors."""
         with self._lock:
             self.refresh()
-            data = self._read(digest)
+            data = self._read(digest, strict=True)
             if data is None:
-                self._scan()  # the file is what is true, not what this object remembers of it
-                data = self._read(digest)
+                self._scan(strict=True)  # distinguish an absent entry from an unreadable pack
+                data = self._read(digest, strict=True)
             if data is not None:
                 self._checked.add(digest)
             return data
@@ -237,10 +246,38 @@ class OriginalsPack:
             self._index, self._end, self._size, self._checked = {}, 0, 0, set()
 
 
+def _toc_sha256(head: bytes, toc: bytes) -> str:
+    digest = hashlib.sha256(head)
+    digest.update(toc)
+    return digest.hexdigest()
+
+
 def _toc_id(path: str) -> str:
     """Hash of a WAD's header and table of contents: which version of it the game has."""
     head, toc = read_head_and_toc(path)
-    return _sha256(head + toc)
+    return _toc_sha256(head, toc)
+
+
+def _matches_restore_record(stream, name: str, record: dict) -> bool:
+    return (os.fstat(stream.fileno()).st_size == record["size"]
+            and _toc_sha256(*head_and_toc_of(stream, name)) == record["toc_sha256"])
+
+
+def _is_hex_digest(value, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def _invalid_record(reason: str) -> bool:
+    """Stop before writing. Retain the evidence and keep reporting the block on later restores."""
+    log.error(f"[WADALIGN] Recovery blocked; keeping the record and backups: {reason}")
+    report_issue(
+        "GAME_FILES_NEED_REPAIR",
+        "error",
+        "A damaged recovery record blocked restoration. Rose kept the record and backups.",
+        hint="Close Rose. In Riot Client, open League of Legends > settings > Repair. "
+             "Keep the recovery files and contact Rose support if still blocked.",
+    )
+    return False
 
 
 def _write_durably(path: Path, data: bytes) -> None:
@@ -403,7 +440,7 @@ class PatchStore:
                 f = _open_rw(w.game, lock_timeout, cancelled)
                 opened.callback(f.close)
                 st = os.fstat(f.fileno())
-                if st.st_size != w.size or _sha256(b"".join(head_and_toc_of(f, name))) != w.toc_sha256:
+                if st.st_size != w.size or _toc_sha256(*head_and_toc_of(f, name)) != w.toc_sha256:
                     raise PatchError(f"{name} is not the version the patch was built for (did the game update?)")
                 rows = []
                 for s in w.slots:
@@ -467,8 +504,9 @@ class PatchStore:
         record for a later restore. *final_dir* is the game's current
         DATA/FINAL, where a WAD is looked for when its recorded folder is gone.
 
-        Raises PatchRecordLost when the record cannot be used at all (it is
-        dropped then: the game's files need a repair if it changed them).
+        A malformed preflight row also returns False, but reports a repair
+        and retains the record and backups. PatchRecordLost means the record
+        was dropped: the game's files need a repair if it changed them.
         """
         with self._lock:
             return self._restore(lock_timeout, cancelled, final_dir)
@@ -500,16 +538,43 @@ class PatchStore:
         if not bin_ok:
             self.discard()
             raise PatchRecordLost("the saved original bytes are damaged")
-        # The originals kept ahead, read (and checked) before anything is put back
         packed: dict = {}
-        for w in state["wads"]:
-            for row in w.get("slots", []) if isinstance(w, dict) else []:
-                if isinstance(row, dict) and row.get("packed") and row.get("orig_digest") not in packed:
-                    kept = self.pack.read(row.get("orig_digest", ""))
-                    if kept is None:
-                        self.discard()
-                        raise PatchRecordLost("the original bytes kept ahead are gone or damaged")
-                    packed[row["orig_digest"]] = kept
+        source = memoryview(originals)
+        # A valid digest of the entire backup does not validate its journal offsets.
+        # Check every source before opening even the first destination for writing.
+        try:
+            for w in state["wads"]:
+                if (not isinstance(w, dict) or not isinstance(w.get("game"), str) or not w["game"]
+                        or type(w.get("size")) is not int or w["size"] < 0
+                        or not _is_hex_digest(w.get("toc_sha256"), 64) or not isinstance(w.get("slots"), list)):
+                    return _invalid_record("invalid archive record")
+                for row in w["slots"]:
+                    if not isinstance(row, dict) or type(row.get("packed", False)) is not bool:
+                        return _invalid_record("invalid slot record")
+                    off, size = row.get("off"), row.get("csz")
+                    if type(off) is not int or type(size) is not int or min(off, size) < 0 or off + size > w["size"]:
+                        return _invalid_record("slot is outside the recorded archive")
+                    if row.get("packed"):
+                        digest = row.get("orig_digest")
+                        if not _is_hex_digest(digest, 32):
+                            return _invalid_record("invalid packed original digest")
+                        if digest not in packed:
+                            kept = self.pack.read(digest)
+                            if kept is None:
+                                self.discard()
+                                raise PatchRecordLost("the original bytes kept ahead are gone or damaged")
+                            packed[digest] = kept
+                        if len(packed[digest]) != size:
+                            return _invalid_record("packed original has the wrong length")
+                    else:
+                        at = row.get("orig_at")
+                        if type(at) is not int or at < 0 or at + size > len(source):
+                            return _invalid_record("slot is outside the backup")
+                        if not _same(row, "orig", source[at:at + size]):
+                            return _invalid_record("saved bytes do not match the slot's original digest")
+        except (OSError, ValueError) as e:
+            log.warning(f"[WADALIGN] Recovery stopped before writing; keeping the record: {e}")
+            return False
 
         def original(row: dict) -> bytes:
             if row.get("packed"):
@@ -526,13 +591,15 @@ class PatchStore:
                 game = self._locate(w, state, final_dir)
                 if game is None:
                     raise PatchError(f"its folder is not there ({os.path.dirname(w['game'])})")
-                if not os.path.exists(game):
+                try:
+                    stream = open(game, "rb")
+                except FileNotFoundError:
                     log.info(f"[WADALIGN] {name} is gone (game update or repair): nothing to restore")
                     continue
-                if os.path.getsize(game) != w["size"] or _toc_id(game) != w["toc_sha256"]:
-                    log.info(f"[WADALIGN] {name} is another version now (game update or repair): nothing to restore")
-                    continue
-                with open(game, "rb") as f:
+                with stream as f:
+                    if not _matches_restore_record(f, name, w):
+                        log.info(f"[WADALIGN] {name} is another version now (game update or repair): nothing to restore")
+                        continue
                     changed = False
                     for s in w["slots"]:
                         f.seek(s["off"])
@@ -545,6 +612,8 @@ class PatchStore:
                     continue
                 put_back = 0
                 with _open_rw(game, lock_timeout, cancelled) as f:
+                    if not _matches_restore_record(f, name, w):
+                        raise PatchError(f"{name} changed while reopening it for recovery")
                     for s in w["slots"]:
                         orig = original(s)
                         f.seek(s["off"])
