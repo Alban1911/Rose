@@ -211,12 +211,15 @@ def prefix_budget(csz: int) -> int:
     return max(tail, block, last32)
 
 
-def _parse_toc(toc: bytes, count: int) -> Toc:
+def _parse_toc(toc: bytes, count: int, *, archive_size: Optional[int] = None) -> Toc:
     entries: Toc = {}
     if len(toc) < count * ENTRY_SIZE:
         raise struct.error("truncated table of contents")
     rows = _TOC_ENTRY.iter_unpack(memoryview(toc)[:count * ENTRY_SIZE])
     for i, (ph, off, csz, usz, type_byte, dup, _sub_lo, ck) in enumerate(rows):
+        # A slice of a package WAD silently shortens a member that runs past EOF.
+        if archive_size is not None and off + csz > archive_size:
+            raise ValueError("WAD entry outside archive")
         entries[ph] = {"idx": i, "off": off, "csz": csz, "usz": usz, "ck": ck,
                        "type": type_byte & 0xF, "dup": dup}
     return entries
@@ -227,7 +230,7 @@ def wad_toc_data(data: bytes) -> Toc:
     if data[:2] != b"RW":
         raise ValueError("not a RW archive")
     n = struct.unpack_from("<I", data, 268)[0]
-    return _parse_toc(data[HEADER_SIZE:HEADER_SIZE + n * ENTRY_SIZE], n)
+    return _parse_toc(data[HEADER_SIZE:HEADER_SIZE + n * ENTRY_SIZE], n, archive_size=len(data))
 
 
 def read_head_and_toc(path: str) -> Tuple[bytes, bytes]:

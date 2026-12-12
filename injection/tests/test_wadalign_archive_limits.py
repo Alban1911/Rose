@@ -4,6 +4,7 @@ import io
 import struct
 import tempfile
 import unittest
+import zipfile
 from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +15,31 @@ from injection.wadalign import wad
 
 
 class ArchiveLimitTests(unittest.TestCase):
+    def test_package_reader_rejects_an_ordinary_member_past_eof(self):
+        from injection.wadalign.mods import read_mod_files
+
+        head = bytearray(wad.HEADER_SIZE)
+        head[:4] = b"RW\x03\x04"
+        struct.pack_into("<I", head, 268, 1)
+        row = struct.pack("<QIIIBBHQ", 1, len(head) + wad.ENTRY_SIZE, 4, 4, 0, 0, 0, wad.xx3(b"abcd"))
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "short.fantome"
+            with zipfile.ZipFile(package, "w") as archive:
+                archive.writestr("WAD/sample.wad.client", head + row + b"abc")
+            with self.assertRaisesRegex(ValueError, "WAD entry outside archive"):
+                read_mod_files(package)
+
+    def test_shared_ranges_and_empty_member_at_eof_are_valid(self):
+        head = bytearray(wad.HEADER_SIZE)
+        head[:4] = b"RW\x03\x04"
+        struct.pack_into("<I", head, 268, 3)
+        start = len(head) + 3 * wad.ENTRY_SIZE
+        rows = b"".join(struct.pack("<QIIIBBHQ", key, start, 3, 3, 0, 0, 0, wad.xx3(b"abc"))
+                        for key in (1, 2))
+        rows += struct.pack("<QIIIBBHQ", 3, start + 3, 0, 0, 0, 0, 0, wad.xx3(b""))
+        toc = wad.wad_toc_data(head + rows + b"abc")
+        self.assertEqual([(e["off"], e["csz"]) for e in toc.values()], [(start, 3), (start, 3), (start + 3, 0)])
+
     @patch.object(wad, "_MAX_SUBCHUNK_TOC_BYTES", 16)
     def test_sibling_exact_size_then_over_limit(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(wad._sibling_tables, clear=True):
