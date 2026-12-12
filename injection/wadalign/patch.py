@@ -49,6 +49,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from utils.core.issue_reporter import report_issue
 from utils.core.logging import get_logger
 
 from .build import Patch
@@ -264,6 +265,19 @@ def _matches_restore_record(stream, name: str, record: dict) -> bool:
 
 def _is_hex_digest(value, length: int) -> bool:
     return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def _invalid_record(reason: str) -> bool:
+    """Stop before writing. Retain the evidence and keep reporting the block on later restores."""
+    log.error(f"[WADALIGN] Recovery blocked; keeping the record and backups: {reason}")
+    report_issue(
+        "GAME_FILES_NEED_REPAIR",
+        "error",
+        "A damaged recovery record blocked restoration. Rose kept the record and backups.",
+        hint="Close Rose. In Riot Client, open League of Legends > settings > Repair. "
+             "Keep the recovery files and contact Rose support if still blocked.",
+    )
+    return False
 
 
 def _write_durably(path: Path, data: bytes) -> None:
@@ -490,8 +504,9 @@ class PatchStore:
         record for a later restore. *final_dir* is the game's current
         DATA/FINAL, where a WAD is looked for when its recorded folder is gone.
 
-        Raises PatchRecordLost when the record cannot be used at all (it is
-        dropped then: the game's files need a repair if it changed them).
+        A malformed preflight row also returns False, but reports a repair
+        and retains the record and backups. PatchRecordLost means the record
+        was dropped: the game's files need a repair if it changed them.
         """
         with self._lock:
             return self._restore(lock_timeout, cancelled, final_dir)
@@ -532,17 +547,17 @@ class PatchStore:
                 if (not isinstance(w, dict) or not isinstance(w.get("game"), str) or not w["game"]
                         or type(w.get("size")) is not int or w["size"] < 0
                         or not _is_hex_digest(w.get("toc_sha256"), 64) or not isinstance(w.get("slots"), list)):
-                    raise ValueError("invalid archive record")
+                    return _invalid_record("invalid archive record")
                 for row in w["slots"]:
                     if not isinstance(row, dict) or type(row.get("packed", False)) is not bool:
-                        raise ValueError("invalid slot record")
+                        return _invalid_record("invalid slot record")
                     off, size = row.get("off"), row.get("csz")
                     if type(off) is not int or type(size) is not int or min(off, size) < 0 or off + size > w["size"]:
-                        raise ValueError("slot is outside the recorded archive")
+                        return _invalid_record("slot is outside the recorded archive")
                     if row.get("packed"):
                         digest = row.get("orig_digest")
                         if not _is_hex_digest(digest, 32):
-                            raise ValueError("invalid packed original digest")
+                            return _invalid_record("invalid packed original digest")
                         if digest not in packed:
                             kept = self.pack.read(digest)
                             if kept is None:
@@ -550,13 +565,13 @@ class PatchStore:
                                 raise PatchRecordLost("the original bytes kept ahead are gone or damaged")
                             packed[digest] = kept
                         if len(packed[digest]) != size:
-                            raise ValueError("packed original has the wrong length")
+                            return _invalid_record("packed original has the wrong length")
                     else:
                         at = row.get("orig_at")
                         if type(at) is not int or at < 0 or at + size > len(source):
-                            raise ValueError("slot is outside the backup")
+                            return _invalid_record("slot is outside the backup")
                         if not _same(row, "orig", source[at:at + size]):
-                            raise ValueError("saved bytes do not match the slot's original digest")
+                            return _invalid_record("saved bytes do not match the slot's original digest")
         except (OSError, ValueError) as e:
             log.warning(f"[WADALIGN] Recovery stopped before writing; keeping the record: {e}")
             return False

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from injection.wadalign import patch as recovery
 from injection.wadalign.wad import content_digest
+from utils.core import issue_reporter
 
 
 class RecoveryPreflightTests(unittest.TestCase):
@@ -21,6 +22,8 @@ class RecoveryPreflightTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.enterContext(patch.object(issue_reporter, "_issues_path", return_value=self.root / "diagnostics.txt"))
+        self.enterContext(patch.dict(issue_reporter._LAST, clear=True))
         self.store = recovery.PatchStore(self.root)
         self.target = self.root / "sample.txt"
         self.target.write_bytes(b"Xnew")
@@ -56,6 +59,23 @@ class RecoveryPreflightTests(unittest.TestCase):
         self.store.pack.path.write_bytes(entry)
         return entry
 
+    def test_malformed_record_reports_repair_and_survives_reopen(self):
+        self.save(self.row(), self.row(orig_at=1))  # valid backup digest, invalid row
+        self.assert_rejected_before_target()
+        line, fix = issue_reporter.read_issues_tail()
+        self.assertIn("[GAME_FILES_NEED_REPAIR]", line)
+        self.assertIn("recovery record", line)
+        self.assertIn("Riot Client", fix)
+        self.assertIn("Repair", fix)
+        self.store = recovery.PatchStore(self.root)
+        self.assert_rejected_before_target()
+
+    def test_pack_reader_error_does_not_diagnose_a_malformed_record(self):
+        self.save(self.row(packed=True))
+        with patch.object(self.store.pack, "read", side_effect=ValueError("read of closed file")):
+            self.assert_rejected_before_target()
+        self.assertEqual(issue_reporter.read_issues_tail(), [])
+
     def test_bad_second_row_stops_before_first_write(self):
         for bad in ({"orig_at": -1}, {"orig_at": 1}, {"orig_at": "0"},
                     {"off": -1}, {"off": 2}, {"csz": -1}, {"csz": True},
@@ -76,9 +96,10 @@ class RecoveryPreflightTests(unittest.TestCase):
                 self.assert_rejected_before_target()
 
     def test_packed_length_must_match_each_row_not_only_first_use(self):
-        self.pack_fixture()
+        entry = self.pack_fixture()
         self.save(self.row(packed=True), self.row(packed=True, csz=2))
         self.assert_rejected_before_target()
+        self.assertEqual(self.store.pack.path.read_bytes(), entry)
 
     def test_unreadable_pack_keeps_journal_and_retries(self):
         entry = self.pack_fixture()
@@ -98,6 +119,7 @@ class RecoveryPreflightTests(unittest.TestCase):
                     self.assertEqual(self.store.pack.read(self.digest), self.backup)
                 with patch("builtins.open", side_effect=lock_pack):
                     self.assert_rejected_before_target()
+                self.assertEqual(issue_reporter.read_issues_tail(), [])
                 self.assertEqual(path.read_bytes(), entry)
                 self.assertEqual(self.store.pack.read(self.digest), self.backup)
 
