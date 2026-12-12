@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import zstandard
 
-from injection.wadalign import build as build_module
+from injection.wadalign import build as build_module, wad
 from injection.wadalign.build import GLOBAL_BORROW_SLOTS, GameFilesPatched, PatchBuilder, build_patch
 from injection.wadalign.propbin import PropBin
 from injection.wadalign.wad import (
@@ -367,6 +367,102 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(content_digest(own), content_digest(bytes(own)))
 
 
+class SubchunkReaderTests(unittest.TestCase):
+    def test_subchunk_output_exceeds_declared_size(self):
+        chunk = make_frame(b"x" * 65)
+        table = struct.pack("<IIQ", len(chunk), 64, xx3(chunk))
+        with self.assertRaisesRegex(ValueError, "decompressed data exceeds limit"):
+            wad.decompress_subchunks(chunk, 0, 1, table)
+
+    @patch.object(wad, "_MAX_SUBCHUNK_TOC_BYTES", 64)
+    def test_compressed_embedded_table_exceeds_size_limit(self):
+        chunk = make_frame(bytes(65))
+        toc = {path_hash("test.wad.SubChunkTOC"): {"off": 0, "csz": len(chunk), "type": 3}}
+        with self.assertRaisesRegex(ValueError, "decompressed data exceeds limit"):
+            wad.find_subchunk_toc_in_wad("test.wad.client", chunk, toc)
+
+    def test_sibling_and_embedded_tables_preserve_subchunk_boundaries(self):
+        from injection.wadalign.wad import (
+            cached_toc, decompress_subchunks, find_subchunk_toc_in_wad, load_subchunk_toc,
+            read_wad_entry, read_wad_entry_prefix, subchunk_meta,
+        )
+
+        first, second, third = bytes(range(32)), b"second" * 100, b"third"
+        compressed = make_frame(second)
+        chunk = first + compressed + third
+        table = bytes(16) + b"".join(struct.pack("<IIQ", len(part), size, xx3(part))
+                                     for part, size in ((first, 32), (compressed, len(second)), (third, 5)))
+        with tempfile.TemporaryDirectory() as root:
+            wad = Path(root) / "nested" / "Test.wad.client"
+            wad.parent.mkdir()
+            head = bytearray(272)
+            head[:4] = b"RW\x03\x04"
+            struct.pack_into("<I", head, 268, 2)
+            offset = 272 + 64
+            decoded = first + second + third
+            rows = struct.pack("<QIIIBBHQ", 1, offset, len(chunk), len(decoded), 0x34, 0, 1, xx3(chunk))
+            embedded = make_frame(table)
+            name = "data/final/nested/Test.wad.SubChunkTOC"
+            rows += struct.pack("<QIIIBBHQ", path_hash(name), offset + len(chunk), len(embedded),
+                                len(table), 3, 0, 0, xx3(embedded))
+            raw = head + rows + chunk + embedded
+            wad.write_bytes(raw)
+            toc = cached_toc(wad)
+            entry = toc[1]
+            self.assertEqual(find_subchunk_toc_in_wad("data/final/nested/Test.wad.client", raw, toc), table)
+            self.assertEqual(load_subchunk_toc(wad, root), table)
+            self.assertIsNone(load_subchunk_toc(wad))
+            self.assertEqual(read_wad_entry(wad, entry, chunk, root), decoded)
+            self.assertEqual(build_module.read_entry(raw, entry, table, head, rows), decoded)
+            sibling = wad.with_suffix(".SubChunkTOC")
+            sibling.write_bytes(table)
+            self.assertEqual(load_subchunk_toc(wad), table)
+            self.assertEqual(read_wad_entry(wad, entry, chunk), decoded)
+            corrupt = chunk[:-1] + bytes([chunk[-1] ^ 1])
+            self.assertEqual(read_wad_entry_prefix(wad, entry, corrupt), decoded[:64])
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                read_wad_entry(wad, entry, corrupt)
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                read_wad_entry_prefix(wad, entry, corrupt, len(decoded))
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                decompress_subchunks(corrupt, 1, 3, table)
+            with self.assertRaisesRegex(ValueError, "SubChunkTOC"):
+                decompress_subchunks(chunk[:-1], 1, 3, table)
+            rows = bytearray(rows)
+            rows[21] = 2
+            self.assertEqual(subchunk_meta(head, rows, 0), (0x20001, 3))
+            head[3] = 3
+            self.assertEqual(subchunk_meta(head, rows, 0), (1, 3))
+
+    def test_multiframe_fallback_and_invalid_prefix(self):
+        from injection.wadalign.wad import decompress_prefix, decompress_subchunks, decompress_subchunks_prefix
+
+        chunk = make_frame(b"abc") + make_frame(b"de")
+        self.assertEqual(decompress_subchunks(chunk, 0, 2, None), b"abcde")
+        self.assertEqual(decompress_subchunks_prefix(chunk, 0, 2, b"", 4), b"abcd")
+        self.assertEqual(decompress_prefix(b"invalid"), b"")
+
+    def test_cached_compressor_and_toc_match_original_formats(self):
+        from injection.wadalign.wad import _parse_toc
+
+        data = noise(12000, 13) + b" abc " * 12000
+        for hint in (None, 42, 250000):
+            for level in (1, 5):
+                if hint is None:
+                    encoder = zstandard.ZstdCompressor(level=level, write_content_size=True, write_checksum=False)
+                else:
+                    params = zstandard.ZstdCompressionParameters.from_level(
+                        level, source_size=max(hint, 128 * 1024), write_content_size=1, write_checksum=0)
+                    encoder = zstandard.ZstdCompressor(compression_params=params)
+                expected = encoder.compress(data)
+                self.assertEqual(make_frame(data, level, hint), expected)
+                self.assertEqual(make_frame(data, level, hint), expected)
+        row = struct.pack("<QIIIBBHQ", 2**59, 555, 22, 400, 0x34, 2, 170, 2**62)
+        self.assertEqual(_parse_toc(row + b"extra", 1), {
+            2**59: {"idx": 0, "off": 555, "csz": 22, "usz": 400, "ck": 2**62, "type": 4, "dup": 2}})
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -431,3 +527,127 @@ class SkinGameDataTests(BuildCase):
         builder = PatchBuilder(self.final, 11)
         self.assertTrue(builder.add(self.skin))
         self.assertEqual(builder.skins, ["1001.fantome"])
+
+
+class SmallAndMidSolverTests(unittest.TestCase):
+    """The closed-form solver for the 32-byte and 48..240-byte round groups."""
+
+    SMALL = (32, 48, 64, 65, 96, 97, 128)
+    MID = (129, 143, 144, 159, 160, 175, 200, 240)
+
+    def budget(self, total_len):
+        return total_len - 16 if total_len in self.SMALL else ((total_len - 32) // 16) * 16
+
+    def test_prefix_budget_and_construction_for_every_length(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        for total_len in self.SMALL:
+            with self.subTest(total_len=total_len):
+                budget = self.budget(total_len)
+                self.assertEqual(wad.prefix_budget(total_len), budget)
+                self.assertEqual(choose_construction(0, total_len), "small")
+                self.assertEqual(choose_construction(budget, total_len), "small")
+                self.assertIsNone(choose_construction(budget + 1, total_len))
+        for total_len in self.MID:
+            with self.subTest(total_len=total_len):
+                budget = self.budget(total_len)
+                self.assertEqual(wad.prefix_budget(total_len), budget)
+                self.assertEqual(choose_construction(0, total_len), "mid")
+                self.assertEqual(choose_construction(budget, total_len), "mid")
+                self.assertIsNone(choose_construction(budget + 1, total_len))
+
+    def test_the_solver_hits_the_target_and_keeps_the_prefix(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        for total_len in self.SMALL + self.MID:
+            budget = self.budget(total_len)
+            for prefix_len in (0, min(5, budget), budget):
+                with self.subTest(total_len=total_len, prefix_len=prefix_len):
+                    prefix = noise(prefix_len, total_len * 13 + prefix_len)
+                    target = random.Random(total_len * 31 + prefix_len).getrandbits(64)
+                    mode = choose_construction(prefix_len, total_len)
+                    self.assertIn(mode, ("small", "mid"))
+                    out = solve_xxh3_64_suffix(prefix, total_len, target, zero_filler=True)
+                    self.assertEqual(len(out), total_len)
+                    self.assertEqual(xx3(out), target)
+                    self.assertEqual(out[:prefix_len], prefix)
+
+    def test_invalid_lengths_and_overlong_prefixes_are_rejected(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        target = 0x0123456789ABCDEF
+        for total_len in (0, 1, 16, 31, 33, 40, 47):
+            with self.subTest(total_len=total_len):
+                self.assertEqual(wad.prefix_budget(total_len), 0)
+                self.assertIsNone(choose_construction(0, total_len))
+                with self.assertRaises(ValueError):
+                    solve_xxh3_64_suffix(b"", total_len, target)
+        for total_len in (32, 128, 240):
+            budget = self.budget(total_len)
+            with self.subTest(total_len=total_len):
+                self.assertIsNone(choose_construction(budget + 1, total_len))
+                with self.assertRaises(ValueError):
+                    solve_xxh3_64_suffix(bytes(budget + 1), total_len, target)
+
+    def test_zero_filler_is_the_all_zero_filler(self):
+        for total_len in (32, 48, 96, 128, 129, 160, 240):
+            budget = self.budget(total_len)
+            with self.subTest(total_len=total_len):
+                prefix = noise(budget, total_len + budget)
+                target = random.Random(total_len).getrandbits(64)
+                zeros = solve_xxh3_64_suffix(prefix, total_len, target, zero_filler=True)
+                same = solve_xxh3_64_suffix(
+                    prefix, total_len, target, filler=bytes(total_len - len(prefix)))
+                self.assertEqual(zeros, same)
+                self.assertEqual(xx3(zeros), target)
+                self.assertEqual(zeros[:len(prefix)], prefix)
+
+
+class ZeroFillerTests(unittest.TestCase):
+    """`zero_filler` writes the same bytes as an explicit all-zero filler, in
+    every construction and across the batched 1024-byte block walk."""
+
+    CASES = (
+        ("small", 96, None),
+        ("mid", 200, None),
+        ("tail", 500, 1),
+        ("block", 1100, 1),
+        ("last32", 2048, 1920),
+        ("tail, several batches", 300_000, 5000),
+    )
+
+    def test_zero_filler_matches_explicit_zero_filler(self):
+        from injection.wadalign.xxh3_align import choose_construction
+
+        small_budget = lambda total: ((total - 32) // 16) * 16 if total > 128 else total - 16
+        for name, total_len, prefix_len in self.CASES:
+            if prefix_len is None:
+                prefix_len = small_budget(total_len)
+            with self.subTest(name):
+                self.assertEqual(choose_construction(prefix_len, total_len), name.split(",")[0])
+                prefix = noise(prefix_len, total_len + prefix_len)
+                target = random.Random(total_len * 3 + prefix_len).getrandbits(64)
+                zeros = solve_xxh3_64_suffix(prefix, total_len, target, zero_filler=True)
+                same = solve_xxh3_64_suffix(
+                    prefix, total_len, target, filler=bytes(total_len - prefix_len))
+                self.assertEqual(zeros, same)
+                self.assertEqual(xx3(zeros), target)
+                self.assertEqual(zeros[:prefix_len], prefix)
+
+
+class TinySlotAlignmentTests(unittest.TestCase):
+    """A tiny payload still gets a small (<= 240 B) zstd slot's exact bytes."""
+
+    def test_a_tiny_payload_fits_a_small_zstd_slot(self):
+        maker = build_module.ChunkMaker()
+        payload = b"a tiny payload"
+        for csz in (64, 80, 128, 144, 200, 240):
+            with self.subTest(csz=csz):
+                slot = {"csz": csz, "usz": len(payload),
+                        "ck": xx3(noise(csz, csz)), "type": 3, "dup": 0}
+                aligned, _level, mode = maker.aligned(payload, slot, f"tiny-{csz}")
+                self.assertEqual(len(aligned), csz)
+                self.assertEqual(xx3(aligned), slot["ck"])
+                self.assertEqual(decompress(aligned), payload)
+                self.assertTrue(holds_patch(aligned))
+                self.assertIn(mode, ("small", "mid"))

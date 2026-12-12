@@ -52,12 +52,14 @@ from .wad import (
     SKIP_MAGIC,
     cached_toc,
     decompress,
+    decompress_subchunks,
     det_filler,
     holds_patch,
     make_frame,
     path_hash,
     prefix_budget,
     read_head_and_toc,
+    subchunk_meta,
     wad_toc_data,
     xx3,
 )
@@ -608,9 +610,11 @@ class ChunkMaker:
         mode = choose_construction(len(prefix), slot["csz"])
         if mode is None:
             raise ValueError(f"{key}: no closed-form window for csz {slot['csz']}")
-        need = slot["csz"] - len(prefix)
-        filler = bytes(need) if zero_filler else det_filler(key, need)
-        aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], filler=filler)
+        if zero_filler:
+            aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], zero_filler=True)
+        else:
+            need = slot["csz"] - len(prefix)
+            aligned = solve_xxh3_64_suffix(prefix, slot["csz"], slot["ck"], filler=det_filler(key, need))
         if xx3(aligned) != slot["ck"]:
             raise AssertionError(f"{key}: aligned digest mismatch")
         if decompress(aligned) != payload:
@@ -629,7 +633,7 @@ class ChunkMaker:
             raise ValueError(f"{key}: not an uncompressed slot")
         if len(data) + 2048 > size:
             raise ValueError(f"{key}: {len(data):,} B leave no room in an uncompressed slot of {size:,} B")
-        out = solve_xxh3_64_suffix(data, size, slot["ck"], filler=bytes(size - len(data)))
+        out = solve_xxh3_64_suffix(data, size, slot["ck"], zero_filler=True)
         if xx3(out) != slot["ck"] or out[:len(data)] != data:
             raise AssertionError(f"{key}: uncompressed slot alignment mismatch")
         return out
@@ -799,10 +803,14 @@ def read_package(path: Path) -> _Package:
     return _Package(champion, mod_files)
 
 
-def read_entry(raw: bytes, e: dict) -> bytes:
+def read_entry(raw: bytes, e: dict, subchunk_toc: Optional[bytes] = None,
+               head: Optional[bytes] = None, raw_toc: Optional[bytes] = None) -> bytes:
     """The bytes of TOC entry *e* of the WAD *raw* (decompressed when zstd)."""
     chunk = raw[e["off"]:e["off"] + e["csz"]]
-    return decompress(chunk) if e["type"] in (3, 4) else chunk  # 4: several zstd frames
+    if e["type"] == 4 and subchunk_toc is not None and head is not None and raw_toc is not None:
+        first, count = subchunk_meta(head, raw_toc, e["idx"])
+        return decompress_subchunks(chunk, first, count, subchunk_toc)
+    return decompress(chunk) if e["type"] in (3, 4) else chunk
 
 
 # One object index per game folder and index folder, for the session
@@ -1724,7 +1732,9 @@ class PatchBuilder:
         for src, chunks in ordered:
             self.check()
             head, toc = read_head_and_toc(src)
-            wp = WadPatch(game=src, size=os.path.getsize(src), toc_sha256=sha256(head + toc))
+            digest = hashlib.sha256(head)
+            digest.update(toc)
+            wp = WadPatch(game=src, size=os.path.getsize(src), toc_sha256=digest.hexdigest())
             rows = sorted(chunks, key=lambda c: c[0]["off"])
             for (slot, _data), (after, _d) in zip(rows, rows[1:]):
                 if slot["off"] + slot["csz"] > after["off"]:
@@ -1745,9 +1755,14 @@ class PatchBuilder:
                 if orig == data or holds_patch(orig):
                     raise GameFilesPatched(f"{os.path.basename(src)} still holds a patch (slot at {slot['off']})")
                 return SlotPatch(slot["off"], slot["csz"], data, content_digest(orig), content_digest(data), orig)
-            # Tens of MB to hash twice: the hashes run outside the GIL
-            with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 2) - 1))) as pool:
-                wp.slots.extend(pool.map(checked, zip(rows, originals)))
+            pairs = zip(rows, originals)
+            if len(rows) <= 1:
+                wp.slots.extend(map(checked, pairs))
+            else:
+                # Tens of MB to hash twice: the hashes run outside the GIL
+                workers = min(8, len(rows), max(2, (os.cpu_count() or 2) - 1))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    wp.slots.extend(pool.map(checked, pairs))
             wads.append(wp)
         return Patch(wads=wads, skins=list(self.skins), final_dir=str(self.final_dir))
 
