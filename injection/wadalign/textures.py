@@ -122,19 +122,40 @@ def decode_dxt5(blocks: bytes, width: int, height: int) -> np.ndarray:
     return px.reshape(height // 4, width // 4, 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(height, width, 4).astype(np.uint8)
 
 
+def _mip_dims(width: int, height: int, mipmaps: bool) -> list[tuple[int, int]]:
+    dims = [(width, height)]
+    while mipmaps and (width, height) != (1, 1):
+        width, height = max(1, width // 2), max(1, height // 2)
+        dims.append((width, height))
+    return dims
+
+
 def bgra_tex_as_dxt5(tex: bytes, header: Optional[bytes] = None) -> Optional[bytes]:
-    """An uncompressed (BGRA8) TEX file without mipmaps as the same image in
-    DXT5, under *header* (the 12 bytes of the game's own file at that path) or
-    its own header with the format changed; None for a file this does not
-    convert."""
+    """Encode a BGRA8 TEX in BC3, preserving its smallest-first mip order."""
     info = tex_info(tex)
     if info is None:
         return None
     width, height, fmt, mipmaps = info
-    if (fmt != TEX_BGRA8 or mipmaps or width % 4 or height % 4 or not width or not height
-            or len(tex) != TEX_HEADER + width * height * 4):
+    if fmt != TEX_BGRA8 or width % 4 or height % 4 or not width or not height:
         return None
     if header is None:
         header = tex[:9] + bytes([TEX_DXT5]) + tex[10:TEX_HEADER]
-    bgra = np.frombuffer(tex, dtype=np.uint8, offset=TEX_HEADER).reshape(height, width, 4)
-    return bytes(header[:TEX_HEADER]) + encode_dxt5(bgra)
+    if not mipmaps:
+        if len(tex) != TEX_HEADER + width * height * 4:
+            return None
+        bgra = np.frombuffer(tex, dtype=np.uint8, offset=TEX_HEADER).reshape(height, width, 4)
+        return bytes(header[:TEX_HEADER]) + encode_dxt5(bgra)
+
+    dims = _mip_dims(width, height, True)
+    if len(tex) != TEX_HEADER + sum(w * h * 4 for w, h in dims):
+        return None
+    pos = TEX_HEADER
+    parts = [bytes(header[:TEX_HEADER])]
+    for w, h in reversed(dims):
+        size = w * h * 4
+        mip = np.frombuffer(tex, dtype=np.uint8, count=size, offset=pos).reshape(h, w, 4)
+        pos += size
+        if w % 4 or h % 4:
+            mip = np.pad(mip, ((0, -h % 4), (0, -w % 4), (0, 0)), mode="edge")
+        parts.append(encode_dxt5(mip))
+    return b"".join(parts)

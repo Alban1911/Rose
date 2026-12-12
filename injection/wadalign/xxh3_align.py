@@ -1,10 +1,17 @@
-"""Closed-form O(1) suffix solver for XXH3_64 (unseeded, length > 240 bytes).
+"""Closed-form suffix solver for XXH3_64 (unseeded, lengths from 32 bytes).
 
 Given a byte prefix, a target total length, and a target 64-bit xxh3_64 digest,
 computes a suffix (e.g., inside a zstd skippable frame) such that:
     xxhash.xxh3_64_intdigest(prefix + suffix) == target_hash
 
-Two closed-form constructions are used, chosen from the chunk length:
+Five closed-form constructions are used, chosen from the chunk length:
+
+* small (total_len == 32, or 48 <= total_len <= 128):
+    The final 16 bytes, which no other round group reads, are solved directly.
+
+* mid   (129 <= total_len <= 240):
+    A disjoint 16-byte round window is solved, through the mid-size
+    construction's avalanche when it sits in the first eight rounds.
 
 * tail  (total_len - last_start >= 192):
     The four lane words at the start of the last partial block are solved
@@ -17,8 +24,9 @@ Two closed-form constructions are used, chosen from the chunk length:
     inverting it. Needed when the final 64-byte stripe would otherwise
     overlap the solved window.
 
-Both constructions rewrite exactly 32 bytes and leave the caller's prefix
-untouched. The prefix must end before the solved window.
+The tail, block and last32 constructions rewrite exactly 32 bytes, small and
+mid 16. Every construction leaves the caller's prefix untouched: the prefix
+must end before the solved window.
 """
 import argparse
 import os
@@ -57,7 +65,7 @@ XXH3_K_SECRET = bytes([
 ])
 
 
-def _acc_512(acc: list[int], data: bytes | bytearray, sec: bytes, start_lane: int = 0) -> None:
+def _acc_512(acc: list[int], data: bytes | bytearray | memoryview, sec: bytes, start_lane: int = 0) -> None:
     for i in range(start_lane, 8):
         dv = struct.unpack_from("<Q", data, i * 8)[0]
         sk = struct.unpack_from("<Q", sec, i * 8)[0]
@@ -73,26 +81,38 @@ _SHIFT32 = np.uint64(32)
 _SWAP = [1, 0, 3, 2, 5, 4, 7, 6]
 
 
-def _block_sums(buf: bytes | bytearray, first: int, last: int) -> list[list[int]]:
+_BLOCK_BATCH = 256  # 256 KiB of blocks per numpy pass
+
+
+def _iter_block_sums(buf: bytes | bytearray, first: int, last: int):
     """What the 16 stripes of each full block in [first, last) add to the 8 lanes.
 
     Within a block the stripes only add to the accumulator (the scramble comes
     at the block's end), so all of them are summed at once, with numpy's
-    wrapping 64-bit arithmetic: what _acc_512 does, stripe by stripe.
+    wrapping 64-bit arithmetic: what _acc_512 does, stripe by stripe. Blocks
+    are walked in batches, so a large buffer never makes one huge temporary.
     """
     if last <= first:
-        return []
-    data = np.frombuffer(memoryview(buf)[first * 1024:last * 1024], dtype="<u8").reshape(last - first, 16, 8)
-    dk = data ^ _STRIPE_KEYS
-    products = ((dk & _LOW32) * (dk >> _SHIFT32)).sum(axis=1, dtype=np.uint64)
-    plain = data.sum(axis=1, dtype=np.uint64)[:, _SWAP]
-    return (products + plain).tolist()
+        return
+    mv = memoryview(buf)
+    for start in range(first, last, _BLOCK_BATCH):
+        stop = min(start + _BLOCK_BATCH, last)
+        data = np.frombuffer(mv[start * 1024:stop * 1024], dtype="<u8").reshape(stop - start, 16, 8)
+        dk = data ^ _STRIPE_KEYS
+        products = ((dk & _LOW32) * (dk >> _SHIFT32)).sum(axis=1, dtype=np.uint64)
+        plain = data.sum(axis=1, dtype=np.uint64)[:, _SWAP]
+        yield from (products + plain).tolist()
+
+
+def _block_sums(buf: bytes | bytearray, first: int, last: int) -> list[list[int]]:
+    """All of _iter_block_sums, as a list."""
+    return list(_iter_block_sums(buf, first, last))
 
 
 def _accumulate_blocks(acc: list[int], buf: bytes | bytearray, first: int, last: int) -> None:
     """Run the full blocks [first, last) through *acc*: their stripes, then the scramble."""
     keys = struct.unpack_from("<8Q", XXH3_K_SECRET, 128)
-    for sums in _block_sums(buf, first, last):
+    for sums in _iter_block_sums(buf, first, last):
         for i in range(8):
             x = (acc[i] + sums[i]) & M64
             x ^= x >> 47
@@ -196,17 +216,18 @@ def _solve_tail(
     s0, s1 = plan
     _accumulate_blocks(acc, buf, 0, nb_blocks)
 
+    mv = memoryview(buf)
     nb_stripes = ((total_len - 1) - last_start) // 64
     for s in range(nb_stripes):
         # Lanes 0 and 1 of the chosen stripes are solved directly below.
         start_lane = 2 if s in (s0, s1) else 0
         _acc_512(
             acc,
-            buf[last_start + s * 64: last_start + (s + 1) * 64],
+            mv[last_start + s * 64: last_start + (s + 1) * 64],
             XXH3_K_SECRET[s * 8: s * 8 + 64],
             start_lane=start_lane,
         )
-    _acc_512(acc, buf[total_len - 64: total_len], XXH3_K_SECRET[121:185])
+    _acc_512(acc, mv[total_len - 64: total_len], XXH3_K_SECRET[121:185])
 
     target_mix0 = _target_mix(target_hash, total_len, acc)
     k0, k1 = struct.unpack_from("<QQ", XXH3_K_SECRET, 11)
@@ -249,11 +270,12 @@ def _solve_block(
     s1 = s0 + 1
 
     _accumulate_blocks(acc, buf, 0, nb_blocks - 1)
+    mv = memoryview(buf)
     bb = (nb_blocks - 1) * 1024
     for s in range(16):
         _acc_512(
             acc,
-            buf[bb + s * 64: bb + (s + 1) * 64],
+            mv[bb + s * 64: bb + (s + 1) * 64],
             XXH3_K_SECRET[s * 8: s * 8 + 64],
             start_lane=2 if s in (s0, s1) else 0,
         )
@@ -264,10 +286,10 @@ def _solve_block(
     for s in range(nb_stripes):
         _acc_512(
             acc,
-            buf[last_start + s * 64: last_start + (s + 1) * 64],
+            mv[last_start + s * 64: last_start + (s + 1) * 64],
             XXH3_K_SECRET[s * 8: s * 8 + 64],
         )
-    _acc_512(acc, buf[total_len - 64: total_len], XXH3_K_SECRET[121:185])
+    _acc_512(acc, mv[total_len - 64: total_len], XXH3_K_SECRET[121:185])
 
     target_mix0 = _target_mix(target_hash, total_len, acc)
     k0, k1 = struct.unpack_from("<QQ", XXH3_K_SECRET, 11)
@@ -324,9 +346,10 @@ def _solve_last32(
     """Solve the final 32 bytes (lanes 4..7 of the overlapping end stripe)."""
     _accumulate_blocks(acc, buf, 0, nb_blocks)
 
+    mv = memoryview(buf)
     nb_stripes = ((total_len - 1) - last_start) // 64
     for s in range(nb_stripes):
-        _acc_512(acc, buf[last_start + s * 64: last_start + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
+        _acc_512(acc, mv[last_start + s * 64: last_start + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
 
     off = total_len - 64
     sec = XXH3_K_SECRET[121:185]
@@ -368,18 +391,80 @@ def _solve_last32(
     struct.pack_into("<4Q", buf, off + 32, dv4, dv5, dv6, dv7)
 
 
+def _avalanche(h: int) -> int:
+    h ^= h >> 37
+    h = (h * AVALANCHE_PRIME) & M64
+    return h ^ (h >> 32)
+
+
+def _mix16(buf: bytes | bytearray | memoryview, off: int, sec_off: int) -> int:
+    d0, d1 = struct.unpack_from("<QQ", buf, off)
+    k0, k1 = struct.unpack_from("<QQ", XXH3_K_SECRET, sec_off)
+    return _mul128_fold64(d0 ^ k0, d1 ^ k1)
+
+
+def _solve_small(buf: bytearray, total_len: int, target_hash: int) -> None:
+    """Solve the disjoint final 16 bytes for total_len == 32 or 48 <= total_len <= 128."""
+    acc = (total_len * PRIME64_1) & M64
+    if total_len > 32:
+        if total_len > 64:
+            if total_len > 96:
+                acc = (acc + _mix16(buf, 48, 96) + _mix16(buf, total_len - 64, 112)) & M64
+            acc = (acc + _mix16(buf, 32, 64) + _mix16(buf, total_len - 48, 80)) & M64
+        acc = (acc + _mix16(buf, 16, 32) + _mix16(buf, total_len - 32, 48)) & M64
+    acc = (acc + _mix16(buf, 0, 0)) & M64
+    want = (_inv_avalanche(target_hash) - acc) & M64
+    k0, k1 = struct.unpack_from("<QQ", XXH3_K_SECRET, 16)
+    struct.pack_into("<QQ", buf, total_len - 16, want ^ k0, 1 ^ k1)
+
+
+def _solve_mid(buf: bytearray, total_len: int, target_hash: int) -> None:
+    """Solve a disjoint 16-byte round window for 129 <= total_len <= 240."""
+    nb = total_len // 16
+    slot_i = (total_len - 32) // 16
+    if slot_i >= 8:
+        acc = (total_len * PRIME64_1) & M64
+        for i in range(8):
+            acc = (acc + _mix16(buf, 16 * i, 16 * i)) & M64
+        acc = _avalanche(acc)
+        for i in range(8, nb):
+            if i != slot_i:
+                acc = (acc + _mix16(buf, 16 * i, 16 * (i - 8) + 3)) & M64
+        acc = (acc + _mix16(buf, total_len - 16, 119)) & M64
+        want = (_inv_avalanche(target_hash) - acc) & M64
+        k0, k1 = struct.unpack_from("<QQ", XXH3_K_SECRET, 16 * (slot_i - 8) + 3)
+        struct.pack_into("<QQ", buf, 16 * slot_i, want ^ k0, 1 ^ k1)
+    else:
+        tail_sum = 0
+        for i in range(8, nb):
+            tail_sum = (tail_sum + _mix16(buf, 16 * i, 16 * (i - 8) + 3)) & M64
+        tail_sum = (tail_sum + _mix16(buf, total_len - 16, 119)) & M64
+        want_mid = _inv_avalanche((_inv_avalanche(target_hash) - tail_sum) & M64)
+        head_sum = (total_len * PRIME64_1) & M64
+        for i in range(8):
+            if i != slot_i:
+                head_sum = (head_sum + _mix16(buf, 16 * i, 16 * i)) & M64
+        want = (want_mid - head_sum) & M64
+        k0, k1 = struct.unpack_from("<QQ", XXH3_K_SECRET, 16 * slot_i)
+        struct.pack_into("<QQ", buf, 16 * slot_i, want ^ k0, 1 ^ k1)
+
+
 def choose_construction(prefix_len: int, total_len: int) -> str | None:
-    """Return "tail", "block", "last32", or None for an unusable length."""
-    if total_len <= 240:
+    """Return "small", "mid", "tail", "block", "last32", or None for an unusable length."""
+    if total_len > 240:
+        nb_blocks = (total_len - 1) // 1024
+        last_start = nb_blocks * 1024
+        if _tail_plan(total_len, last_start, prefix_len) is not None:
+            return "tail"
+        if _block_ok(total_len, nb_blocks, prefix_len):
+            return "block"
+        if _last32_ok(total_len, prefix_len):
+            return "last32"
         return None
-    nb_blocks = (total_len - 1) // 1024
-    last_start = nb_blocks * 1024
-    if _tail_plan(total_len, last_start, prefix_len) is not None:
-        return "tail"
-    if _block_ok(total_len, nb_blocks, prefix_len):
-        return "block"
-    if _last32_ok(total_len, prefix_len):
-        return "last32"
+    if 129 <= total_len <= 240:
+        return "mid" if 0 <= prefix_len <= ((total_len - 32) // 16) * 16 else None
+    if total_len == 32 or 48 <= total_len <= 128:
+        return "small" if 0 <= prefix_len <= total_len - 16 else None
     return None
 
 
@@ -404,11 +489,12 @@ def solve_xxh3_64_at_block(
     acc = _acc_init()
     _accumulate_blocks(acc, out, 0, solve_block)
 
+    mv = memoryview(out)
     base = solve_block * 1024
     for s in range(16):
         _acc_512(
             acc,
-            out[base + s * 64: base + (s + 1) * 64],
+            mv[base + s * 64: base + (s + 1) * 64],
             XXH3_K_SECRET[s * 8: s * 8 + 64],
             start_lane=2 if s in (0, 1) else 0,
         )
@@ -416,7 +502,7 @@ def solve_xxh3_64_at_block(
     _scramble(acc, XXH3_K_SECRET[128:192])
 
     block_deltas: list[tuple[int, int]] = []
-    for d in _block_sums(out, solve_block + 1, nb_blocks):
+    for d in _iter_block_sums(out, solve_block + 1, nb_blocks):
         for i in range(8):
             acc[i] = (acc[i] + d[i]) & M64
         block_deltas.append((d[0], d[1]))
@@ -425,8 +511,8 @@ def solve_xxh3_64_at_block(
     tail_d = [0] * 8
     nb_stripes = ((total_len - 1) - last_start) // 64
     for s in range(nb_stripes):
-        _acc_512(tail_d, out[last_start + s * 64: last_start + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
-    _acc_512(tail_d, out[total_len - 64: total_len], XXH3_K_SECRET[121:185])
+        _acc_512(tail_d, mv[last_start + s * 64: last_start + (s + 1) * 64], XXH3_K_SECRET[s * 8: s * 8 + 64])
+    _acc_512(tail_d, mv[total_len - 64: total_len], XXH3_K_SECRET[121:185])
     for i in range(8):
         acc[i] = (acc[i] + tail_d[i]) & M64
 
@@ -454,36 +540,55 @@ def solve_xxh3_64_suffix(
     total_len: int,
     target_hash: int,
     filler: bytes | None = None,
+    *,
+    zero_filler: bool = False,
 ) -> bytes:
-    """Return a `total_len`-byte buffer starting with `prefix` whose xxh3_64 equals `target_hash`."""
-    if total_len <= 240:
-        raise ValueError("total_len must be > 240 bytes")
-    nb_blocks = (total_len - 1) // 1024
-    last_start = nb_blocks * 1024
-    tail = total_len - last_start
+    """Return a `total_len`-byte buffer starting with `prefix` whose xxh3_64 equals `target_hash`.
 
-    if filler is None:
-        buf = bytearray(prefix) + bytearray(os.urandom(total_len - len(prefix)))
-    else:
-        if len(prefix) + len(filler) != total_len:
-            raise ValueError("len(prefix) + len(filler) must equal total_len")
-        buf = bytearray(prefix) + bytearray(filler)
-
-    acc = _acc_init()
+    `filler` gives the bytes after the prefix; without it they are random, or
+    zeros when `zero_filler` is set (the solver then only writes its window).
+    """
     mode = choose_construction(len(prefix), total_len)
-    if mode == "tail":
-        plan = _tail_plan(total_len, last_start, len(prefix))
-        assert plan is not None
-        _solve_tail(acc, buf, total_len, target_hash, nb_blocks, last_start, plan)
-    elif mode == "block":
-        _solve_block(acc, buf, total_len, target_hash, nb_blocks, last_start, len(prefix))
-    elif mode == "last32":
-        _solve_last32(acc, buf, total_len, target_hash, nb_blocks, last_start)
-    else:
+    if mode is None:
+        nb_blocks = (total_len - 1) // 1024
+        last_start = nb_blocks * 1024
+        tail = total_len - last_start
         raise ValueError(
             f"No closed-form window fits a {total_len}-byte chunk with a "
             f"{len(prefix)}-byte prefix (tail {tail} bytes, {nb_blocks} full blocks)."
         )
+
+    buf = bytearray(total_len)
+    if filler is not None:
+        if len(prefix) + len(filler) != total_len:
+            raise ValueError("len(prefix) + len(filler) must equal total_len")
+        buf[:len(prefix)] = prefix
+        buf[len(prefix):] = filler
+    elif zero_filler:
+        buf[:len(prefix)] = prefix
+    else:
+        buf[:len(prefix)] = prefix
+        buf[len(prefix):] = os.urandom(total_len - len(prefix))
+
+    acc = _acc_init()
+    if mode == "small":
+        _solve_small(buf, total_len, target_hash)
+    elif mode == "mid":
+        _solve_mid(buf, total_len, target_hash)
+    elif mode == "tail":
+        nb_blocks = (total_len - 1) // 1024
+        last_start = nb_blocks * 1024
+        plan = _tail_plan(total_len, last_start, len(prefix))
+        assert plan is not None
+        _solve_tail(acc, buf, total_len, target_hash, nb_blocks, last_start, plan)
+    elif mode == "block":
+        nb_blocks = (total_len - 1) // 1024
+        last_start = nb_blocks * 1024
+        _solve_block(acc, buf, total_len, target_hash, nb_blocks, last_start, len(prefix))
+    else:  # last32
+        nb_blocks = (total_len - 1) // 1024
+        last_start = nb_blocks * 1024
+        _solve_last32(acc, buf, total_len, target_hash, nb_blocks, last_start)
     return bytes(buf)
 
 

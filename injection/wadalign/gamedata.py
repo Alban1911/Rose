@@ -19,8 +19,8 @@ What is applied here, as LTK Manager applies it with no class schema:
   class the BIN holds, then its set applied as its entry edits; an object
   removed after the entry edits.
 
-.ptch override files are not applied yet: each is reported, and the rest of
-the edit still applies.
+Binary .ptch overrides are applied before a module’s declarative edits when
+an override reader is supplied.
 A property the BIN does not have is created only when a pin, a struct pin or
 a reference says its type (LTK Manager reads it from its schema).
 """
@@ -60,6 +60,7 @@ from .bintree import (
     Field,
     Struct,
     Value,
+    _read_value,
     clone,
     decode_object,
     encode_object,
@@ -69,6 +70,7 @@ from .propbin import PropBin
 
 log = get_logger()
 
+_MAX_OVERRIDE_BYTES = 64 * 1024 * 1024
 _HASH8 = re.compile(r"^0x[0-9a-fA-F]{8}$")
 _HASH16 = re.compile(r"^0x[0-9a-fA-F]{16}$")
 _CHUNK = re.compile(r"^[0-9a-fA-F]{16}$")
@@ -605,11 +607,161 @@ class Coercer:
 # ------------------------------------------------------------------ applying
 
 @dataclass
+class PtchRecord:
+    object_hash: int
+    path: str
+    value: Value
+
+
+@dataclass
+class PtchData:
+    deleted: List[int]
+    objects: List[Tuple[int, bytes]]
+    patches: List[PtchRecord]
+
+
+def parse_ptch(data: bytes) -> PtchData:
+    if len(data) > _MAX_OVERRIDE_BYTES:
+        raise ValueError("override file exceeds size limit")
+    if len(data) < 16 or data[:4] != b"PTCH":
+        raise ValueError("not a PTCH file")
+    pos = 4
+
+    def u32():
+        nonlocal pos
+        if pos + 4 > len(data):
+            raise ValueError("truncated PTCH")
+        value = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        return value
+
+    def hashes():
+        nonlocal pos
+        count = u32()
+        if count > 100_000 or pos + count * 4 > len(data):
+            raise ValueError("invalid PTCH hash count")
+        values = list(struct.unpack_from(f"<{count}I", data, pos))
+        pos += count * 4
+        return values
+
+    version = u32()
+    if version != 1:
+        raise ValueError(f"unsupported PTCH version {version}")
+    deleted = hashes()
+    if data[pos:pos + 4] != b"PROP":
+        raise ValueError("missing PROP section in PTCH")
+    pos += 4
+    prop_version = u32()
+    if not 1 <= prop_version <= 3:
+        raise ValueError(f"unsupported PROP version {prop_version}")
+    if prop_version >= 2:
+        deps = u32()
+        if deps:
+            raise ValueError(f"PTCH cannot declare dependencies ({deps})")
+
+    objects = []
+    for class_hash in hashes():
+        size = u32()
+        if size < 6 or pos + size > len(data):
+            raise ValueError("invalid PTCH object size")
+        # A field needs its four-byte name and one-byte kind even when its
+        # payload is empty. Do not interpret otherwise opaque replacements.
+        nfields = struct.unpack_from("<H", data, pos + 4)[0]
+        if nfields > (size - 6) // 5:
+            raise ValueError("PTCH object cannot fit its declared field headers")
+        objects.append((class_hash, data[pos:pos + size]))
+        pos += size
+
+    patches = []
+    for _ in range(u32() if prop_version >= 3 else 0):
+        obj_hash, size = u32(), u32()
+        end = pos + size
+        if size < 3 or end > len(data):
+            raise ValueError("invalid PTCH record size")
+        kind, path_len = struct.unpack_from("<BH", data, pos)
+        cur = pos + 3 + path_len
+        if cur > end:
+            raise ValueError("truncated PTCH path")
+        path = data[pos + 3:cur].decode("utf-8")
+        width = 4
+        if kind == HASH:
+            width = end - cur
+        elif kind == OPTION and cur + 2 <= end:
+            item, count = data[cur:cur + 2]
+            if count > 1:
+                raise ValueError("a PTCH option holds at most one value")
+            if item == HASH and count == 1:
+                width = end - cur - 2
+        if width not in (4, 8):
+            raise ValueError(f"invalid PTCH hash width {width}")
+        # A short value must not read succeeding records before we detect it.
+        payload = memoryview(data)[cur:end]
+        val, used = _read_value(payload, 0, kind, width)
+        if used != len(payload):
+            raise ValueError(f"PTCH record size mismatch ({used} != {len(payload)})")
+        patches.append(PtchRecord(obj_hash, path, val))
+        pos = end
+    return PtchData(deleted, objects, patches)
+
+
+def _validate_override_path(rel_path: str) -> str:
+    if not isinstance(rel_path, str) or not rel_path.lower().endswith(".ptch") or "\\" in rel_path:
+        raise ValueError(f"invalid override path {rel_path!r}")
+    parts = rel_path.split("/")
+    if ":" in parts[0] or len(parts[-1]) == 5 or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"invalid override path {rel_path!r}")
+    return rel_path
+
+
+def make_override_reader(path: Path) -> Callable[[str, str], Optional[bytes]]:
+    from utils.core.modpkg import ModPackage, is_modpkg
+
+    if is_modpkg(path):
+        def read_package(layer: str, rel_path: str) -> Optional[bytes]:
+            wanted = _validate_override_path(rel_path).lower()
+            with ModPackage.open(path) as pkg:
+                for rec in pkg.records:
+                    if rec.wad_index != 0xFFFFFFFF or rec.layer_index == 0xFFFFFFFF:
+                        continue
+                    if (pkg.layers[rec.layer_index][0].lower() == layer.lower() and
+                            pkg.paths[rec.path_index].replace("\\", "/").lower() == wanted):
+                        if rec.uncompressed_size > _MAX_OVERRIDE_BYTES:
+                            raise ValueError("override file exceeds size limit")
+                        return pkg.read(rec)
+            return None
+
+        return read_package
+
+    def read_zip(layer: str, rel_path: str) -> Optional[bytes]:
+        wanted = f"meta/game_data/{layer.lower()}/{_validate_override_path(rel_path).lower()}"
+        with zipfile.ZipFile(path) as archive:
+            # Use entries from this archive snapshot, not getinfo(name):
+            # name lookup silently selects the last of two identical names.
+            matches = (entry for entry in archive.infolist()
+                       if entry.filename.replace("\\", "/").lower() == wanted)
+            info = next(matches, None)
+            if info is None:
+                return None
+            if next(matches, None) is not None:
+                raise ValueError(f"ambiguous duplicate override entry {rel_path!r}")
+            if info.file_size > _MAX_OVERRIDE_BYTES:
+                raise ValueError("override file exceeds size limit")
+            with archive.open(info) as fh:
+                data = fh.read(_MAX_OVERRIDE_BYTES + 1)
+            if len(data) > _MAX_OVERRIDE_BYTES:
+                raise ValueError("override file exceeds size limit")
+            return data
+
+    return read_zip
+
+
+@dataclass
 class Report:
     properties: int = 0
     links: int = 0
     objects: int = 0  # created and removed
     skipped: List[str] = field(default_factory=list)
+    records: int = 0
 
     def skip(self, where: str, why) -> None:
         self.skipped.append(f"{where}: {why}")
@@ -624,11 +776,13 @@ def _sign(key: str) -> Tuple[str, str]:
 class Editor:
     """Applies the edits of one BIN, reading references from the game's copies."""
 
-    def __init__(self, data: bytes, read_entry: Callable[[int], Optional[BinObject]], report: Report):
+    def __init__(self, data: bytes, read_entry: Callable[[int], Optional[BinObject]], report: Report,
+                 read_override: Optional[Callable[[str, str], Optional[bytes]]] = None):
         self.pb = PropBin.parse(data)
         self.index = {self.pb.object_path(i): i for i in range(self.pb.object_count)}
         self.decoded: Dict[int, BinObject] = {}
         self.dropped: set = set()  # the positions of the objects removed
+        self.read_override = read_override
         self.read_entry = read_entry
         self.report = report
         self.coercer = Coercer(self._read_ref)
@@ -657,7 +811,9 @@ class Editor:
             self.decoded[h] = decode_object(self.pb.classes[i], self.pb.objects[i])
         return self.decoded[h]
 
-    def apply(self, body: dict, where: str) -> None:
+    def apply(self, body: dict, where: str, layer: str = "") -> None:
+        if "overrides" in body:
+            self._overrides(body["overrides"], where, layer)
         # The objects it creates first (each with its set), then the entry
         # edits, then the objects it removes
         removals = self._create(body["objects"], where) if "objects" in body else []
@@ -666,12 +822,73 @@ class Editor:
                 self._links(value, add=True, where=where)
             elif key == "-links":
                 self._links(value, add=False, where=where)
-            elif key == "overrides":
-                self.report.skip(f"{where} {key}", "not supported yet")
-            elif key != "objects":
+            elif key not in ("objects", "overrides"):
                 self.entry(key, value, where)
         for name in removals:
             self._remove_object(name, where)
+
+    def _overrides(self, overrides, where: str, layer: str) -> None:
+        label = f"{where} overrides"
+        if isinstance(overrides, str):
+            overrides = [overrides]
+        if not isinstance(overrides, list):
+            self.report.skip(label, f"OverrideInvalid: {overrides!r}")
+            return
+        for path in overrides:
+            if not isinstance(path, str):
+                self.report.skip(label, f"OverrideInvalid: {path!r}")
+                continue
+            source = f"{label} {path}"
+            try:
+                _validate_override_path(path)
+            except ValueError as e:
+                self.report.skip(source, f"OverrideInvalid: {e}")
+                continue
+            try:
+                blob = self.read_override(layer, path) if self.read_override is not None else None
+            except (OSError, ValueError, zipfile.BadZipFile):
+                blob = None
+            if blob is None:
+                self.report.skip(source, "OverrideUnreadable")
+                continue
+            try:
+                ptch = parse_ptch(blob)
+            except (ValueError, BinTreeError, struct.error) as e:
+                self.report.skip(source, f"OverrideInvalid: {e}")
+                continue
+            self._apply_override(ptch, source)
+
+    def _apply_override(self, ptch: PtchData, source: str) -> None:
+        deleted = set(ptch.deleted)
+        for h in ptch.deleted:
+            if h in self.index:
+                self.dropped.add(self.index.pop(h))
+                self.decoded.pop(h, None)
+                self.report.objects += 1
+        for class_hash, blob in ptch.objects:
+            h = struct.unpack_from("<I", blob)[0]
+            if h in deleted:
+                continue
+            if h in self.index:
+                i = self.index[h]
+                self.pb.classes[i], self.pb.objects[i] = class_hash, blob
+                self.decoded.pop(h, None)
+            else:
+                self.index[h] = len(self.pb.objects)
+                self.pb.classes.append(class_hash)
+                self.pb.objects.append(blob)
+            self.report.objects += 1
+        for i, record in enumerate(ptch.patches):
+            try:
+                obj = self._object(record.object_hash)
+                if obj is None:
+                    self.report.skip(f"{source}[{i}]", f"OverrideRecordSkipped: MissingObject {record.object_hash:#010x}")
+                    continue
+                _, put = _locate(obj, parse_path(record.path))
+                put(clone(record.value))
+                self.report.records += 1
+            except (Skip, BinTreeError) as e:
+                self.report.skip(f"{source}[{i}]", f"OverrideRecordSkipped: {e}")
 
     # -- object edits
 
@@ -919,21 +1136,23 @@ def _rewrite_own_path(obj: BinObject, source: str, source_hash: int, name: str, 
             f.value = Value(STRING, name.encode("utf-8"))
 
 
-def apply_edits(data: bytes, bodies: Iterable[Tuple[str, dict]],
-                read_entry: Callable[[int], Optional[BinObject]]) -> Tuple[bytes, Report]:
+def apply_edits(data: bytes, bodies: Iterable[Tuple],
+                read_entry: Callable[[int], Optional[BinObject]],
+                read_override: Optional[Callable[[str, str], Optional[bytes]]] = None) -> Tuple[bytes, Report]:
     """*data* (a BIN) with each body applied in order, and what applied.
 
-    *bodies* are (where, edit body) pairs, where naming the module for the
+    *bodies* are (where, edit body) pairs or (where, edit body, layer) triples for the
     report. *read_entry* gives the game's own copy of an object by its hash,
     for references (None when the game has no such object).
     """
     report = Report()
-    editor = Editor(data, read_entry, report)
-    for where, body in bodies:
+    editor = Editor(data, read_entry, report, read_override)
+    for batch in bodies:
+        where, body, layer = (*batch, "") if len(batch) == 2 else batch
         if not isinstance(body, dict):
             report.skip(where, "an edit is a mapping")
             continue
-        editor.apply(body, where)
-    if not report.properties and not report.links and not report.objects:
+        editor.apply(body, where, layer)
+    if not report.properties and not report.links and not report.objects and not report.records:
         return data, report
     return editor.to_bytes(), report
