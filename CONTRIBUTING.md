@@ -234,8 +234,6 @@ Friends share a room on the party relay (`relay-worker/`), a Cloudflare Worker w
 - **Blocked networks.** Some networks block only some of the relay's addresses (Spanish ISPs drop Cloudflare IP ranges during LaLiga matches). Rose tries the address that worked last, then the system resolver's, then DNS-over-HTTPS answers, keeping the hostname for TLS (`party/network/relay_addresses.py`).
 - **Relay URL.** Read from the gitignored `party/network/relay_config.py`, or the `ROSE_RELAY_URL` environment variable.
 
-The STUN and UDP modules in `party/network/` are left from an earlier peer-to-peer design and are no longer used.
-
 ## Code map
 
 | Path | Content |

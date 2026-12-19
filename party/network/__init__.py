@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Party Mode Network - P2P networking components
+Party Mode Network - the relay client and its address fallbacks
 """
 
-from .stun_client import StunClient
-from .udp_transport import UDPTransport
 from .peer_connection import PeerConnection
 
-__all__ = ["StunClient", "UDPTransport", "PeerConnection"]
+__all__ = ["PeerConnection"]
