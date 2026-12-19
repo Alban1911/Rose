@@ -103,6 +103,47 @@ class ApplyTests(BackendCase):
         self.builder(placed())
         self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
         self.backend.store.apply.assert_not_called()
+        self.assertEqual(self.codes(), ["INJECTION_GAME_RUNNING"])
+
+    def test_a_build_stopped_by_rose_is_not_reported_as_a_started_game(self):
+        self.game_running([])
+        self.builder(placed())
+        self.assertFalse(self.backend.apply_mods(self.mods, ["1001"], stop_callback=lambda: True))
+        self.backend.store.apply.assert_not_called()
+        self.assertEqual(self.codes(), [])
+
+    def test_a_write_the_game_cancelled_is_reported_as_a_started_game(self):
+        pids = iter([[], [], [4242]])
+        self.game_running(lambda *_: next(pids, [4242]))
+        self.builder(placed())
+
+        def write(patch, **kw):
+            if kw["cancelled"]():
+                raise backend_module.PatchError("cancelled: the game started, or the injection was stopped")
+
+        self.backend.store.apply.side_effect = write
+        self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertEqual(self.codes(), ["INJECTION_GAME_RUNNING"])
+
+    def test_a_file_the_starting_game_holds_is_not_blamed_on_another_program(self):
+        pids = iter([[], [], [4242]])
+        self.game_running(lambda *_: next(pids, [4242]))
+        self.builder(placed())
+
+        def write(patch, **kw):
+            kw["cancelled"]()  # the open's retry sees the game
+            raise backend_module.WadLocked("Annie.wad.client is in use by another program")
+
+        self.backend.store.apply.side_effect = write
+        self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertEqual(self.codes(), ["INJECTION_GAME_RUNNING"])
+
+    def test_a_file_another_program_holds_is_still_reported_as_locked(self):
+        self.game_running([])
+        self.builder(placed())
+        self.backend.store.apply.side_effect = backend_module.WadLocked("Annie.wad.client is in use by another program")
+        self.assertFalse(self.backend.apply_mods(self.mods, ["1001"]))
+        self.assertEqual(self.codes(), ["INJECTION_FILES_LOCKED"])
 
     def test_the_write_is_cancelled_if_the_game_appears(self):
         pids = iter([[], [], [4242]])

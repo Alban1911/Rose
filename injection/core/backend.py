@@ -396,6 +396,15 @@ def _report_leftover_game(error: Exception) -> None:
     )
 
 
+def _report_game_started() -> None:
+    report_issue(
+        "INJECTION_GAME_RUNNING",
+        "warning",
+        "Injection failed: the game had already started.",
+        hint="Retry next game. If it keeps happening, raise the Injection Threshold in Settings.",
+    )
+
+
 def _report_repair(error: Exception) -> None:
     report_issue(
         "GAME_FILES_NEED_REPAIR",
@@ -602,12 +611,7 @@ class WadAlignBackend:
                 return False
             if game.may_run():
                 log.warning("[BACKEND] The game is already running (or may be): its files cannot be changed now")
-                report_issue(
-                    "INJECTION_GAME_RUNNING",
-                    "warning",
-                    "Injection failed: the game had already started.",
-                    hint="Retry next game. If it keeps happening, raise the Injection Threshold in Settings.",
-                )
+                _report_game_started()
                 return False
             # The build reads the game's files: they must be the game's own
             try:
@@ -652,6 +656,8 @@ class WadAlignBackend:
             if cancelled():
                 log.warning("[BACKEND] The game started (or the injection was stopped) during the build: "
                             "nothing applied")
+                if game.may_run():
+                    _report_game_started()
                 return False
             try:
                 try:
@@ -670,6 +676,10 @@ class WadAlignBackend:
                 if leftovers:
                     _report_leftover_game(e)
                     return False
+                if game.may_run():
+                    # The game opened the file itself: it started during the write
+                    _report_game_started()
+                    return False
                 report_issue(
                     "INJECTION_FILES_LOCKED",
                     "warning",
@@ -680,6 +690,8 @@ class WadAlignBackend:
                 return False
             except PatchError as e:
                 log.error(f"[BACKEND] Could not apply the patch: {e}")
+                if game.may_run():
+                    _report_game_started()
                 return False
             except Exception as e:  # noqa: BLE001
                 log.error(f"[BACKEND] Applying the patch failed: {e}", exc_info=True)
