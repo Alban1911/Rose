@@ -251,20 +251,24 @@ class SkinCollector:
         members: list,
         my_summoner_id: int,
         team_champions: Dict[int, int],
-        team_champion_ids: Optional[Set[int]] = None,
+        match_champion_ids: Optional[Set[int]] = None,
         my_champion_id: Optional[int] = None,
     ) -> List[PartySkinData]:
-        """Collect skins from relay room members for injection.
+        """Collect skins from relay room members for injection, teammates and
+        opponents alike.
 
         When champion select data is available, members whose champion isn't
-        on our team are skipped. A champion never gets a second skin (ours
-        included): two mods for the same champion conflict.
+        in this match (neither team) are skipped: they are in a different
+        lobby or game than us. A champion never gets a second skin (ours
+        included): two mods for the same champion conflict, so only one of
+        two members who picked the same champion (mirror mode, a custom
+        game with duplicates) is applied.
 
         Args:
             members: List of member dicts from the relay (each has summoner_id, skin, etc.)
             my_summoner_id: Our summoner ID (to exclude ourselves)
             team_champions: Mapping of summoner_id -> champion_id
-            team_champion_ids: Every champion picked on our team
+            match_champion_ids: Every champion picked in this match, both teams
             my_champion_id: Our own champion
 
         Returns:
@@ -287,8 +291,8 @@ class SkinCollector:
             if not champion_id or not skin_id:
                 continue
 
-            if team_champion_ids and champion_id not in team_champion_ids:
-                log.info(f"[SKIN_COLLECT] Skipping {name}: champion {champion_id} is not on our team")
+            if match_champion_ids and champion_id not in match_champion_ids:
+                log.info(f"[SKIN_COLLECT] Skipping {name}: champion {champion_id} is not in this match")
                 continue
             expected = team_champions.get(sid)
             if expected and expected != champion_id:
