@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from party.core import party_storage
 from party.core.party_manager import PartyManager
 from party.discovery import custom_mods
+from party.discovery.lobby_matcher import LobbyMatcher
 from party.discovery.skin_collector import PartySkinData, SkinCollector
 from party.integration.injection_hook import PartyInjectionHook
 from injection.mods.mod_facts import compute_mod_hashes
@@ -374,14 +375,14 @@ class SkinCollectorSelectionTests(unittest.TestCase):
 
 
 class SkinCollectorInjectionTests(unittest.TestCase):
-    def collect(self, members, team_champions=None, team_champion_ids=None, my_champion_id=None):
+    def collect(self, members, team_champions=None, match_champion_ids=None, my_champion_id=None):
         with patch("party.discovery.skin_collector.find_local_mod", return_value=None):
             skins = SkinCollector(make_state()).collect_relay_skins(
-                members, 1, team_champions or {}, team_champion_ids, my_champion_id
+                members, 1, team_champions or {}, match_champion_ids, my_champion_id
             )
         return [(s.summoner_name, s.champion_id, s.skin_id) for s in skins]
 
-    def test_only_teammates_and_one_skin_per_champion(self):
+    def test_only_this_match_and_one_skin_per_champion(self):
         members = [
             member(1, "Me", 103, 103001),
             member(2, "Mate", 11, 11002),
@@ -394,10 +395,23 @@ class SkinCollectorInjectionTests(unittest.TestCase):
         skins = self.collect(
             members,
             team_champions={2: 11, 5: 99},
-            team_champion_ids={103, 11, 99, 64},
+            match_champion_ids={103, 11, 99, 64},
             my_champion_id=103,
         )
         self.assertEqual(skins, [("Mate", 11, 11002)])
+
+    def test_an_opponents_skin_is_collected_too(self):
+        # issue #636: a friend on the enemy team is only told apart from one
+        # in a different match/lobby by match_champion_ids, which now covers
+        # both teams - not from which team they're on.
+        members = [member(2, "Foe", 22, 22003)]
+        skins = self.collect(
+            members,
+            team_champions={},
+            match_champion_ids={103, 22},
+            my_champion_id=103,
+        )
+        self.assertEqual(skins, [("Foe", 22, 22003)])
 
     def test_everything_when_champion_select_is_unknown(self):
         members = [member(2, "A", 11, 11002), member(3, "B", 22, 22003)]
@@ -410,6 +424,35 @@ class SkinCollectorInjectionTests(unittest.TestCase):
     def test_default_skins_are_skipped(self):
         members = [member(2, "A", 11, 11000), member(3, "B", 22, 22000, is_custom=True, custom_mod_content_hash="abc")]
         self.assertEqual(self.collect(members), [])
+
+
+class LobbyMatcherTeamInfoTests(unittest.TestCase):
+    """issue #636: get_team_info() must cover both teams, not just ours,
+    so a party member on the enemy team isn't mistaken for one in another
+    match/lobby entirely."""
+
+    def matcher(self, session):
+        lcu = Mock()
+        lcu.session = session
+        return LobbyMatcher(lcu, make_state())
+
+    def test_champions_from_both_teams_are_returned(self):
+        matcher = self.matcher({
+            "myTeam": [{"summonerId": 1, "championId": 103}],
+            "theirTeam": [{"summonerId": 2, "championId": 22}],
+        })
+        mapping, champions = matcher.get_team_info()
+        self.assertEqual(champions, {103, 22})
+        self.assertEqual(mapping, {1: 103, 2: 22})
+
+    def test_a_hidden_enemy_summoner_id_is_left_out_of_the_mapping(self):
+        matcher = self.matcher({
+            "myTeam": [{"summonerId": 1, "championId": 103}],
+            "theirTeam": [{"summonerId": 0, "championId": 22}],
+        })
+        mapping, champions = matcher.get_team_info()
+        self.assertEqual(champions, {103, 22})
+        self.assertEqual(mapping, {1: 103})
 
 
 class MergedMembersTests(unittest.TestCase):

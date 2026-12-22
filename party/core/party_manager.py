@@ -280,17 +280,18 @@ class PartyManager:
         await self._publish_state()
 
     def get_party_skins(self) -> List[PartySkinData]:
-        """Get friends' skin selections for injection (last known ones while reconnecting)."""
+        """Get friends' skin selections for injection (last known ones while
+        reconnecting), teammates and opponents alike."""
         if not self.enabled or not self._lobby_matcher or not self._skin_collector:
             return []
 
-        team_champions, team_champion_ids = self._lobby_matcher.get_team_info()
+        team_champions, match_champion_ids = self._lobby_matcher.get_team_info()
 
         return self._skin_collector.collect_relay_skins(
             members=[member for member, _ in self._merged_members().values()],
             my_summoner_id=self.party_state.my_summoner_id,
             team_champions=team_champions,
-            team_champion_ids=team_champion_ids,
+            match_champion_ids=match_champion_ids,
             my_champion_id=self.state.locked_champ_id or self.state.hovered_champ_id,
         )
 

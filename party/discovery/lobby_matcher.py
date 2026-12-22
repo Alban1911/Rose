@@ -177,12 +177,12 @@ class LobbyMatcher:
         return matched
 
     def get_team_info(self) -> Tuple[Dict[int, int], Set[int]]:
-        """Get our champion select team
+        """Get this champion select's teams
 
         Returns:
             (summoner_id -> champion_id for players whose name is visible,
-             every champion ID picked on our team). Both are empty outside
-             champion select.
+             every champion ID picked in the match, both teams). Both are
+             empty outside champion select.
         """
         mapping = {}
         champions = set()
@@ -192,16 +192,19 @@ class LobbyMatcher:
             if not session or not isinstance(session, dict):
                 return mapping, champions
 
-            my_team = session.get("myTeam", [])
-            if isinstance(my_team, list):
-                for player in my_team:
+            for key in ("myTeam", "theirTeam"):
+                team = session.get(key, [])
+                if not isinstance(team, list):
+                    continue
+                for player in team:
                     if not isinstance(player, dict):
                         continue
                     champion_id = int(player.get("championId") or 0)
                     if not champion_id:
                         continue
                     champions.add(champion_id)
-                    # Hidden names (anonymous champ select) report summonerId 0
+                    # Hidden names (anonymous champ select, or the enemy
+                    # team outside a custom game) report summonerId 0
                     summoner_id = int(player.get("summonerId") or 0)
                     if summoner_id:
                         mapping[summoner_id] = champion_id
