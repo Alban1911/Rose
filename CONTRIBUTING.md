@@ -190,6 +190,7 @@ Pengu Loader is vendored in `vendor/PenguLoader-1.1.6/` and built with Rose.
 | `ROSE-PartyMode` | Party Mode panel in the lobby and champion select |
 | `ROSE-SettingsPanel` | Rose's settings: the injection threshold, Manage custom mods (adding, deleting and refreshing mods), Patch notes and the Troubleshooting panel |
 | `ROSE-I18n` | Translations, in `locales/<language>.json` |
+| `ROSE-IconUnlock` | Preview and pick any summoner icon, owned or not, in your own client only (nothing is sent to Riot) |
 | `ROSE-Jade` | Client customization (borders, banners, icons, titles). Shipped disabled (`index.js_`) |
 
 The Python `ui/` package is headless: it keeps chroma, random and historic state for these plugins.
