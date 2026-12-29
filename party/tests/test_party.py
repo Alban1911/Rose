@@ -17,6 +17,7 @@ from party.integration.injection_hook import PartyInjectionHook
 from injection.mods.mod_facts import compute_mod_hashes
 from injection.mods.mod_files import ModFiles
 from party.protocol.token_codec import PartyToken, create_token
+from state.core.selection import read_selection
 
 
 def make_state(**overrides):
@@ -355,6 +356,23 @@ class SkinCollectorSelectionTests(unittest.TestCase):
         collector.freeze_my_selection(1, "Me")
         state.selected_custom_mod = None
         self.assertEqual(collector.get_my_selection(1, "Me").custom_mod_path, "skins/103000/Mod")
+
+    def test_friends_get_the_selection_the_injection_took(self):
+        """The dice clicked right after the threshold does not change it"""
+        state = make_state(champ_select_generation=3)
+        taken = read_selection(state)
+        state.random_mode_active, state.random_skin_id = True, 103020
+        collector = SkinCollector(state)
+        collector.freeze_my_selection(1, "Me", taken)
+        self.assertEqual(collector.get_my_selection(1, "Me").skin_id, 103001)
+
+    def test_the_custom_mod_is_shared_with_the_dices_skin(self):
+        # The injection applies it whatever skin the dice picked
+        self.assertEqual(
+            self.pick(random_mode_active=True, random_skin_id=103020, selected_custom_mod={
+                "skin_id": 103001, "champion_id": 103, "relative_path": "skins/103000/Mod"}),
+            (103020, None, "skins/103000/Mod"),
+        )
 
     def test_no_champion_no_selection(self):
         self.assertIsNone(self.pick(locked_champ_id=None))

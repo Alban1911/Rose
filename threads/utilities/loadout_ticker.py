@@ -9,6 +9,7 @@ import time
 import threading
 from lcu import LCU
 from state import SharedState
+from state.core.selection import Selection, read_selection
 from utils.core.logging import get_logger
 from config import (
     TIMER_HZ_MIN, TIMER_HZ_MAX, TIMER_POLL_PERIOD_S,
@@ -90,19 +91,14 @@ class LoadoutTicker(threading.Thread):
             pass
         return ""
 
-    def _selection(self) -> tuple:
-        """What the injection's choice depends on (a change after the threshold is logged as ignored)."""
-        state = self.state
-        return (
-            getattr(state, 'last_hovered_skin_id', None),
-            getattr(state, 'selected_chroma_id', None),
-            getattr(state, 'historic_mode_active', False),
-            getattr(state, 'historic_skin_id', None),
-            getattr(state, 'random_mode_active', False),
-            getattr(state, 'random_skin_id', None),
-            state.locked_champ_id or state.hovered_champ_id,
-            bool(getattr(state, 'selected_custom_mod', None)),
-        )
+    def _changed_since(self, taken: Selection) -> bool:
+        """Whether the player chose another skin since the threshold took
+        *taken*. Random mode ends by itself once its skin is injected."""
+        now = read_selection(self.state)
+        if taken.random and not now.random:
+            return False
+        return (now.champion_id, now.skin_id, now.historic_mod_path) != (
+            taken.champion_id, taken.skin_id, taken.historic_mod_path)
 
     def _countdown(self):
         # Exit immediately if another ticker has taken control
@@ -199,16 +195,17 @@ class LoadoutTicker(threading.Thread):
                     # Get champion name for injection
                     cname = self._champion_name()
                 
-                    # Resolve injection name
-                    name = self.skin_name_resolver.resolve_injection_name()
+                    # The selection, once: what is injected, shared with
+                    # friends and remembered goes by it, whatever is clicked meanwhile
+                    selection = read_selection(self.state)
+                    name = self.skin_name_resolver.resolve_injection_name(selection)
                     if name != last_logged_name:
                         log.debug(f"[INJECT] Final name variable: '{name}'")
                         last_logged_name = name
                 
                     if name:
                         # Trigger injection
-                        selection = self._selection()
-                        self.injection_trigger.trigger_injection(name, self.ticker_id, cname)
+                        self.injection_trigger.trigger_injection(name, self.ticker_id, cname, selection)
                         if self.state.last_hover_written:
                             taken_selection, taken_name = selection, name
                 except Exception as e:
@@ -216,7 +213,7 @@ class LoadoutTicker(threading.Thread):
             elif (
                 taken_selection is not None
                 and not late_change_logged
-                and self._selection() != taken_selection
+                and self._changed_since(taken_selection)
             ):
                 # Too late to install before the game: the skin taken at the
                 # threshold is the one applied

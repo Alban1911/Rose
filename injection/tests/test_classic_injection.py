@@ -6,8 +6,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from injection import classic
-from injection.core import injector as injector_module
+from injection.core import results as results_module
 from injection.core.injector import SkinInjector
+from injection.core.results import InjectionResult
 from injection.mods.fantome import read_info
 from injection.mods.mod_manager import ModManager
 from injection.mods.zip_resolver import ZipResolver
@@ -54,10 +55,10 @@ class ClassicInjectionTests(unittest.TestCase):
         self.injector.game_dir, self.injector.mods_dir = root / 'game', root / 'mods'
         self.injector.last_injection_timing = None
 
-        apply = patch.object(SkinInjector, '_apply', return_value=0)
+        apply = patch.object(SkinInjector, '_apply', side_effect=lambda names, *_: InjectionResult(tuple(names)))
         self.apply = apply.start()
         self.addCleanup(apply.stop)
-        reporter = patch.object(injector_module, 'report_issue')
+        reporter = patch.object(results_module, 'report_issue')
         self.report_issue = reporter.start()
         self.addCleanup(reporter.stop)
         self.party = MagicMock(return_value=['party_42'])
@@ -109,7 +110,7 @@ class ClassicInjectionTests(unittest.TestCase):
     def test_skin_without_a_classic_version_is_reported(self):
         self.assertFalse(self.injector.inject_skin('skin_60001005', champion_id=60001, classic=True))
         self.apply.assert_not_called()
-        self.assertIn('Rift Classic', self.report_issue.call_args.args[2])
+        self.assertIn('(NO_CLASSIC)', self.report_issue.call_args.args[2])
 
 
 if __name__ == '__main__':

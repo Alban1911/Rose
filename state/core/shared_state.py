@@ -6,6 +6,7 @@ Shared state for the application
 
 # Standard library imports
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, List, Optional, TypedDict
 
@@ -26,9 +27,14 @@ class SelectedCustomMod(TypedDict, total=False):
     source: "ModSource"
 
 
-# The selection the injection applies: a change wakes SharedState.selection_listener
+# The selection the injection applies (state.core.selection reads it): a change
+# wakes SharedState.selection_listener, which builds its patch ahead. A field
+# read_selection reads and this misses leaves the injection an earlier selection
 _SELECTION_FIELDS = frozenset({
-    "last_hovered_skin_id", "locked_champ_id", "selected_custom_mod", "selected_map_mod",
+    "last_hovered_skin_id", "selected_chroma_id", "locked_champ_id",
+    "random_mode_active", "random_skin_id", "historic_mode_active", "historic_skin_id",
+    "owned_skin_ids", "current_game_mode",
+    "selected_custom_mod", "selected_map_mod",
     "selected_font_mod", "selected_announcer_mod", "selected_other_mods",
     "selected_map_mods",  # one map mod per map
     "current_map_id",  # the lobby's map: the selected mods are prepared for it first
@@ -43,7 +49,28 @@ class SharedState:
     """Shared state between threads"""
 
     def __setattr__(self, name, value):
-        changed = name in _SELECTION_FIELDS and self.__dict__.get(name, None) != value
+        if name in _SELECTION_FIELDS:
+            self.update_selection(**{name: value})
+        else:
+            object.__setattr__(self, name, value)
+
+    def update_selection(self, **changes) -> None:
+        """Change several fields of the selection as one: whoever reads it
+        (state.core.selection.read_selection) sees all of the changes or none
+        of them, and its patch is built ahead once."""
+        lock = self.__dict__.get("selection_lock")  # None while the state is being made
+        with lock if lock is not None else nullcontext():
+            changed = [name for name, value in changes.items() if self._store_selection(name, value)]
+        listener = self.__dict__.get("selection_listener")
+        if changed and listener is not None:
+            try:
+                listener(changed[0])
+            except Exception:  # noqa: BLE001 - a selection is never refused for this
+                pass
+
+    def _store_selection(self, name, value) -> bool:
+        """Set one field of the selection. Whether that changes it."""
+        changed = self.__dict__.get(name, None) != value
         object.__setattr__(self, name, value)
         # One map mod is selected per map (selected_map_mods); selected_map_mod
         # is the one of the map this game is on, which the injection reads.
@@ -64,14 +91,10 @@ class SharedState:
             picks = self.__dict__.get("selected_map_mods") or {}
             object.__setattr__(self, "selected_map_mod",
                                picks.get(self.__dict__.get("current_map_id") or DEFAULT_MAP_ID))
-        if changed:
-            listener = self.__dict__.get("selection_listener")
-            if listener is not None:
-                try:
-                    listener(name)
-                except Exception:  # noqa: BLE001 - a selection is never refused for this
-                    pass
+        return changed
 
+    # Held while the selection is changed or read whole. First, for the fields after it
+    selection_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     # Called with a field's name when the selection the injection applies changes
     selection_listener: Optional[Callable[[str], None]] = field(default=None, repr=False, compare=False)
     phase: Optional[str] = None

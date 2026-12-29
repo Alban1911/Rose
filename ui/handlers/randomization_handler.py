@@ -17,8 +17,7 @@ log = get_logger()
 def _clear_random_mode(state: SharedState) -> None:
     """Reset random mode state and notify the JavaScript dice button."""
     state.random_skin_name = None
-    state.random_skin_id = None
-    state.random_mode_active = False
+    state.update_selection(random_mode_active=False, random_skin_id=None)
 
     try:
         if state and getattr(state, 'ui_skin_thread', None):
@@ -138,8 +137,7 @@ class RandomizationHandler:
         # Disable HistoricMode if active
         try:
             if getattr(self.state, 'historic_mode_active', False):
-                self.state.historic_mode_active = False
-                self.state.historic_skin_id = None
+                self.state.update_selection(historic_mode_active=False, historic_skin_id=None)
                 log.info("[HISTORIC] Historic mode DISABLED due to RandomMode activation")
                 # Broadcast state to JavaScript
                 try:
@@ -155,8 +153,7 @@ class RandomizationHandler:
         if random_selection:
             random_skin_name, random_skin_id = random_selection
             self.state.random_skin_name = random_skin_name
-            self.state.random_skin_id = random_skin_id
-            self.state.random_mode_active = True
+            self.state.update_selection(random_mode_active=True, random_skin_id=random_skin_id)
             log.info(f"[UI] Random skin selected: {random_skin_name} (ID: {random_skin_id})")
             
             # Broadcast random mode state to JavaScript
@@ -303,8 +300,7 @@ class RandomizationHandler:
                 # Cancel the state but don't call full cancel to avoid double broadcast
                 if self.state.random_mode_active:
                     self.state.random_skin_name = None
-                    self.state.random_skin_id = None
-                    self.state.random_mode_active = False
+                    self.state.update_selection(random_mode_active=False, random_skin_id=None)
                     try:
                         if self.state and hasattr(self.state, 'ui_skin_thread') and self.state.ui_skin_thread:
                             self.state.ui_skin_thread._broadcast_random_mode_state()

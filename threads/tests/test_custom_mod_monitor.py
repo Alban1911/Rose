@@ -5,8 +5,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from injection.core.results import InjectionResult
+from injection.core.selection import remembered_custom_mod
 from injection.mods.mod_source import RoseFile
 from injection.mods.storage import ModStorageService
+from state import SharedState
+from state.core.selection import read_selection
 from threads.handlers.injection_trigger import InjectionTrigger
 
 
@@ -21,7 +25,7 @@ class CustomModInjectionCase(unittest.TestCase):
         self.manager = MagicMock()
         self.injector = self.manager.injector
         self.injector.mods_dir = self.root / "mods"
-        self.injector._apply.return_value = 0
+        self.injector._apply.side_effect = lambda names, **_: InjectionResult(tuple(names))
 
         state = SimpleNamespace(
             locked_champ_id=103,
@@ -190,7 +194,8 @@ class SavedModInjectionTests(CustomModInjectionCase):
         with patch("injection.mods.storage.ModStorageService", return_value=storage), \
                 patch("utils.core.historic.get_historic_skin_for_champion", return_value=f"path:{historic}"), \
                 patch("utils.core.historic.get_historic_target_for_champion", return_value=None):
-            return self.trigger._saved_custom_mod(103001, 103001), manifest.parent
+            return remembered_custom_mod(read_selection(SharedState(
+                locked_champ_id=103, last_hovered_skin_id=103001)), None), manifest.parent
 
     def test_a_saved_custom_skin_is_restored_from_its_file(self):
         selection, folder = self.saved_custom_mod()

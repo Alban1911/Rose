@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Optional
 
+from injection.core.results import MISSING, Part, report_left_out, settle, skin_label
 from injection.game.game_monitor import make_game_ended_callback
 from lcu import LCU
 from lcu.core.lockfile import SWIFTPLAY_MODES, SWIFTPLAY_QUEUE_IDS
@@ -53,6 +54,8 @@ class SwiftplayHandler:
         self._last_detect_result: tuple[Optional[str], Optional[int]] = (None, None)
         self._last_sync_active_ids: Optional[frozenset] = None
         self._last_prepared_tracking: dict = {}  # picks whose archives were linked
+        self._prepared_names: dict = {}  # their names in the injection's mods folder
+        self._missing_skins: list = []  # the picks (results.Part) without an archive
         self._user_changed_since_inject: set = set()  # champion IDs explicitly changed by user after last injection
         # Champions the user set to a non-default skin this lobby session: their
         # choice wins over the saved (historic) skin, like in champ select
@@ -463,6 +466,7 @@ class SwiftplayHandler:
                 self._last_detect_result = (None, None)
                 self._last_sync_active_ids = None
                 self._last_prepared_tracking = {}
+                self._prepared_names, self._missing_skins = {}, []
                 self._user_changed_since_inject = set()
                 self._historic_declined = set()
 
@@ -566,6 +570,8 @@ class SwiftplayHandler:
                 # Extract all skin ZIPs to mods directory
                 extracted_mods = []
                 prepared_tracking = {}
+                prepared_names = {}
+                missing = []
                 for champion_id, skin_id in filtered_tracking.items():
                     try:
                         is_base = is_base_skin(skin_id, chroma_id_map)
@@ -586,12 +592,14 @@ class SwiftplayHandler:
 
                         if not zip_path or not zip_path.exists():
                             log.warning(f"[phase] Skin ZIP not found: {injection_name}")
+                            missing.append(Part(skin_label(injection_name), reason=MISSING))
                             continue
 
                         mod_folder = self.injection_manager.injector._link_archive(zip_path)
                         if mod_folder:
                             extracted_mods.append(mod_folder.name)
                             prepared_tracking[champion_id] = skin_id
+                            prepared_names[champion_id] = mod_folder.name
                             log.info(f"[phase] Linked {injection_name} into the mods directory")
                     except Exception as e:
                         log.error(f"[phase] Error extracting skin {skin_id}: {e}")
@@ -600,6 +608,7 @@ class SwiftplayHandler:
 
                 if not extracted_mods:
                     log.warning("[phase] No mods extracted - cannot inject")
+                    report_left_out(missing)
                     return
 
                 # Store extracted mods for later injection
@@ -607,6 +616,7 @@ class SwiftplayHandler:
                 # New mods need a new injection, even if the last game's flag is stale
                 self._injection_done = False
                 self._last_prepared_tracking = prepared_tracking
+                self._prepared_names, self._missing_skins = prepared_names, missing
                 self._injection_triggered = True
                 self._user_changed_since_inject.clear()
                 log.info(f"[phase] Extracted {len(extracted_mods)} skin(s) - will inject on GameStart: {', '.join(extracted_mods)}")
@@ -631,6 +641,7 @@ class SwiftplayHandler:
                         return
                     extracted_mods = list(self.state.swiftplay_extracted_mods)
                     prepared_tracking = self._last_prepared_tracking.copy()
+                    names, missing = dict(self._prepared_names), list(self._missing_skins)
                     self.state.swiftplay_extracted_mods.clear()
 
                 if not self.injection_manager:
@@ -652,12 +663,18 @@ class SwiftplayHandler:
                         stop_callback=make_game_ended_callback(self.state),
                     )
 
-                    if result == 0:
-                        log.info(f"[phase] Successfully injected {len(extracted_mods)} skin(s) for Swiftplay")
+                    parts = {champion_id: Part(skin_label(f"skin_{skin_id}"), names.get(champion_id))
+                             for champion_id, skin_id in prepared_tracking.items()}
+                    settle(parts.values(), result)
+                    if result:
+                        log.info(f"[phase] Injected {len(result.applied)} of {len(extracted_mods)} skin(s) for Swiftplay")
                         self._injection_done = True
-                        self._remember_injected_skins(prepared_tracking)
+                        self._remember_injected_skins({
+                            champion_id: skin_id for champion_id, skin_id in prepared_tracking.items()
+                            if parts[champion_id].applied})
                     else:
-                        log.warning(f"[phase] Injection completed with non-zero exit code: {result}")
+                        log.warning("[phase] No skin was injected for Swiftplay")
+                    report_left_out([*parts.values(), *missing])
                 except Exception as e:
                     log.error(f"[phase] Error during Swiftplay injection: {e}")
                     import traceback

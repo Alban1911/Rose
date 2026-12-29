@@ -10,12 +10,12 @@ the game's WADs on disk.
 
 import time
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
 from utils.core.logging import get_logger
 from utils.core.paths import get_classic_skins_dir, get_skins_dir, get_injection_dir
-from utils.core.issue_reporter import report_issue
 from utils.core.junction import safe_remove_entry
 
 from ..classic import to_classic_champion_id, to_library_id, to_library_skin_name
@@ -24,6 +24,17 @@ from ..game.game_detector import GameDetector
 from ..mods.zip_resolver import ZipResolver
 from ..mods.mod_manager import ModManager
 from .backend import WadAlignBackend
+from .results import (
+    FAILED,
+    FRIENDS_SKIN,
+    MISSING,
+    NO_CLASSIC,
+    InjectionResult,
+    Part,
+    report_left_out,
+    settle,
+    skin_label,
+)
 
 log = get_logger()
 
@@ -88,11 +99,11 @@ class SkinInjector:
         """Put a skin archive into the mod directory (ModManager.link_archive)"""
         return self.mod_manager.link_archive(zp)
 
-    def _apply(self, mod_names: List[str], timeout: int = 120, stop_callback=None) -> int:
-        """Apply the prepared mods through the backend. Returns 0 on success."""
-        ok = self.backend.apply_mods(self.mods_dir, mod_names, stop_callback=stop_callback, timeout=timeout)
+    def _apply(self, mod_names: List[str], timeout: int = 120, stop_callback=None) -> InjectionResult:
+        """Apply the prepared mods through the backend: what became of each."""
+        result = self.backend.apply_mods(self.mods_dir, mod_names, stop_callback=stop_callback, timeout=timeout)
         self.last_injection_timing = self.backend.last_injection_timing
-        return 0 if ok else 1
+        return result
 
     def prepare_skin_mods(
         self,
@@ -120,15 +131,8 @@ class SkinInjector:
 
         zp = resolver.resolve_zip(skin_name, chroma_id, base_skin_name, champion_name, champion_id)
         if not zp:
-            log.error(f"[INJECT] Skin '{skin_name}' not found in {skins_dir}")
-            report_issue(
-                "SKIN_ZIP_NOT_FOUND",
-                "error",
-                "Injection failed: skin file not found on your PC."
-                if not classic else "Injection failed: this skin has no Rift Classic version on your PC.",
-                details={"skin": skin_name},
-                hint="Download the skin first, or check your skins folder.",
-            )
+            log.error(f"[INJECT] Skin '{skin_name}' not found in {skins_dir}"
+                      + (" (it has no Rift Classic version there)" if classic else ""))
             avail_zip = list(skins_dir.rglob('*.zip'))
             avail_fantome = list(skins_dir.rglob('*.fantome'))
             avail = avail_zip + avail_fantome
@@ -153,8 +157,15 @@ class SkinInjector:
         champion_id: int = None,
         extra_mods_callback: Optional[Callable[["SkinInjector"], List[str]]] = None,
         classic: bool = False,
-    ) -> bool:
-        """Inject a single skin (with optional chroma and party mods)."""
+        owned: bool = False,
+    ) -> InjectionResult:
+        """Inject a single skin (with optional chroma and party mods).
+
+        The result is true when that skin is in the game, whatever became of
+        the party/extra mods. When it is not on this PC, they are still
+        applied: they do not depend on it. *owned*: the client shows the skin
+        by itself, so nothing is missing without its archive.
+        """
         injection_start_time = time.time()
 
         # Clean the mods directory, then link the new skin
@@ -164,69 +175,70 @@ class SkinInjector:
         log.debug(f"[INJECT] Directory cleanup took {clean_duration:.2f}s")
 
         extract_start = time.time()
-        prepared = self.prepare_skin_mods(
-            skin_name, self.mods_dir, chroma_id=chroma_id, champion_name=champion_name,
-            champion_id=champion_id, classic=classic,
-        )
-        if prepared is None:
-            return False
-        extract_duration = time.time() - extract_start
-        log.debug(f"[INJECT] Preparing the skin took {extract_duration:.2f}s")
+        skin = Part(skin_label(skin_name, champion_name or ""), needed=not owned)
+        try:
+            prepared = self.prepare_skin_mods(
+                skin_name, self.mods_dir, chroma_id=chroma_id, champion_name=champion_name,
+                champion_id=champion_id, classic=classic,
+            )
+            if prepared:
+                skin.name = prepared[0]
+                log.debug(f"[INJECT] Preparing the skin took {time.time() - extract_start:.2f}s")
+            else:
+                skin.reason = NO_CLASSIC if classic else MISSING
+        except Exception as e:  # noqa: BLE001 - the friends' skins do not depend on ours
+            skin.reason = FAILED
+            log.error(f"[INJECT] {skin.label} could not be prepared: {e}", exc_info=True)
 
         # Create list of mods to inject (our skin + optional party/extra mods)
-        mod_names = list(prepared)
-
-        if extra_mods_callback:
-            try:
-                extra = extra_mods_callback(self)
-                if extra:
-                    mod_names.extend(extra)
-                    log.info(f"[INJECT] Including {len(extra)} party/extra mod(s): {', '.join(extra)}")
-            except Exception as e:
-                log.warning(f"[INJECT] Extra mods callback failed: {e}")
+        parts = [skin] + self._extra_parts(extra_mods_callback)
+        names = [part.name for part in parts if part.name is not None]
 
         # Apply through the backend
-        result = self._apply(mod_names, timeout, stop_callback)
+        result = self._apply(names, timeout, stop_callback) if names else InjectionResult()
+        settle(parts, result)
+        if skin.name is None:
+            result = replace(result, left_out={**result.left_out, skin_name: skin.reason})
+        result = replace(result, skin=skin.name or skin_name)
 
         total_duration = time.time() - injection_start_time
-
-        if result == 0:
+        if result:
             log.info(f"[INJECT] Completed in {total_duration:.2f}s")
         else:
-            log.warning(f"[INJECT] Failed after {total_duration:.2f}s")
-            report_issue(
-                "INJECTION_FAILED",
-                "warning",
-                "Injection failed.",
-                details={"total_s": f"{total_duration:.2f}", "skin": skin_name},
-                hint="Check Rose logs for details, then retry.",
-            )
-
-        return result == 0
+            log.warning(f"[INJECT] {skin.label} not applied, after {total_duration:.2f}s")
+        report_left_out(parts)
+        return result
 
     def inject_extra_mods(
         self,
         extra_mods_callback: Callable[["SkinInjector"], List[str]],
         timeout: int = 120,
         stop_callback=None,
-    ) -> bool:
+    ) -> InjectionResult:
         """Inject only extra mods (e.g. party members' skins), without a skin of our own."""
         self._clean_mods_dir()
+        parts = self._extra_parts(extra_mods_callback)
+        if not parts:
+            log.info("[INJECT] No party/extra mods to inject")
+            return InjectionResult()
 
+        result = self._apply([part.name for part in parts], timeout, stop_callback)
+        settle(parts, result)
+        report_left_out(parts)
+        return result
+
+    def _extra_parts(self, extra_mods_callback) -> List[Part]:
+        """What *extra_mods_callback* puts in the mods folder beside our own skin."""
+        if not extra_mods_callback:
+            return []
         try:
-            mod_names = extra_mods_callback(self) or []
+            names = extra_mods_callback(self) or []
         except Exception as e:
             log.warning(f"[INJECT] Extra mods callback failed: {e}")
-            return False
-        if not mod_names:
-            log.info("[INJECT] No party/extra mods to inject")
-            return False
-
-        log.info(f"[INJECT] Injecting {len(mod_names)} party/extra mod(s): {', '.join(mod_names)}")
-        result = self._apply(mod_names, timeout, stop_callback)
-        if result != 0:
-            log.warning(f"[INJECT] Party/extra mods injection failed with code {result}")
-        return result == 0
+            return []
+        if names:
+            log.info(f"[INJECT] Including {len(names)} party/extra mod(s): {', '.join(names)}")
+        return [Part(FRIENDS_SKIN, name) for name in names]
 
     def inject_skin_for_testing(self, skin_name: str) -> bool:
         """Inject a skin for testing - prepares and applies it through the backend"""
@@ -253,11 +265,11 @@ class SkinInjector:
             result = self._apply([mod_folder.name])
             total_duration = time.time() - injection_start_time
 
-            if result == 0:
+            if result:
                 log.info(f"[INJECT] Test injection completed in {total_duration:.2f}s")
                 return True
             else:
-                log.error(f"[INJECT] Test injection failed with code: {result}")
+                log.error(f"[INJECT] Test injection failed: {result.left_out}")
                 return False
 
         except Exception as e:

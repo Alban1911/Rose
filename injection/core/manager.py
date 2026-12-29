@@ -18,10 +18,11 @@ from config import (
     INJECTION_LOCK_TIMEOUT_S,
 )
 from utils.core.logging import get_logger, log_action, log_success
-from utils.core.utilities import is_default_skin
+from state.core.selection import read_selection
 from utils.core.issue_reporter import report_issue
 
 from .injector import SkinInjector
+from .selection import SkinPlan, chroma_map_of, is_of_its_champion, skin_plan, with_remembered_mods
 from ..classic import is_classic_game_mode
 from ..config.threshold_manager import ThresholdManager
 
@@ -65,11 +66,13 @@ def _mod_file(mod) -> Optional[Path]:
 class InjectionManager:
     """Manages skin injection with automatic triggering"""
 
-    def __init__(self, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None, shared_state=None):
+    def __init__(self, mods_dir: Path = None, zips_dir: Path = None, game_dir: Optional[Path] = None, shared_state=None,
+                 skin_scraper=None):
         self.mods_dir = mods_dir
         self.zips_dir = zips_dir
         self.game_dir = game_dir
         self.shared_state = shared_state  # Reference to shared state for accessing UISkinThread
+        self.skin_scraper = skin_scraper  # Knows the champion's chromas, as the threshold does
         if shared_state is not None and hasattr(shared_state, "selection_listener"):
             shared_state.selection_listener = self.prepare_selection
         self.injector = None  # Will be initialized lazily
@@ -133,32 +136,45 @@ class InjectionManager:
             return
         # The mods every game shares: built for every map now, in the background
         self.injector.backend.plan_base(lambda map_id: selected_mod_paths(self.shared_state, map_id))
+        if getattr(self.shared_state, "last_hover_written", False) is True:
+            # The threshold took this champ select's selection: a change is for
+            # no game any more. Asked for now, it would stop the build of the
+            # selection taken, or find its patch already in the game's files
+            return
         self.injector.backend.prepare(self._selection_packages)
 
     def _selection_packages(self) -> List[Path]:
-        """The packages the threshold applies in the usual case: the selected
-        skin (unless owned or the default), then the selected custom mods.
-        A different case only misses the patch built ahead."""
+        """The packages the threshold applies for the selection as it is now, in
+        its order. It decides as the threshold does (injection.core.selection)
+        and leaves out what it leaves out: a patch built ahead for other
+        packages is not the one it needs."""
         state = self.shared_state
         if getattr(state, "phase", None) not in _CHAMP_SELECT_PHASES:
             return []  # no champion, no skin yet: the champ select builds it
+        chroma_map = chroma_map_of(self.skin_scraper)
+        selection, _ = with_remembered_mods(read_selection(state), chroma_map, quiet=True)
+        plan = skin_plan(selection, chroma_map) if is_of_its_champion(selection) else SkinPlan()
+        carrier = self.injector._resolve_zip(
+            plan.archive, skin_name=plan.archive, champion_id=selection.champion_id,
+            classic=is_classic_game_mode(selection.game_mode)) if plan.archive else None
+        # The custom skin goes before the skin it is put on: the files both
+        # change are the custom skin's. Without that skin, it does not go
+        custom = None if plan.archive and carrier is None else self._ready_mod(selection.custom_mod)
+        shared = map(self._ready_mod, (
+            selection.map_mod, selection.font_mod, selection.announcer_mod, *selection.other_mods))
         paths: List[Path] = []
-        skin_id = getattr(state, "last_hovered_skin_id", None)
-        champion_id = getattr(state, "locked_champ_id", None) or getattr(state, "hovered_champ_id", None)
-        if (skin_id and champion_id and not is_default_skin(skin_id)
-                and skin_id not in (getattr(state, "owned_skin_ids", None) or set())
-                and not is_classic_game_mode(getattr(state, "current_game_mode", None))):
-            skin = self.injector._resolve_zip(f"skin_{skin_id}", champion_id=champion_id)
-            if skin is not None:
-                paths.append(Path(skin))
-        mods = [p for p in selected_mod_paths(state) if p not in paths]
-        custom = _mod_file(getattr(state, "selected_custom_mod", None))
-        if paths and custom in mods:
-            # The custom skin goes before the skin it is put on, as in the
-            # injection: the files both change are the custom skin's
-            mods.remove(custom)
-            paths.insert(0, custom)
-        return paths + mods + self._party_packages()
+        for path in (custom, carrier, *shared):
+            if path is not None and Path(path) not in paths:
+                paths.append(Path(path))
+        return paths + self._party_packages()
+
+    def _ready_mod(self, mod) -> Optional[Path]:
+        """The file of a selected mod the threshold applies: there, and placed
+        for this game version."""
+        path = _mod_file(mod)
+        if path is not None and self.injector.backend.needs_refresh(path) is True:
+            return None
+        return path
 
     def _party_packages(self) -> List[Path]:
         """Friends' skins in Party Mode, which the injection adds after our
@@ -244,8 +260,11 @@ class InjectionManager:
         """Called during loadout countdown - no longer used (monitor starts with injection)"""
         pass
 
-    def inject_skin_immediately(self, skin_name: str, stop_callback=None, chroma_id: int = None, champion_name: str = None, champion_id: int = None) -> bool:
-        """Immediately inject a specific skin (with optional chroma)"""
+    def inject_skin_immediately(self, skin_name: str, stop_callback=None, chroma_id: int = None, champion_name: str = None,
+                                champion_id: int = None, owned: bool = False) -> bool:
+        """Immediately inject a specific skin (with optional chroma). Whether
+        that skin is in the game: a friend's skin alone does not count.
+        *owned*: the client shows it by itself (SkinInjector.inject_skin)."""
         # Base skins (skinId 0, or champion_id * 1000) need no injection.
         if skin_name and skin_name.startswith("skin_"):
             try:
@@ -284,6 +303,7 @@ class InjectionManager:
                 champion_id=champion_id,
                 extra_mods_callback=extra_mods_callback,
                 classic=classic,
+                owned=owned,
             )
 
         success = self._run_injection(skin_name, inject)
@@ -309,7 +329,8 @@ class InjectionManager:
 
         Args:
             label: What is injected (for logs and issue reports)
-            inject: callback(extra_mods_callback) -> bool doing the injection;
+            inject: callback(extra_mods_callback) doing the injection, whose
+                InjectionResult is true when it did what it was for;
                 extra_mods_callback adds party member skins (None without party)
         """
         self._ensure_initialized()
@@ -384,11 +405,12 @@ class InjectionManager:
                     except Exception as e:
                         log.debug(f"[INJECT] Party injection hook not used: {e}")
 
-            success = inject(extra_mods_callback)
-            if success:
+            result = inject(extra_mods_callback)
+            # Anything written starts the cooldown, our own skin or not
+            if result or getattr(result, "applied", ()):
                 self.last_injection_time = current_time
 
-            return success
+            return bool(result)
         finally:
             self._injection_in_progress = False
             self.injection_lock.release()

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
 from state import SharedState
-from utils.core.historic import get_custom_mod_path, is_custom_mod_path
+from state.core.selection import CHROMA, Selection, read_selection
 from utils.core.logging import get_logger
 
 from ..protocol.message_types import SkinSelection
@@ -92,13 +92,15 @@ class SkinCollector:
         self._selections.clear()
         log.debug("[SKIN_COLLECT] Cleared all peer selections")
 
-    def freeze_my_selection(self, summoner_id: int, summoner_name: str) -> None:
+    def freeze_my_selection(self, summoner_id: int, summoner_name: str,
+                            selection: Optional[Selection] = None) -> None:
         """Keep our selection as it is when our injection starts, for the rest of
         this champ select. The injection then forces the base skin, and Rift
         Classic's skin pane shows that as a skin of its own (Morgana Classic),
-        which friends would otherwise get instead of the injected one."""
+        which friends would otherwise get instead of the injected one.
+        *selection*: the one the injection took (the current one by default)."""
         generation = getattr(self.state, "champ_select_generation", 0)
-        self._frozen = (generation, self._current_selection(summoner_id, summoner_name))
+        self._frozen = (generation, self._current_selection(summoner_id, summoner_name, selection))
 
     def is_frozen(self) -> bool:
         """Our injection started in this champ select: our selection is final."""
@@ -122,40 +124,27 @@ class SkinCollector:
         return self._current_selection(summoner_id, summoner_name)
 
     def _current_selection(
-        self, summoner_id: int, summoner_name: str
+        self, summoner_id: int, summoner_name: str, selection: Optional[Selection] = None
     ) -> Optional[SkinSelection]:
-        state = self.state
-        champion_id = state.locked_champ_id or state.hovered_champ_id
+        if selection is None:
+            selection = read_selection(self.state)
+        champion_id = selection.champion_id
         if not champion_id:
             return None
 
-        skin_id = None
-        chroma_id = None
-        custom_mod_path = None
-
-        # Same priority as the injection: HistoricMode, random skin, then the hovered skin
-        if getattr(state, "historic_mode_active", False):
-            historic_skin_id = getattr(state, "historic_skin_id", None)
-            if is_custom_mod_path(historic_skin_id):
-                custom_mod_path = get_custom_mod_path(historic_skin_id)
-            else:
-                skin_id = _to_int(historic_skin_id)
-
-        if skin_id is None and not custom_mod_path and getattr(state, "random_mode_active", False):
-            skin_id = _to_int(getattr(state, "random_skin_id", None))
-
-        if skin_id is None:
-            skin_id = state.last_hovered_skin_id
-            if not custom_mod_path and skin_id:
-                selected_chroma_id = getattr(state, "selected_chroma_id", None)
-                if selected_chroma_id and skin_id < selected_chroma_id < skin_id + 100:
-                    chroma_id = selected_chroma_id
-
+        # The skin the injection applies: HistoricMode's, the random one, else
+        # the one shown, with the chroma picked on it
+        skin_id, chroma_id = selection.skin_id, None
+        custom_mod_path = selection.historic_mod_path
+        if custom_mod_path:
+            skin_id = selection.shown_skin_id
+        else:
+            if selection.skin_from == CHROMA:
+                skin_id, chroma_id = selection.shown_skin_id, skin_id
             # The injection applies the selected mod whatever skin is hovered,
             # and a mod picked on a chroma or another target keeps that skin ID
-            selected_custom_mod = getattr(state, "selected_custom_mod", None)
-            if not custom_mod_path and _mod_champion_id(selected_custom_mod) == champion_id:
-                custom_mod_path = selected_custom_mod.get("relative_path")
+            if _mod_champion_id(selection.custom_mod) == champion_id:
+                custom_mod_path = selection.custom_mod.get("relative_path")
 
         if not skin_id:
             if not custom_mod_path:

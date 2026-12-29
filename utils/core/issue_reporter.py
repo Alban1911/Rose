@@ -36,6 +36,7 @@ _ALLOWED_CODES = {
     'INJECTION_FILES_LOCKED',  # A game file was held by another program (antivirus) when the skin was written
     'INJECTION_GAME_RUNNING',  # The game had started before the skin was written
     'INJECTION_OLD_GAME_RUNNING',  # A game that never exited still holds the game's files
+    'MODS_NOT_APPLIED',  # A part of the selection was left out of a game (injection.core.results)
     'PENGU_ACTIVATION_FAILED',  # Pengu Loader could not be activated: Rose is missing from the client
     'PENGU_INJECTION_FAILED',   # Pengu Loader was activated, but its DLL is not in the League client
 }
