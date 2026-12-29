@@ -65,7 +65,7 @@ class RepoDownloader:
         """Sync the library from LeagueSkins' manifest (utils.download.skin_sync).
 
         None when no listing could be read; else whether every file is in place
-        (a sync GitHub throttled resumes at the next start).
+        (a sync GitHub throttled resumes at the first start after the wait it asked for).
         """
         from utils.download.skin_sync import SkinSync
 

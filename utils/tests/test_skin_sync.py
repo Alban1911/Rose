@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import Future
+from email.utils import formatdate
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,6 +57,7 @@ class FakeGitHub:
         self.etag = '"manifest-1"'
         self.calls = []
         self.manifest_status = 200
+        self.refusal_headers = {}  # sent with a refused manifest or download
         self.throttle_after = None  # answer 429 after this many file downloads
         self.served = 0
         self.wrong_content = set()
@@ -71,7 +73,7 @@ class FakeGitHub:
         headers = headers or {}
         if url == MANIFEST_URL:
             if self.manifest_status != 200:
-                return FakeResponse(self.manifest_status)
+                return FakeResponse(self.manifest_status, headers=self.refusal_headers)
             if headers.get("If-None-Match") == self.etag:
                 return FakeResponse(304)
             return FakeResponse(200, self.manifest(), {"ETag": self.etag})
@@ -84,7 +86,7 @@ class FakeGitHub:
                 path = unquote(url[len(prefix):])
                 with self.lock:  # the sync downloads from several threads
                     if self.throttle_after is not None and self.served >= self.throttle_after:
-                        return FakeResponse(429)
+                        return FakeResponse(429, headers=self.refusal_headers)
                     if path not in self.files:
                         return FakeResponse(404)
                     self.served += 1
@@ -208,6 +210,10 @@ class SkinSyncTests(unittest.TestCase):
         patcher = patch.object(SkinSync, "_session", lambda sync: self.github)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.limit_file = self.root / "github_api_limit.json"
+        limit = patch.object(github_rate_limit, "_state_file", return_value=self.limit_file)
+        limit.start()
+        self.addCleanup(limit.stop)
         no_wait = patch.object(skin_sync.time, "sleep")
         no_wait.start()
         self.addCleanup(no_wait.stop)
@@ -281,8 +287,13 @@ class SkinSyncTests(unittest.TestCase):
         self.assertEqual(result.failed, 1)
         self.assertEqual(target.read_bytes(), b"what was there")
 
+    def later(self, seconds):
+        """A start of Rose that many seconds from now."""
+        return patch.object(skin_sync.time, "time", return_value=time.time() + seconds)
+
     def test_a_throttled_sync_keeps_what_landed_and_resumes(self):
         self.github.throttle_after = 2
+        self.github.refusal_headers = {"Retry-After": "120"}
         first = self.sync()
         self.assertFalse(first.complete)
         self.assertTrue(first.throttled)
@@ -290,11 +301,64 @@ class SkinSyncTests(unittest.TestCase):
 
         self.github.throttle_after = None
         self.github.calls.clear()
-        second = self.sync()
+        state = (self.skins / skin_sync.STATE_FILE).read_bytes()
+        with self.later(110), patch.object(github_rate_limit, "api_get") as api:
+            self.assertIsNone(self.sync())  # restarted within the wait: nothing is asked
+        api.assert_not_called()
+        self.assertEqual(self.github.calls, [])
+        self.assertEqual((self.skins / skin_sync.STATE_FILE).read_bytes(), state)
+
+        with self.later(130):
+            second = self.sync()
 
         self.assertTrue(second.complete)
         self.assertEqual(second.downloaded, 3)  # the two that landed are not fetched again
         self.assertEqual(len(self.github.downloads()), 3)
+        for path, data in self.github.files.items():
+            self.assertEqual(self.local(path).read_bytes(), data, path)
+
+    def test_a_throttled_update_leaves_the_library_as_it_was(self):
+        self.sync()
+        changed, retired = "skins/1/1001/1001.fantome", "skins/1/1001/1002/1002.fantome"
+        self.github.files[changed] = b"skin 1001, 16.22"
+        del self.github.files[retired]
+        self.github.etag = '"manifest-2"'
+        self.github.throttle_after = 0
+
+        result = self.sync()
+
+        self.assertTrue(result.throttled)
+        self.assertEqual(result.removed, 0)
+        self.assertEqual(self.local(changed).read_bytes(), b"skin 1001")
+        self.assertTrue(self.local(retired).exists())
+        self.assertEqual(list(self.root.rglob("*.tmp")), [])
+
+    def test_a_refused_manifest_is_waited_for_without_an_api_call(self):
+        self.github.manifest_status = 429
+        self.github.refusal_headers = {"Retry-After": "60"}
+        with patch.object(github_rate_limit, "api_get") as api:
+            self.assertIsNone(self.sync())
+            self.github.manifest_status = 200
+            self.assertIsNone(self.sync())
+
+        api.assert_not_called()  # its listing would send the downloads to the same host
+        self.assertEqual(self.github.calls, [MANIFEST_URL])
+        self.assertTrue(github_rate_limit.api_allowed())  # the API has its own limit
+        with self.later(61):
+            self.assertTrue(self.sync().complete)
+
+    def test_the_api_limit_does_not_stop_the_downloads(self):
+        github_rate_limit.note_response(FakeResponse(429))
+
+        self.assertFalse(github_rate_limit.api_allowed())
+        self.assertTrue(self.sync().complete)
+
+    def test_a_forbidden_download_that_is_no_limit_is_not_waited_for(self):
+        self.github.manifest_status = 403
+        with patch.object(github_rate_limit, "api_get", return_value=None) as api:
+            self.assertIsNone(self.sync())
+        api.assert_called_once()
+        self.assertFalse(self.limit_file.exists())
 
     def test_only_unmodified_files_owned_by_the_library_are_removed(self):
         self.sync()
@@ -522,6 +586,37 @@ class RateLimitTests(unittest.TestCase):
         self.assertAlmostEqual(
             github_rate_limit.blocked_until() - time.time(), github_rate_limit.DEFAULT_BACKOFF_S, delta=5,
         )
+
+    def test_retry_after_is_read_as_seconds_or_a_date(self):
+        now = 1_800_000_000
+        longest, default = github_rate_limit.MAX_BACKOFF_S, github_rate_limit.DEFAULT_BACKOFF_S
+        for value, wait in [
+            ("90", 90), (" 90 ", 90), ("0", 0), ("999999", longest),
+            (formatdate(now + 90, usegmt=True), 90),
+            (formatdate(now - 90, usegmt=True), 0),
+            (formatdate(now + 999999, usegmt=True), longest),
+            ("soon", default), ("-5", default), ("\u00b2", default), ("9" * 5000, default),
+        ]:
+            with self.subTest(value=value[:40]), patch.object(github_rate_limit.time, "time", return_value=now):
+                response = FakeResponse(429, headers={"Retry-After": value})
+                self.assertEqual(github_rate_limit._refusal_until(response), now + wait)
+
+    def test_the_limits_are_saved_side_by_side_and_only_extended(self):
+        now = time.time()
+        for limit, wait in [("RAW", 600), ("API", 300), ("RAW", 60)]:
+            github_rate_limit.note_response(
+                FakeResponse(429, headers={"Retry-After": str(wait)}), getattr(github_rate_limit, limit))
+
+        self.assertAlmostEqual(github_rate_limit.blocked_until(github_rate_limit.RAW), now + 600, delta=5)
+        self.assertAlmostEqual(github_rate_limit.blocked_until(), now + 300, delta=5)
+
+    def test_an_unreadable_record_blocks_nothing_and_is_replaced(self):
+        for content in ("", "{", "[]", '{"raw_blocked_until": "x"}', '{"raw_blocked_until": 9e99}'):
+            with self.subTest(content=content):
+                github_rate_limit._state_file().write_text(content, encoding="utf-8")
+                self.assertEqual(github_rate_limit.blocked_until(github_rate_limit.RAW), 0)
+                github_rate_limit.note_response(FakeResponse(429), github_rate_limit.RAW)
+                self.assertGreater(github_rate_limit.blocked_until(github_rate_limit.RAW), time.time())
 
 
 class ReleaseCheckTests(unittest.TestCase):

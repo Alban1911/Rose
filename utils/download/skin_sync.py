@@ -17,6 +17,10 @@ already on disk is trusted when it matches what was recorded for it (size and
 modification time); otherwise its blob SHA is computed once.
 Only a complete sync can retire files from the last completed library.
 
+When raw.githubusercontent.com refuses a request for its limit, the wait it
+asks for (Retry-After) is saved (github_rate_limit) and no sync asks it for
+anything before then, Rose restarted or not.
+
 Without a manifest, the repository tree is listed with one API call instead
 (files then come from main), unless GitHub's rate limit refuses it.
 """
@@ -246,7 +250,12 @@ class SkinSync:
 
     def fetch_manifest(self, state: dict) -> Optional[Manifest]:
         """The manifest from raw.githubusercontent.com (an unchanged one is read
-        from the local copy), else the tree API's listing, else None."""
+        from the local copy), else the tree API's listing, else None.
+
+        None too while that host refuses downloads: the files of a tree listing
+        would come from it as well."""
+        if self._raw_blocked():
+            return None
         headers = {}
         if state.get("manifest_etag") and self.manifest_copy.exists():
             headers["If-None-Match"] = state["manifest_etag"]
@@ -275,9 +284,20 @@ class SkinSync:
                 log.warning("[SKINS] The skin manifest could not be read")
             else:
                 log.warning(f"[SKINS] Skin manifest unavailable (HTTP {response.status_code})")
+                github_rate_limit.note_response(response, github_rate_limit.RAW)
+                if self._raw_blocked():
+                    return None
         except (requests.RequestException, ValueError) as e:
             log.warning(f"[SKINS] Skin manifest unavailable: {e}")
         return self._manifest_from_tree()
+
+    @staticmethod
+    def _raw_blocked() -> bool:
+        until = github_rate_limit.blocked_until(github_rate_limit.RAW)
+        if until <= time.time():
+            return False
+        log.info(f"[SKINS] No skin download before {time.strftime('%H:%M', time.localtime(until))} (GitHub's limit)")
+        return True
 
     def _manifest_from_tree(self) -> Optional[Manifest]:
         """The repository listing from the tree API (one call), the manifest's fallback."""
@@ -425,6 +445,7 @@ class SkinSync:
                     with self._session().get(url, stream=True, timeout=SKIN_DOWNLOAD_STREAM_TIMEOUT_S) as response:
                         if response.status_code in (403, 429):
                             self._stop.set()
+                            github_rate_limit.note_response(response, github_rate_limit.RAW)
                             return "throttled", f"HTTP {response.status_code}"
                         if response.status_code == 404:
                             detail = "HTTP 404"
@@ -508,7 +529,7 @@ class SkinSync:
                             self._stop.set()
                             result.throttled = True
                             log.warning(f"[SKINS] GitHub is throttling the downloads ({detail}) - "
-                                        "the rest is downloaded next start")
+                                        "the rest is downloaded at a later start")
                     if time.monotonic() - last_flush >= STATE_FLUSH_S:
                         self._save_state(state)
                         last_flush = time.monotonic()
@@ -644,7 +665,7 @@ class SkinSync:
         if result.complete:
             self._emit(100, "Skins ready" if result.downloaded else "Skins already up to date", force=True)
         elif result.throttled:
-            self._emit(100, f"Skins partly updated ({len(result.pending)} left for next start)", force=True)
+            self._emit(100, f"Skins partly updated ({len(result.pending)} left for a later start)", force=True)
         else:
             self._emit(100, f"{len(result.pending)} skin files could not be downloaded", force=True)
         log.info(

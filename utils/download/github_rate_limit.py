@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GitHub API calls that respect GitHub's rate limit.
+"""GitHub requests that respect GitHub's rate limits.
 
 Without a login, GitHub allows 60 API calls per hour per IP, and an answer that
 nothing changed (304) still counts. Rose reads its updates, game hashes and
@@ -9,6 +9,9 @@ count; the API is only a fallback. When GitHub refuses a call for its limit,
 the time it gives back is saved, and no API call is made again before it: the
 launcher relaunched right away would otherwise spend its next call on the same
 refusal.
+
+raw.githubusercontent.com can refuse downloads too (429). Its wait is saved the
+same way but apart from the API's: one being refused says nothing of the other.
 """
 
 from __future__ import annotations
@@ -16,7 +19,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional
 
@@ -34,6 +38,10 @@ DEFAULT_BACKOFF_S = 15 * 60
 # The longest wait honored (a broken clock or header must not block for days)
 MAX_BACKOFF_S = 2 * 60 * 60
 
+# The limits, by the name their wait is saved under
+API = "blocked_until"
+RAW = "raw_blocked_until"
+
 _lock = threading.Lock()
 
 
@@ -41,12 +49,19 @@ def _state_file() -> Path:
     return get_state_dir() / "github_api_limit.json"
 
 
-def blocked_until() -> float:
-    """The time (epoch seconds) before which no API call is made, 0 when none."""
+def _load() -> dict:
     try:
         data = json.loads(_state_file().read_text(encoding="utf-8"))
-        until = float(data.get("blocked_until", 0))
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def blocked_until(limit: str = API) -> float:
+    """The time (epoch seconds) before which *limit* allows no request, 0 when none."""
+    try:
+        until = float(_load().get(limit, 0))
+    except (ValueError, TypeError):
         return 0.0
     # A time far ahead comes from a broken clock: ignore it
     return until if until - time.time() <= MAX_BACKOFF_S else 0.0
@@ -56,8 +71,22 @@ def api_allowed() -> bool:
     return blocked_until() <= time.time()
 
 
+def _retry_after_until(value: Optional[str], now: float) -> Optional[float]:
+    """The time a Retry-After header gives (seconds or an HTTP date), None when unreadable."""
+    value = (value or "").strip()
+    try:
+        if value.isdecimal():
+            return now + min(int(value), MAX_BACKOFF_S)
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return min(max(date.timestamp(), now), now + MAX_BACKOFF_S)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _refusal_until(response: requests.Response) -> Optional[float]:
-    """Until when GitHub refuses API calls, when this answer is a rate-limit refusal."""
+    """Until when GitHub refuses requests, when this answer is a rate-limit refusal."""
     if response.status_code not in (403, 429):
         return None
     headers = response.headers
@@ -66,30 +95,32 @@ def _refusal_until(response: requests.Response) -> Optional[float]:
     if response.status_code == 403 and remaining != "0" and not retry_after:
         return None  # forbidden for another reason
     now = time.time()
-    if retry_after and retry_after.isdigit():
-        return now + min(int(retry_after), MAX_BACKOFF_S)
+    until = _retry_after_until(retry_after, now)
+    if until is not None:
+        return until
     reset = headers.get("X-RateLimit-Reset")
     if reset and reset.isdigit() and remaining == "0":
         return min(float(reset), now + MAX_BACKOFF_S)
     return now + DEFAULT_BACKOFF_S
 
 
-def note_response(response: requests.Response) -> None:
-    """Record a rate-limit refusal from GitHub's API."""
+def note_response(response: requests.Response, limit: str = API) -> None:
+    """Record a rate-limit refusal from GitHub (its API, or the host of *limit*)."""
     until = _refusal_until(response)
     if until is None:
         return
     with _lock:
-        if until <= blocked_until():
+        already = blocked_until(limit)
+        if until <= already:
             return
         try:
-            write_text_atomic(_state_file(), json.dumps({"blocked_until": until}))
+            write_text_atomic(_state_file(), json.dumps({**_load(), limit: until}))
         except OSError as e:
             log.debug(f"[GitHub] Could not save the rate limit: {e}")
-    log.warning(
-        f"[GitHub] API rate limit reached - no API call before "
-        f"{datetime.fromtimestamp(until).strftime('%H:%M')}"
-    )
+    if already > time.time():
+        return  # said already: parallel downloads are refused together
+    what = "API rate limit reached - no API call" if limit == API else "Download limit reached - no download"
+    log.warning(f"[GitHub] {what} before {datetime.fromtimestamp(until).strftime('%H:%M')}")
 
 
 def api_get(url: str, session: Optional[requests.Session] = None, **kwargs) -> Optional[requests.Response]:
