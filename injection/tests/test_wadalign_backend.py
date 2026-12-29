@@ -946,6 +946,11 @@ class SelectionTests(unittest.TestCase):
         manager._initialized = True
         manager.injector = MagicMock()
         manager.injector._resolve_zip.return_value = Path("skins/1/1001/1001.fantome")
+        for remembered in ("utils.core.historic.get_historic_skin_for_champion",
+                           "utils.core.mod_historic.load_mod_historic"):  # not this machine's
+            patcher = patch(remembered, return_value=None if "champion" in remembered else {})
+            patcher.start()
+            self.addCleanup(patcher.stop)
         return manager, shared
 
     def test_in_champ_select_the_skin_comes_first(self):
@@ -961,12 +966,12 @@ class SelectionTests(unittest.TestCase):
             custom.write_bytes(b"x")
             font.write_bytes(b"x")
             manager, shared = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1001)
-            shared.selected_custom_mod = {"source": RoseFile(custom, "custom")}
+            shared.selected_custom_mod = {"source": RoseFile(custom, "custom"), "skin_id": 1001, "champion_id": 1}
             shared.selected_font_mod = {"source": RoseFile(font, "font")}
             self.assertEqual(manager._selection_packages(),
                              [custom, Path("skins/1/1001/1001.fantome"), font])
-            shared.last_hovered_skin_id = 1000  # the default skin: no carrier
-            self.assertEqual(manager._selection_packages(), [custom, font])
+            shared.selected_custom_mod = {"source": RoseFile(custom, "custom"), "skin_id": 1000, "champion_id": 1}
+            self.assertEqual(manager._selection_packages(), [custom, font])  # for the default skin: no carrier
 
     def test_nothing_is_built_before_champ_select(self):
         manager, _ = self.manager(phase="Lobby", locked_champ_id=1, last_hovered_skin_id=1001)
@@ -994,11 +999,23 @@ class SelectionTests(unittest.TestCase):
         with patch.object(PartyInjectionHook, "is_enabled", side_effect=RuntimeError("relay state")):
             self.assertEqual(manager._selection_packages(), [Path("skins/1/1001/1001.fantome")])
 
-    def test_owned_and_default_skins_are_not_injected(self):
-        manager, shared = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1000)
+    def test_the_default_skin_is_not_injected(self):
+        manager, _ = self.manager(phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1000)
         self.assertEqual(manager._selection_packages(), [])
-        shared.last_hovered_skin_id, shared.owned_skin_ids = 1001, {1001}
-        self.assertEqual(manager._selection_packages(), [])
+
+    def test_an_owned_skin_is_built_ahead_as_the_threshold_injects_it(self):
+        """By itself it goes in beside being picked in the client; with other
+        mods only the client shows it"""
+        manager, shared = self.manager(
+            phase="ChampSelect", locked_champ_id=1, last_hovered_skin_id=1001, owned_skin_ids={1001})
+        self.assertEqual(manager._selection_packages(), [Path("skins/1/1001/1001.fantome")])
+        with tempfile.TemporaryDirectory() as tmp:
+            from injection.mods.mod_source import RoseFile
+
+            font = Path(tmp) / "font.fantome"
+            font.write_bytes(b"x")
+            shared.selected_font_mod = {"source": RoseFile(font, "font")}
+            self.assertEqual(manager._selection_packages(), [font])
 
     def test_a_new_selection_wakes_the_build(self):
         manager, shared = self.manager(phase="ChampSelect")

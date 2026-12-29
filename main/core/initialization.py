@@ -78,7 +78,7 @@ def initialize_core_components(args, injection_threshold: Optional[float] = None
     # Initialize injection manager with database (lazy initialization)
     try:
         log.info("Initializing injection manager...")
-        injection_manager = InjectionManager(shared_state=state)
+        injection_manager = InjectionManager(shared_state=state, skin_scraper=skin_scraper)
         # Listing processes takes seconds on Windows: keep it off the startup path
         create_daemon_thread(resume_orphaned_game, "OrphanedGameCheck").start()
         if injection_threshold is not None:

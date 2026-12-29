@@ -7,6 +7,8 @@ from unittest.mock import MagicMock, patch
 
 from state import SharedState
 from threads.handlers.injection_trigger import InjectionTrigger
+from injection.core.results import InjectionResult
+from injection.core.selection import find_remembered_mod
 from injection.mods.mod_source import RoseFile
 from injection.mods.storage import ModStorageService
 from utils.core import mod_historic
@@ -34,7 +36,7 @@ class CategoryModHistoricTests(unittest.TestCase):
         self.state.selected_other_mods = []
         self.manager = MagicMock()
         self.manager.injector.mods_dir = self.root / 'injection' / 'mods'
-        self.manager.injector._apply.return_value = 0
+        self.manager.injector._apply.side_effect = lambda names, **_: InjectionResult(tuple(names))
         self.trigger = InjectionTrigger(MagicMock(), self.state, self.manager)
         self.trigger._force_base_skin = MagicMock()
         self.storage = ModStorageService(self.root / 'library')
@@ -117,7 +119,7 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
         self.state.selected_other_mods = []
         self.manager = MagicMock()
         self.manager.injector.mods_dir = self.root / 'injection' / 'mods'
-        self.manager.injector._apply.return_value = 0
+        self.manager.injector._apply.side_effect = lambda names, **_: InjectionResult(tuple(names))
         self.trigger = InjectionTrigger(MagicMock(), self.state, self.manager)
         for target, kwargs in (
             ('utils.core.mod_historic._mod_historic_file_path', {'return_value': self.history}),
@@ -185,11 +187,11 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
         }), encoding='utf-8')
         (maps / 'Rift.zip').write_bytes(b'PK\x05\x06' + bytes(18))
 
-        selected = self.trigger._find_saved_mod(self.storage, 'maps', 'maps/Rift.zip')
+        selected = find_remembered_mod(self.storage, 'maps', 'maps/Rift.zip')
 
         self.assertEqual((selected['source'], selected['relative_path']),
                          (RoseFile(maps / 'Rift.zip', 'Rift'), 'maps/Rift.zip'))
-        self.assertIsNone(self.trigger._find_saved_mod(self.storage, 'fonts', 'maps/Rift.zip'))
+        self.assertIsNone(find_remembered_mod(self.storage, 'fonts', 'maps/Rift.zip'))
 
     def test_a_saved_mod_only_ltk_manager_held_is_not_found(self):
         """Rose 1.5.10 and older kept no file of it: the user adds it again"""
@@ -197,7 +199,7 @@ class CategoryHistoricRoundtripTests(unittest.TestCase):
             'mods': {'Rift': {'name': 'Rift', 'path': 'Rift', 'ltkId': LTK_ID}},
         }), encoding='utf-8')
 
-        self.assertIsNone(self.trigger._find_saved_mod(self.storage, 'maps', 'maps/Rift.fantome'))
+        self.assertIsNone(find_remembered_mod(self.storage, 'maps', 'maps/Rift.fantome'))
 
     def test_the_cleanup_after_a_game_keeps_the_saved_mods_still_there(self):
         maps = self.storage.mods_root / 'maps'

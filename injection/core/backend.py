@@ -43,6 +43,7 @@ from utils.core.paths import get_user_data_dir
 from ..wadalign.build import BuildCancelled, GameFilesPatched, Patch, PatchBuilder, shared_game_index
 from ..wadalign.patch import PatchError, PatchRecordLost, PatchStore, WadLocked
 from ..wadalign.wad import cached_toc
+from .results import FAILED, NOT_PLACED, NOT_READY, NOT_WRITTEN, InjectionResult
 
 log = get_logger()
 
@@ -495,6 +496,8 @@ class WadAlignBackend:
         # The threshold waits for the build under way only while it reads kept placements back
         self._prepare_hurry = threading.Event()
         self._preparing_key: Optional[Tuple] = None
+        # The last selection asked for ahead (_packages_key), and since when
+        self._asked: Tuple[Optional[Tuple], float] = (None, 0.0)
         self._planning: Optional[threading.Thread] = None
         self._plan_queue: List[Path] = []
         self._plan_lock = threading.Lock()
@@ -547,8 +550,9 @@ class WadAlignBackend:
         *,
         stop_callback=None,
         timeout: int = 120,
-    ) -> bool:
-        """Apply the prepared skin packages to the game. True when the patch is written."""
+    ) -> InjectionResult:
+        """Apply the prepared skin packages to the game. What became of each
+        of *mod_names*: true when the patch is written, with all of them or not."""
         # The injection's thread makes hundreds of short file calls; each one
         # hands Python's interpreter lock over, and a thread still computing (a
         # build told to stop, the background planning) keeps it 5 ms a time by
@@ -560,27 +564,33 @@ class WadAlignBackend:
         finally:
             sys.setswitchinterval(interval)
 
-    def _apply_mods(self, mods_dir: Path, mod_names: List[str], stop_callback) -> bool:
+    def _apply_mods(self, mods_dir: Path, mod_names: List[str], stop_callback) -> InjectionResult:
         t0 = time.perf_counter()
         self.last_injection_timing = None
+
+        def nothing(reason: str) -> InjectionResult:
+            return InjectionResult.nothing(mod_names, reason)
+
         if self.final_dir is None:
             log.error("[BACKEND] The game folder is not known: nothing applied")
-            return False
+            return nothing(FAILED)
         packages = _packages(mods_dir, mod_names)
         if not packages:
-            return False
+            return nothing(NOT_PLACED)
 
         leftovers = self.leftover_games()
         game = _GameCheck(leftovers)
 
+        def stopped() -> bool:
+            """Whether the injection is called off: Rose closes, the game is over."""
+            try:
+                return bool(self._closing or (stop_callback is not None and stop_callback()))
+            except Exception:  # noqa: BLE001 - a broken callback does not stop the injection
+                return False
+
         def cancelled() -> bool:
             """Whether to stop now: Rose closes, the injection was stopped, the game started."""
-            try:
-                if self._closing or (stop_callback is not None and stop_callback()):
-                    return True
-            except Exception:  # noqa: BLE001 - a broken callback does not stop the injection
-                pass
-            return game.may_run()
+            return stopped() or game.may_run()
 
         # A build ahead of other packages stops now: the game starts soon. One of
         # these very packages goes on (it is further along than a new build).
@@ -589,6 +599,11 @@ class WadAlignBackend:
         # selection): one that places a package anew would end after the game
         # has started
         wanted_key = _packages_key(packages, self.map_id_source())
+        asked_key, asked_at = self._asked
+        # Late says nothing of why: a selection never asked for ahead is a
+        # selection Rose missed, not one the player changed at the last moment
+        asked = (f"asked for {time.perf_counter() - asked_at:.2f}s before" if wanted_key is not None and asked_key == wanted_key
+                 else "never asked for ahead")
         ready = self._prepared is not None and self._prepared.key == wanted_key
         if self._preparing_key is None or self._preparing_key != wanted_key:
             self._prepare_cancel.set()
@@ -599,7 +614,7 @@ class WadAlignBackend:
             self._prepare_hurry.clear()
             if self._closing:
                 log.info("[BACKEND] Rose is closing: nothing applied")
-                return False
+                return nothing(NOT_WRITTEN)
             if game.may_run():
                 log.warning("[BACKEND] The game is already running (or may be): its files cannot be changed now")
                 report_issue(
@@ -608,12 +623,12 @@ class WadAlignBackend:
                     "Injection failed: the game had already started.",
                     hint="Retry next game. If it keeps happening, raise the Injection Threshold in Settings.",
                 )
-                return False
+                return nothing(NOT_WRITTEN)
             # The build reads the game's files: they must be the game's own
             try:
                 if not self.store.restore(lock_timeout=5.0, cancelled=stop_callback, final_dir=self.final_dir):
                     log.error("[BACKEND] A patch from an earlier game could not be taken out: nothing applied")
-                    return False
+                    return nothing(NOT_WRITTEN if stopped() else FAILED)
             except PatchRecordLost as e:
                 # The build below refuses any game file that still holds a patch
                 log.error(f"[BACKEND] The earlier patch's record was lost: {e}")
@@ -621,38 +636,42 @@ class WadAlignBackend:
                 log.error(f"[BACKEND] Could not take an earlier patch out: {e}")
                 if leftovers:
                     _report_leftover_game(e)
-                return False
+                    return nothing(NOT_WRITTEN)
+                return nothing(FAILED)
             except Exception as e:  # noqa: BLE001
                 log.error(f"[BACKEND] Could not take an earlier patch out: {e}", exc_info=True)
-                return False
+                return nothing(FAILED)
 
             t_build = time.perf_counter()
+            late = False  # what the patch does not hold was not ready, rather than refused
             patch = self._take_prepared(packages)
             if patch is None:
                 # Not built in time (the selection changed in the last seconds):
                 # what is ready of it goes, where a build would end after the
                 # game started and leave it with nothing
                 patch, missing = self._take_ready_part(packages)
-                if patch is not None:
-                    log.warning(f"[BACKEND] The selection was not ready in time: applying {', '.join(patch.skins)}; "
-                                f"not in this game: {', '.join(missing)}")
+                if missing:
+                    late = True
+                    log.warning(f"[BACKEND] The selection was not ready in time ({asked}): applying "
+                                f"{', '.join(patch.skins)}; not in this game: {', '.join(missing)}")
             self._ready_parts = []
             if patch is None:
                 # Nothing ready: what the kept placements give in milliseconds,
                 # before a build of seconds that the game would not wait for
                 patch, missing = self._build_from_kept(packages)
                 if patch is not None and missing:
-                    log.warning(f"[BACKEND] The selection was not ready in time: applying {', '.join(patch.skins)}; "
-                                f"not in this game: {', '.join(missing)}")
+                    late = True
+                    log.warning(f"[BACKEND] The selection was not ready in time ({asked}): applying "
+                                f"{', '.join(patch.skins)}; not in this game: {', '.join(missing)}")
             if patch is None:
-                patch = self._build(packages)
+                patch, reason = self._build(packages)
                 if patch is None:
-                    return False
+                    return nothing(reason)
             t_apply = time.perf_counter()
             if cancelled():
                 log.warning("[BACKEND] The game started (or the injection was stopped) during the build: "
-                            "nothing applied")
-                return False
+                            f"nothing applied (the selection was {asked})")
+                return nothing(NOT_WRITTEN if stopped() else NOT_READY)
             try:
                 try:
                     self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
@@ -661,15 +680,16 @@ class WadAlignBackend:
                         raise
                     # Built before something changed the game's files: nothing was written
                     log.info(f"[BACKEND] The patch built ahead no longer fits ({e}): building it again")
-                    patch = self._build(packages)
+                    late = False
+                    patch, reason = self._build(packages)
                     if patch is None:
-                        return False
+                        return nothing(reason)
                     self.store.apply(patch, lock_timeout=5.0, cancelled=cancelled)
             except WadLocked as e:
                 log.error(f"[BACKEND] {e}: nothing applied")
                 if leftovers:
                     _report_leftover_game(e)
-                    return False
+                    return nothing(NOT_WRITTEN)
                 report_issue(
                     "INJECTION_FILES_LOCKED",
                     "warning",
@@ -677,13 +697,13 @@ class WadAlignBackend:
                     details={"error": str(e)},
                     hint="An antivirus scanning League's files can cause this: add League's folder to its exclusions.",
                 )
-                return False
+                return nothing(NOT_WRITTEN)
             except PatchError as e:
                 log.error(f"[BACKEND] Could not apply the patch: {e}")
-                return False
+                return nothing(NOT_WRITTEN if stopped() else NOT_READY if cancelled() else FAILED)
             except Exception as e:  # noqa: BLE001
                 log.error(f"[BACKEND] Applying the patch failed: {e}", exc_info=True)
-                return False
+                return nothing(FAILED)
             t_end = time.perf_counter()
         self.last_injection_timing = {
             "build_duration": t_apply - t_build,
@@ -693,7 +713,12 @@ class WadAlignBackend:
         built = "built ahead" if patch.prepared else f"build {t_apply - t_build:.2f}s"
         log.info(f"[BACKEND] Applied {', '.join(patch.skins)}: {patch.size:,} B in {len(patch.wads)} WAD(s) "
                  f"({built}, write {(t_end - t_apply) * 1000:.0f} ms, {(t_end - t0) * 1000:.0f} ms in all)")
-        return True
+        given = {package.name for package in packages}
+        return InjectionResult(
+            applied=tuple(name for name in mod_names if name in patch.skins),
+            left_out={name: NOT_READY if late and name in given else NOT_PLACED
+                      for name in mod_names if name not in patch.skins},
+        )
 
     def _build_from_kept(self, packages: List[Path]) -> Tuple[Optional[Patch], List[str]]:
         """The patch the kept placements give for *packages* without placing
@@ -720,22 +745,23 @@ class WadAlignBackend:
             log.debug(f"[BACKEND] Could not build from the kept placements: {e}")
             return None, []
 
-    def _build(self, packages: List[Path]) -> Optional[Patch]:
-        """The patch for *packages*, or None (logged) when none can be applied."""
+    def _build(self, packages: List[Path]) -> Tuple[Optional[Patch], str]:
+        """The patch for *packages*, or None (logged) and why when none can be applied."""
         try:
             builder = PatchBuilder(self.final_dir, self.map_id_source(), cache_dir=None, index_dir=index_dir(),
                                    plan_dir=plan_dir())
             add_all(builder, packages)
             if not builder.skins:
                 log.error("[BACKEND] None of the skins can be applied to this game")
-                return None
-            return builder.patch()
+                return None, NOT_PLACED
+            return builder.patch(), ""
         except GameFilesPatched as e:
             log.error(f"[BACKEND] {e}: nothing applied, the game's files need a repair")
             _report_repair(e)
+            return None, NOT_WRITTEN
         except Exception as e:  # noqa: BLE001 - the injection fails, Rose does not
             log.error(f"[BACKEND] Could not build the patch: {e}", exc_info=True)
-        return None
+            return None, FAILED
 
     # -- prepare
 
@@ -792,6 +818,8 @@ class WadAlignBackend:
         if self.final_dir is None or not packages:
             return
         key = _packages_key(packages, self.map_id_source())
+        if key is not None and key != self._asked[0]:
+            self._asked = (key, time.perf_counter())
         if key is None or (self._prepared is not None and self._prepared.key == key):
             return
         t0 = time.perf_counter()

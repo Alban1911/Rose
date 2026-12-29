@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
+from injection.core.results import NOT_READY, InjectionResult
 from state import SharedState
 from threads.handlers import swiftplay_handler as swiftplay_module
 from threads.handlers.phase_handler import PhaseHandler
@@ -143,13 +144,32 @@ class SwiftplayHistoricTests(unittest.TestCase):
             archive.touch()
             injector._resolve_zip.side_effect = [archive, None]
             injector._link_archive.return_value = archive
-            injector._apply.return_value = 0
+            injector._apply.side_effect = lambda names, **_: InjectionResult(tuple(names))
 
             self.handler.trigger_swiftplay_injection()
             self.handler.run_swiftplay_injection()
 
         self.assertEqual(injector._apply.call_args.args[0], [archive.name])
         self.mocks["write_historic_entry"].assert_called_once_with(ANIVIA, 34062)
+
+    def test_only_the_skins_that_reached_the_game_are_remembered(self):
+        self.tracking.update({ANIVIA: 34062, 1: 1001, 2: 2003})
+        self.handler.injection_manager = MagicMock()
+        injector = self.handler.injection_manager.injector
+        with TemporaryDirectory() as folder, patch("injection.core.results.report_issue") as report:
+            archives = {n: Path(folder) / n for n in ("34062", "1001")}
+            for archive in archives.values():
+                archive.touch()
+            injector._resolve_zip.side_effect = lambda name, **_: archives.get(name.split("_")[1])
+            injector._link_archive.side_effect = lambda archive: archive
+            injector._apply.side_effect = lambda names, **_: InjectionResult(("1001",), {"34062": NOT_READY})
+
+            self.handler.trigger_swiftplay_injection()
+            self.handler.run_swiftplay_injection()
+
+        self.mocks["write_historic_entry"].assert_called_once_with(1, 1001)
+        report.assert_called_once()
+        self.assertIn("skin 34062 (NOT_READY), skin 2003 (MISSING)", report.call_args.args[2])
 
     def test_returning_to_lobby_discards_preparation_even_without_a_search_state_update(self):
         state = self.handler.state

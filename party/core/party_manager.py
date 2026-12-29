@@ -603,12 +603,14 @@ class PartyManager:
         collector = self._skin_collector
         return bool(collector and collector.is_frozen())
 
-    def freeze_my_selection(self) -> None:
-        """Keep sharing the skin our injection is about to apply (see SkinCollector)."""
+    def freeze_my_selection(self, selection=None) -> None:
+        """Keep sharing the skin our injection is about to apply (see SkinCollector):
+        *selection*, the one the injection took."""
         if self._skin_collector:
             self._skin_collector.freeze_my_selection(
                 self.party_state.my_summoner_id,
                 self.party_state.my_summoner_name,
+                selection,
             )
 
     def _current_skin_state(self) -> Optional[dict]:

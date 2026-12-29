@@ -124,8 +124,7 @@ class HistoricModeHandler:
             if historic_value is not None and (
                 skin_id == base_skin_id or custom_mod_applies
             ):
-                self.state.historic_mode_active = True
-                self.state.historic_skin_id = historic_value
+                self.state.update_selection(historic_mode_active=True, historic_skin_id=historic_value)
 
                 if is_custom_mod_path(historic_value):
                     log.info(f"[HISTORIC] Historic mode ACTIVATED for champion {self.state.locked_champ_id} (custom mod path: {historic_value})")
@@ -171,8 +170,7 @@ class HistoricModeHandler:
         if new_base_skin_id != base_skin_id:
 
             # Skin changed to a different base skin - deactivate historic mode
-            self.state.historic_mode_active = False
-            self.state.historic_skin_id = None
+            self.state.update_selection(historic_mode_active=False, historic_skin_id=None)
             log.info(f"[HISTORIC] Historic mode DEACTIVATED - skin changed from default to {skin_id} (base: {new_base_skin_id})")
             
             # Broadcast state to JavaScript

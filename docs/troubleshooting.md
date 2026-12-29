@@ -46,6 +46,16 @@ Mods are refreshed outside champion select and games. A refresh that is running 
 
 On a slower PC, raise the Injection Threshold in Settings.
 
+**Troubleshooting** lists what was left out of the last game, and why. The rest of your selection was applied.
+
+| Reason | What to do |
+| --- | --- |
+| Not ready in time | Choose your skins and mods a few seconds before the end of champion select |
+| Its file is not on this PC | Restart Rose to download the missing skins. For a custom mod, add it again |
+| It goes with the skin it is made for | Get that skin first, as above |
+| It needs a refresh | See [A mod needs a refresh](#a-mod-needs-a-refresh) |
+| It does not fit this version of the game, or beside your other mods | Look for an update of the mod, or select fewer mods together |
+
 ## The game's files need a repair
 
 Rose puts the game's original files back when the game closes, or at its next start if it was closed meanwhile. If that could not be done (its saved record was lost, for example after a disk cleanup), the Troubleshooting panel says the game's files need a repair, and Rose applies nothing until they are repaired: in the Riot Client, open League's settings and choose **Repair**.

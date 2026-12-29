@@ -6152,6 +6152,25 @@
           };
         }
 
+        if (code === "MODS_NOT_APPLIED") {
+          // One line per skin or mod, with why (injection/core/results.py)
+          const reasons = {
+            MISSING: t("its file is not on this PC. Restart Rose to download missing skins."),
+            NO_CLASSIC: t("it has no Rift Classic version."),
+            WITHOUT_SKIN: t("it goes with the skin it is made for, which is missing."),
+            NEEDS_REFRESH: t("it needs a refresh (Manage custom mods)."),
+            NOT_READY: t("it was not ready in time. Choose it a few seconds earlier."),
+            NOT_PLACED: t("it does not fit this version of the game, or beside your other mods."),
+            FAILED: t("an error occurred, see the latest log."),
+          };
+          const items = Array.isArray(e?.items) ? e.items : [];
+          return {
+            title: t("A skin or mod was not applied"),
+            details: items.map(({ name, reason }) =>
+              `${name === "a friend's skin" ? t(name) : name}: ${reasons[reason] || reasons.FAILED}`),
+          };
+        }
+
         // Fallback: show raw error text as-is.
         return {
           title: raw ? tAny(raw) : t("(unknown error)"),

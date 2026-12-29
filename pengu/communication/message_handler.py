@@ -26,6 +26,7 @@ from config import get_config_float, get_config_option, set_config_option
 from injection.mods.mod_source import ModSource
 from injection.mods.storage import ModStorageService
 from utils.core.paths import get_user_data_dir, get_asset_path, open_folder_in_explorer
+from injection.core import results as left_out
 from utils.core import issue_reporter
 from utils.core.issue_reporter import clear_issues, in_this_session, parse_stamp, read_issues_tail, remove_issues
 from utils.core.safe_extract import MOD_ARCHIVE_SUFFIXES
@@ -842,11 +843,14 @@ class MessageHandler:
                 "INJECTION_FILES_LOCKED": "A game file was in use by another program",
                 "INJECTION_OLD_GAME_RUNNING": "A game from earlier is still running",
                 "GAME_FILES_NEED_REPAIR": "League's files could not be restored",
+                left_out.ISSUE_CODE: "A skin or mod was not applied",
             }
 
             def _summarize(msg: str, fix: str, code: str = "") -> Optional[dict]:
                 ml = (msg or "").lower()
                 fl = (fix or "").lower()
+                if code == left_out.ISSUE_CODE:
+                    return {"code": code, "text": own_texts[code], "items": left_out.read_report(msg)}
                 if code in own_texts:
                     return {"code": code, "text": own_texts[code]}
 
