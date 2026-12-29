@@ -104,6 +104,11 @@ def _refusal_until(response: requests.Response) -> Optional[float]:
     return now + DEFAULT_BACKOFF_S
 
 
+def is_limit(response: requests.Response) -> bool:
+    """Whether GitHub refuses this request for its limit, and not for another reason."""
+    return _refusal_until(response) is not None
+
+
 def note_response(response: requests.Response, limit: str = API) -> None:
     """Record a rate-limit refusal from GitHub (its API, or the host of *limit*)."""
     until = _refusal_until(response)

@@ -160,7 +160,7 @@ Rose has three parts:
 `main.py` starts the **launcher** (`launcher/`), which runs before the app proper:
 
 1. **Update check**: looks for a newer GitHub release, downloads its update package, and hands it to a Windows helper that stages it beside the installation (`<install>.update`) before switching. The notes of the running version's release are shown in Settings (**Patch notes**, `utils/core/release_notes.py`).
-2. **Skin sync**: syncs the skin library from the [LeagueSkins](https://github.com/Alban1911/LeagueSkins) manifest, downloading only the files that differ.
+2. **Skin sync**: syncs the skin library from the [LeagueSkins](https://github.com/Alban1911/LeagueSkins) manifest, downloading only the files that differ, many per request ([Skin library distribution](docs/skin-distribution.md)).
 
 The app (`main/`) then requires administrator rights, takes a single-instance lock, puts back the game files a killed or crashed Rose left patched (after the game, if one runs), indexes the game's files for this game version, starts the tray icon, activates Pengu Loader, and starts its threads. It talks to:
 

@@ -1,5 +1,8 @@
+import errno
 import hashlib
 import json
+import os
+import re
 import tempfile
 import threading
 import time
@@ -9,9 +12,12 @@ from email.utils import formatdate
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
+
 from utils.download import github_rate_limit, skin_sync
 from utils.download.repo_downloader import RepoDownloader
 from utils.download.skin_sync import MANIFEST_URL, RAW_BASE, TREE_API_URL, SkinSync, blob_sha
+from utils.tests.test_git_fetch import blobs_answer, pkt
 
 COMMIT = "c0ffee" * 6 + "abcd"
 
@@ -39,7 +45,6 @@ class FakeResponse:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            import requests
             raise requests.HTTPError(f"HTTP {self.status_code}", response=self)
 
     def __enter__(self):
@@ -47,6 +52,14 @@ class FakeResponse:
 
     def __exit__(self, *exc):
         return False
+
+
+class CutResponse(FakeResponse):
+    """An answer whose connection drops after its content"""
+
+    def iter_content(self, chunk_size=1):
+        yield from super().iter_content(chunk_size)
+        raise requests.exceptions.ChunkedEncodingError("Connection broken")
 
 
 class FakeGitHub:
@@ -63,6 +76,28 @@ class FakeGitHub:
         self.wrong_content = set()
         self.commit_gone = False
         self.lock = threading.Lock()
+        self.git_status = 404  # the files cannot be asked for together
+        self.fetches = []  # the blob SHAs of each request for many files
+        self.cut_after = []  # for each of the next ones: the part of the answer that arrives
+        self.git_missing = set()  # blob SHAs the git server does not have
+
+    def post(self, url, data=None, headers=None, stream=False, allow_redirects=True, timeout=None):
+        assert url == "https://github.com/Alban1911/LeagueSkins.git/git-upload-pack" and not allow_redirects
+        wants = [sha.decode() for sha in re.findall(rb"want ([0-9a-f]{40})\n", data)]
+        self.fetches.append(wants)
+        if isinstance(self.git_status, Exception):
+            raise self.git_status
+        if self.git_status != 200:
+            return FakeResponse(self.git_status, headers=self.refusal_headers)
+        for sha in wants:
+            if sha in self.git_missing:
+                return FakeResponse(200, pkt(f"ERR upload-pack: not our ref {sha}".encode()))
+        blobs = {git_sha(data): b"tampered " + data if path in self.wrong_content else data
+                 for path, data in self.files.items()}
+        answer = blobs_answer([blobs[sha] for sha in wants])
+        if self.cut_after:
+            return CutResponse(200, answer[:int(len(answer) * self.cut_after.pop(0))])
+        return FakeResponse(200, answer)
 
     def manifest(self):
         files = [[path, git_sha(data), len(data)] for path, data in sorted(self.files.items())]
@@ -551,6 +586,261 @@ class SkinSyncTests(unittest.TestCase):
         path = self.root / "file"
         path.write_bytes(b"hello\n")
         self.assertEqual(blob_sha(path), "ce013625030ba8dba906f756967f9e9ca394464a")  # git hash-object
+
+
+class BatchedSyncTests(unittest.TestCase):
+    """The files asked for together (git_fetch)"""
+    COUNT = 40
+
+    def setUp(self):
+        SkinSyncTests.setUp(self)
+        self.github.git_status = 200
+        self.github.files = {f"skins/1/{i}/{i}.fantome": os.urandom(600 + i % 90) for i in range(1001, 1001 + self.COUNT)}
+
+    synchronizer, sync, local, later = (
+        SkinSyncTests.synchronizer, SkinSyncTests.sync, SkinSyncTests.local, SkinSyncTests.later)
+
+    def assert_library_is_whole(self):
+        for path, data in self.github.files.items():
+            self.assertEqual(self.local(path).read_bytes(), data, path)
+        self.assertEqual(list(self.root.rglob("*.tmp")), [])
+
+    def test_a_whole_library_takes_two_requests(self):
+        result = self.sync()
+
+        self.assertTrue(result.complete)
+        self.assertEqual((result.downloaded, result.batched, result.batches), (self.COUNT, self.COUNT, 1))
+        self.assertEqual(self.github.calls, [MANIFEST_URL])  # and no file by file download
+        self.assertEqual(len(self.github.fetches), 1)
+        self.assert_library_is_whole()
+
+    def test_only_what_changed_is_asked_for(self):
+        self.sync()
+        changed = "skins/1/1003/1003.fantome"
+        self.github.files[changed] = b"new version"
+        self.github.etag = '"manifest-2"'
+        self.github.fetches.clear()
+
+        self.assertTrue(self.sync().complete)
+        self.assertEqual(self.github.fetches, [[git_sha(b"new version")]])
+        self.github.fetches.clear()
+        self.sync()
+        self.assertEqual(self.github.fetches, [])
+
+    def test_the_same_content_at_two_paths_is_asked_for_once(self):
+        self.github.files["classic/1/1001/1001.fantome"] = self.github.files["skins/1/1001/1001.fantome"]
+
+        self.assertTrue(self.sync().complete)
+        self.assertEqual(len(self.github.fetches[0]), self.COUNT)
+        self.assert_library_is_whole()
+
+    def test_a_dropped_connection_goes_on_from_where_it_stopped(self):
+        self.github.cut_after = [0.4, 0.5]
+
+        result = self.sync()
+
+        self.assertTrue(result.complete)
+        asked = [len(wants) for wants in self.github.fetches]
+        self.assertEqual(asked[0], self.COUNT)
+        self.assertTrue(asked[0] > asked[1] > asked[2], asked)
+        self.assertEqual(result.downloaded, self.COUNT)  # none twice
+        self.assertEqual(self.github.calls, [MANIFEST_URL])
+        self.assert_library_is_whole()
+
+    def test_a_connection_that_always_drops_does_not_ask_for_ever(self):
+        self.github.cut_after = [0.03] * 100
+        self.github.throttle_after = 0  # nor file by file
+
+        self.sync()
+
+        self.assertLessEqual(len(self.github.fetches), skin_sync.BATCH_REQUESTS)
+
+    def test_a_killed_sync_keeps_what_landed(self):
+        real = SkinSync._landed
+        landed = []
+
+        def killed(sync, state, path, local, sha):
+            real(sync, state, path, local, sha)
+            landed.append(path)
+            if len(landed) == 15:
+                raise KeyboardInterrupt
+        with patch.object(SkinSync, "_landed", killed), self.assertRaises(KeyboardInterrupt):
+            self.sync()
+        self.github.fetches.clear()
+
+        result = self.sync()
+
+        self.assertTrue(result.complete)
+        self.assertEqual(result.downloaded, self.COUNT - 15)
+        self.assertEqual(len(self.github.fetches[0]), self.COUNT - 15)
+        self.assert_library_is_whole()
+
+    def test_a_refusal_for_the_limit_stops_everything_and_is_waited_for(self):
+        self.github.git_status = 429
+        self.github.refusal_headers = {"Retry-After": "120"}
+
+        first = self.sync()
+
+        self.assertTrue(first.throttled)
+        self.assertEqual(len(first.pending), self.COUNT)
+        self.assertEqual(self.github.calls, [MANIFEST_URL])  # not got around file by file
+        self.assertEqual(len(self.github.fetches), 1)
+        self.github.git_status = 200
+        with self.later(110):
+            self.assertIsNone(self.sync())
+        self.assertEqual(len(self.github.fetches), 1)
+        with self.later(130):
+            self.assertTrue(self.sync().complete)
+        self.assert_library_is_whole()
+
+    def test_a_refusal_after_a_part_keeps_the_part(self):
+        self.github.cut_after = [0.5]
+        real_post = self.github.post
+
+        def post(*args, **kwargs):
+            if self.github.fetches:
+                self.github.git_status = 429
+            return real_post(*args, **kwargs)
+        self.github.post = post
+
+        result = self.sync()
+
+        self.assertTrue(result.throttled)
+        self.assertGreater(result.downloaded, 0)
+        self.assertEqual(result.downloaded + len(result.pending), self.COUNT)
+        self.assertEqual(len(set(result.pending)), len(result.pending))
+
+    def test_content_that_is_not_the_manifests_is_never_written(self):
+        path = "skins/1/1005/1005.fantome"
+        self.github.wrong_content.add(path)
+
+        result = self.sync()
+
+        self.assertFalse(result.complete)
+        self.assertEqual(result.pending, [path])
+        self.assertEqual(result.downloaded, self.COUNT - 1)
+        self.assertFalse(self.local(path).exists())
+
+    def test_without_the_git_service_the_files_come_one_by_one(self):
+        for status in (403, 404, 503, requests.ConnectionError("blocked"), requests.Timeout("slow")):
+            with self.subTest(status=status):
+                self.github.git_status = status
+                self.github.fetches.clear()
+                self.github.files = {path: data + b"!" for path, data in self.github.files.items()}
+                self.github.etag += "x"
+                result = self.sync()
+                self.assertTrue(result.complete)
+                self.assertEqual(result.batched, 0)
+                self.assertLessEqual(len(self.github.fetches), skin_sync.DOWNLOAD_ATTEMPTS)
+                self.assert_library_is_whole()
+
+    def test_one_by_one_stays_under_what_github_refuses(self):
+        self.github.git_status = 404
+        with patch.object(skin_sync, "SINGLE_FILES", 15):
+            starts = [self.sync() for _ in range(3)]
+
+        self.assertEqual([r.downloaded for r in starts], [15, 15, 10])
+        self.assertEqual([r.complete for r in starts], [False, False, True])
+        self.assertEqual([len(r.pending) for r in starts], [25, 10, 0])
+        self.assert_library_is_whole()
+
+    def test_a_blob_the_git_server_does_not_have_comes_by_itself(self):
+        path = "skins/1/1007/1007.fantome"
+        self.github.git_missing.add(git_sha(self.github.files[path]))
+
+        result = self.sync()
+
+        self.assertTrue(result.complete)
+        self.assertEqual(result.batched, self.COUNT - 1)
+        self.assertEqual(self.github.downloads(), [f"{RAW_BASE}/{COMMIT}/{path}"])
+        self.assert_library_is_whole()
+
+    def test_a_large_library_is_asked_for_in_bounded_requests(self):
+        with patch.object(skin_sync, "BATCH_BYTES", 5000), patch.object(skin_sync, "BATCH_FILES", 7):
+            result = self.sync()
+
+        self.assertTrue(result.complete)
+        sizes = {git_sha(data): len(data) for data in self.github.files.values()}
+        for wants in self.github.fetches:
+            self.assertLessEqual(len(wants), 7)
+            self.assertLessEqual(sum(sizes[sha] for sha in wants), 5000)
+        self.assertEqual(sum(map(len, self.github.fetches)), self.COUNT)
+        self.assert_library_is_whole()
+
+    def test_a_locked_file_leaves_only_itself_out(self):
+        locked = self.local("skins/1/1009/1009.fantome")
+        real = skin_sync.atomic_write
+
+        def write(path, *args, **kwargs):
+            if path == locked:
+                raise PermissionError(errno.EACCES, "in use")
+            return real(path, *args, **kwargs)
+        with patch.object(skin_sync, "atomic_write", write):
+            result = self.sync()
+
+        self.assertEqual(result.pending, ["skins/1/1009/1009.fantome"])
+        self.assertEqual(self.github.downloads(), [])  # asking another way would not unlock it
+        self.assertTrue(self.sync().complete)
+
+    def test_a_full_disk_stops_the_sync_and_the_next_one_goes_on(self):
+        real = skin_sync.atomic_write
+        written = []
+
+        def write(path, *args, **kwargs):
+            if path.suffix == ".fantome":
+                if len(written) >= 10:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                written.append(path)
+            return real(path, *args, **kwargs)
+        with patch.object(skin_sync, "atomic_write", write):
+            result = self.sync()
+
+        self.assertFalse(result.complete)
+        self.assertFalse(result.throttled)
+        self.assertEqual((result.downloaded, len(result.pending), result.failed), (10, self.COUNT - 10, 1))
+        self.assertEqual(self.github.downloads(), [])
+        self.assertTrue(self.sync().complete)
+        self.assert_library_is_whole()
+
+    def test_a_host_that_does_not_answer_is_not_asked_for_every_file(self):
+        self.github.files = {f"skins/1/{i}/{i}.fantome": b"skin %d" % i for i in range(300)}
+        self.github.git_status = requests.ConnectionError("offline")
+        asked = []
+        real_get = self.github.get
+
+        def get(url, **kwargs):
+            if url == MANIFEST_URL:
+                return real_get(url, **kwargs)
+            asked.append(url)
+            raise requests.ConnectionError("offline")
+        self.github.get = get
+
+        result = self.sync()
+
+        self.assertFalse(result.complete)
+        self.assertEqual(len(result.pending), 300)
+        self.assertLess(len(asked), 60)
+
+    def test_an_installation_of_an_earlier_rose_goes_on_from_its_state(self):
+        """The state and files 1.6.3 left (a sync GitHub throttled) are used as they are"""
+        known = {}
+        for path in sorted(self.github.files)[:12]:
+            data = self.github.files[path]
+            local = self.local(path)
+            local.parent.mkdir(parents=True)
+            local.write_bytes(data)
+            known[path] = [git_sha(data), len(data), local.stat().st_mtime_ns]
+        (self.skins / skin_sync.STATE_FILE).write_text(json.dumps({
+            "files": known, "completed_files": {}, "manifest_etag": None, "commit": COMMIT, "complete": False,
+        }), encoding="utf-8")
+
+        result = self.sync()
+
+        self.assertTrue(result.complete)
+        self.assertEqual(len(self.github.fetches[0]), self.COUNT - 12)
+        state = json.loads((self.skins / skin_sync.STATE_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(set(state), {"files", "completed_files", "manifest_etag", "commit", "complete"})
+        self.assertEqual(len(state["files"]), self.COUNT)  # and an earlier Rose reads ours
 
 
 class RateLimitTests(unittest.TestCase):

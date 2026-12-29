@@ -50,6 +50,13 @@ On a slower PC, raise the Injection Threshold in Settings.
 
 Rose puts the game's original files back when the game closes, or at its next start if it was closed meanwhile. If that could not be done (its saved record was lost, for example after a disk cleanup), the Troubleshooting panel says the game's files need a repair, and Rose applies nothing until they are repaired: in the Riot Client, open League's settings and choose **Repair**.
 
+## Skins are missing after a start
+
+Rose downloads its skin library when it starts. If GitHub refused the downloads for its limit, or the connection failed, the log says `Sync incomplete` and what is already there is kept.
+
+- **"No skin download before 15:30" in the log.** GitHub asked Rose to wait. Start Rose again after that time: it goes on from where it stopped. Starting it earlier asks for nothing.
+- **A skin is not on your PC yet.** It cannot be applied before the download completes.
+
 ## Rose won't start after an interrupted update
 
 Rose stages each update beside the installation and keeps the previous version there.

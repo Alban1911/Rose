@@ -6,10 +6,16 @@ LeagueSkins publishes manifest.json on its "manifest" branch (a workflow
 rebuilds it on every push): the git blob SHA and size of every file under
 skins/, classic/ and resources/. The sync reads it from
 raw.githubusercontent.com, compares it with the files on disk, and downloads
-only the ones that differ, pinned to the manifest's commit, each checked
-against its blob SHA. None of this is a GitHub API call, so the 60 calls an
-hour GitHub allows without a login are not spent, and it does not use the
-repository ZIP, which GitHub refuses (429) for a library this size.
+only the ones that differ, each checked against its blob SHA. None of this is
+a GitHub API call, so the 60 calls an hour GitHub allows without a login are
+not spent, and it does not use the repository ZIP, which GitHub refuses (429)
+for a library this size.
+
+A new game version changes nearly every file: one request per file is 11000
+requests, which GitHub refuses (429) after about a thousand. The files are
+asked for together instead, as `git clone` does (utils.download.git_fetch): a
+few requests for the whole library. What those did not give is then downloaded
+file by file, pinned to the manifest's commit, a thousand per start at most.
 
 Each file that lands is recorded right away (.skin_sync_state.json), so an
 interrupted sync resumes where it stopped instead of starting over. A file
@@ -17,9 +23,10 @@ already on disk is trusted when it matches what was recorded for it (size and
 modification time); otherwise its blob SHA is computed once.
 Only a complete sync can retire files from the last completed library.
 
-When raw.githubusercontent.com refuses a request for its limit, the wait it
-asks for (Retry-After) is saved (github_rate_limit) and no sync asks it for
-anything before then, Rose restarted or not.
+When GitHub refuses either kind of download for its limit, the wait it asks
+for (Retry-After) is saved (github_rate_limit) and no sync asks for anything
+before then, Rose restarted or not: the other way of downloading is not used
+to get around the refusal.
 
 Without a manifest, the repository tree is listed with one API call instead
 (files then come from main), unless GitHub's rate limit refuses it.
@@ -27,6 +34,7 @@ Without a manifest, the repository tree is listed with one API call instead
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -46,13 +54,14 @@ from utils.core.atomic_file import atomic_write, write_text_atomic
 from utils.core.junction import is_junction
 from utils.core.logging import get_logger
 
-from . import github_rate_limit
+from . import git_fetch, github_rate_limit
 
 log = get_logger()
 
 REPO = "Alban1911/LeagueSkins"
 MANIFEST_URL = f"https://raw.githubusercontent.com/{REPO}/manifest/manifest.json"
 RAW_BASE = f"https://raw.githubusercontent.com/{REPO}"
+REPOSITORY_URL = f"https://github.com/{REPO}"
 TREE_API_URL = f"https://api.github.com/repos/{REPO}/git/trees/main?recursive=1"
 SYNCED_FOLDERS = ("skins", "classic", "resources")
 MANIFEST_VERSION = 1
@@ -69,6 +78,15 @@ DOWNLOAD_PROBE_GAIN = 1.15
 # Checking files on disk is bound by opening them, not by hashing: more threads
 VERIFY_WORKERS = 8
 DOWNLOAD_ATTEMPTS = 3
+# What one request asks for at most. The library has been from 0.2 to 4.7 GB
+BATCH_FILES = 12000
+BATCH_BYTES = 512 * 1024 * 1024
+# Requests for one batch, on a connection that keeps dropping
+BATCH_REQUESTS = 12
+# Files downloaded one by one per start: GitHub refused after about 1200
+SINGLE_FILES = 1000
+# Files in a row the host did not answer for before the sync gives up
+UNREACHABLE_FILES = 12
 STATE_FLUSH_S = 2.0
 PROGRESS_INTERVAL_S = 0.25
 CHUNK = 1024 * 1024
@@ -76,8 +94,15 @@ CHUNK = 1024 * 1024
 ProgressCallback = Callable[[float, Optional[str]], None]
 
 
+Entry = Tuple[str, Path, str, int]  # repo path, local path, blob SHA, size
+
+
 class _ContentMismatch(Exception):
     """A download whose blob SHA is not the manifest's."""
+
+
+def _disk_full(error: OSError) -> bool:
+    return error.errno == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112)
 
 
 def blob_sha(path: Path) -> str:
@@ -118,6 +143,8 @@ class SyncResult:
     failed: int = 0
     removed: int = 0
     throttled: bool = False
+    batched: int = 0  # of downloaded, those that came many per request
+    batches: int = 0  # the requests they took
     pending: List[str] = field(default_factory=list)
 
 
@@ -182,6 +209,7 @@ class SkinSync:
         self._local = threading.local()
         self._stop = threading.Event()
         self._last_progress = 0.0
+        self._last_flush = 0.0
 
     # -- state ------------------------------------------------------------------
     def _load_state(self) -> dict:
@@ -422,6 +450,174 @@ class SkinSync:
         return todo, unresolved
 
     # -- downloads --------------------------------------------------------------
+    def _landed(self, state: dict, path: str, local: Path, sha: str) -> None:
+        """Record a file that is in place, so an interrupted sync goes on from it."""
+        try:
+            stat = local.stat()
+            state["files"][path] = [sha, stat.st_size, stat.st_mtime_ns]
+        except OSError:
+            pass
+        if time.monotonic() - self._last_flush >= STATE_FLUSH_S:
+            self._save_state(state)
+            self._last_flush = time.monotonic()
+
+    def _emit_transfer(self, done: int, total: int) -> None:
+        self._emit(15 + 80 * done / total, f"Downloading skins... {_format_size(done)} / {_format_size(total)}")
+
+    @staticmethod
+    def _batches(todo: List[Entry]) -> Iterable[List[Entry]]:
+        batch: List[Entry] = []
+        size = 0
+        for entry in todo:
+            if batch and (len(batch) >= BATCH_FILES or size + entry[3] > BATCH_BYTES):
+                yield batch
+                batch, size = [], 0
+            batch.append(entry)
+            size += entry[3]
+        if batch:
+            yield batch
+
+    def download_batched(self, state: dict, todo: List[Entry], result: SyncResult) -> List[Entry]:
+        """Download *todo* many files per request (git_fetch), into *result*.
+
+        Returns what is left for the file by file download: what the server
+        did not give. result.pending is what no other request should be made for
+        now (a refusal for GitHub's limit, a file that cannot be written)."""
+        if not todo:
+            return []
+        total = sum(entry[3] for entry in todo) or 1
+        log.info(f"[SKINS] Downloading {len(todo)} files ({_format_size(total)})")
+        self._emit(15, f"Downloading {len(todo)} skin files...", force=True)
+        self._last_flush = time.monotonic()
+        started = time.monotonic()
+        done = 0
+        left: List[Entry] = []
+
+        def landed(size: int) -> None:
+            nonlocal done
+            done += size
+            self._emit_transfer(done, total)
+
+        batches = list(self._batches(todo))
+        for index, batch in enumerate(batches):
+            missing, usable = self._download_batch(state, batch, result, landed)
+            if self._stop.is_set() or not usable:
+                missing = missing + [entry for later in batches[index + 1:] for entry in later]
+            if self._stop.is_set():
+                result.pending.extend(entry[0] for entry in missing)
+                break
+            left.extend(missing)
+            if not usable:
+                break
+        if result.batched:
+            seconds = time.monotonic() - started
+            log.info(f"[SKINS] {result.batched} files ({_format_size(done)}) in {result.batches} request(s), {seconds:.1f}s")
+        return left
+
+    def _download_batch(self, state: dict, batch: List[Entry], result: SyncResult,
+                        landed: Callable[[int], None]) -> Tuple[List[Entry], bool]:
+        """One batch, asked for again from where it stopped when the connection
+        drops. The entries it did not get, and whether to ask for more this way."""
+        wanted: Dict[str, List[Entry]] = {}
+        for entry in batch:
+            wanted.setdefault(entry[2], []).append(entry)
+        in_place: Dict[str, Path] = {}  # by SHA: the bases of the deltas
+        refused: List[Entry] = []
+        max_size = max(entry[3] for entry in batch)
+        failures = 0
+        usable = True
+        for _ in range(BATCH_REQUESTS):
+            if not wanted or failures >= DOWNLOAD_ATTEMPTS or self._stop.is_set():
+                break
+            before = len(wanted)
+            detail = "the server sent only a part of them"
+            try:
+                with git_fetch.post_fetch(self._session(), REPOSITORY_URL, wanted, APP_USER_AGENT,
+                                          SKIN_DOWNLOAD_STREAM_TIMEOUT_S) as response:
+                    result.batches += 1
+                    if github_rate_limit.is_limit(response):
+                        self._throttled(response, result)
+                        break
+                    if response.status_code != 200:
+                        detail = f"HTTP {response.status_code}"
+                        if response.status_code < 500:
+                            usable = False
+                            log.warning(f"[SKINS] The files cannot be downloaded together ({detail})")
+                            break
+                        raise git_fetch.GitFetchError(detail)
+                    for sha, data in git_fetch.read_blobs(
+                            response.iter_content(git_fetch.CHUNK), len(wanted), max_size,
+                            lambda name: self._read_landed(in_place.get(name))):
+                        for entry in wanted.pop(sha, ()):
+                            path, local, _, size = entry
+                            if len(data) != size:
+                                refused.append(entry)  # not the manifest's: never written
+                            elif self._write(local, data, path, result):
+                                in_place[sha] = local
+                                result.downloaded += 1
+                                result.batched += 1
+                                self._landed(state, path, local, sha)
+                                landed(size)
+                        if self._stop.is_set():
+                            break
+            except git_fetch.BlobUnavailable as e:
+                gone = wanted.pop(e.sha, None)
+                log.info(f"[SKINS] {e}")
+                if gone is not None:
+                    refused.extend(gone)
+                    failures += 1  # each costs a request: a few are asked around, not hundreds
+                    continue
+                detail = str(e)
+            except (git_fetch.GitFetchError, requests.RequestException) as e:
+                detail = str(e)
+            if not wanted or self._stop.is_set():
+                break
+            # A connection that drops now and then still gets everything
+            failures = 1 if len(wanted) < before else failures + 1
+            log.info(f"[SKINS] A download of {before} files stopped with {len(wanted)} left: {detail}")
+            if failures < DOWNLOAD_ATTEMPTS:
+                time.sleep(min(2 ** (failures - 1), 4))
+        if wanted and usable and not self._stop.is_set():
+            usable = False
+            log.warning(f"[SKINS] {len(wanted)} files could not be downloaded together")
+        return refused + [entry for entries in wanted.values() for entry in entries], usable
+
+    @staticmethod
+    def _read_landed(local: Optional[Path]) -> Optional[bytes]:
+        try:
+            return None if local is None else local.read_bytes()
+        except OSError:
+            return None
+
+    def _write(self, local: Path, data: bytes, path: str, result: SyncResult) -> bool:
+        """Put a checked file in place. One that cannot be written is left as it
+        is: downloading it another way would not help."""
+        try:
+            with atomic_write(local, "wb", durable=False) as handle:
+                handle.write(data)
+            return True
+        except OSError as e:
+            result.pending.append(path)
+            result.failed += 1
+            log.warning(f"[SKINS] Could not write {path}: {e}")
+            if _disk_full(e):
+                self._stop.set()
+                log.error("[SKINS] The disk is full - the rest is downloaded at a later start")
+            return False
+
+    def _throttled(self, response: requests.Response, result: SyncResult) -> None:
+        """GitHub refuses downloads: stop asking, this way or another."""
+        self._stop.set()
+        github_rate_limit.note_response(response, github_rate_limit.RAW)
+        self._say_throttled(f"HTTP {response.status_code}", result)
+
+    @staticmethod
+    def _say_throttled(detail: Optional[str], result: SyncResult) -> None:
+        if not result.throttled:
+            result.throttled = True
+            log.warning(f"[SKINS] GitHub is throttling the downloads ({detail}) - "
+                        "the rest is downloaded at a later start")
+
     def _urls(self, manifest: Manifest, path: str) -> List[str]:
         quoted = quote(path)
         urls = [f"{RAW_BASE}/{manifest.commit}/{quoted}"] if manifest.commit else []
@@ -430,13 +626,14 @@ class SkinSync:
         return urls
 
     def _download(self, manifest: Manifest, path: str, local: Path, sha: str, size: int) -> Tuple[str, Optional[str]]:
-        """("ok"|"failed"|"throttled"|"skipped", detail) for one file.
+        """("ok"|"failed"|"unreachable"|"throttled"|"skipped", detail) for one file.
 
         The file is hashed as it streams (the blob SHA covers a header with
         the size, which the manifest gives) and only replaces the one on disk
         when it matches.
         """
         detail = None
+        outcome = "failed"
         for url in self._urls(manifest, path):
             for attempt in range(DOWNLOAD_ATTEMPTS):
                 if self._stop.is_set():
@@ -466,10 +663,14 @@ class SkinSync:
                     break  # the next url (main may hold it after a history rewrite)
                 except (requests.RequestException, OSError) as e:
                     detail = str(e)
+                    outcome = ("unreachable" if isinstance(e, (requests.ConnectionError, requests.Timeout))
+                               else "failed")
                     if attempt + 1 < DOWNLOAD_ATTEMPTS:
                         self._local.download_retried = True
                         time.sleep(min(2 ** attempt, 4))
-        return "failed", detail
+            if outcome == "unreachable":
+                break  # the other url is on the same host
+        return outcome, detail
 
     def _download_with_retry_status(
         self, manifest: Manifest, entry: Tuple[str, Path, str, int],
@@ -478,17 +679,21 @@ class SkinSync:
         outcome, detail = self._download(manifest, *entry)
         return outcome, detail, self._local.download_retried
 
-    def download(self, manifest: Manifest, state: dict, todo: List[Tuple[str, Path, str, int]]) -> SyncResult:
-        result = SyncResult(complete=False, commit=manifest.commit)
+    def download(self, manifest: Manifest, state: dict, todo: List[Entry],
+                 result: Optional[SyncResult] = None) -> SyncResult:
+        """Download *todo* file by file, into *result*."""
+        if result is None:
+            result = SyncResult(complete=False, commit=manifest.commit)
         if not todo:
-            result.complete = True
+            result.complete = not result.pending
             return result
         total_bytes = sum(size for _, _, _, size in todo) or 1
         done_bytes = 0
-        log.info(f"[SKINS] Downloading {len(todo)} files ({_format_size(total_bytes)})")
+        log.info(f"[SKINS] Downloading {len(todo)} files one by one ({_format_size(total_bytes)})")
         self._emit(15, f"Downloading {len(todo)} skin files...", force=True)
-        last_flush = time.monotonic()
-        concurrency = _DownloadConcurrency(self.workers, len(todo), last_flush)
+        settled = unreachable = 0
+        self._last_flush = time.monotonic()
+        concurrency = _DownloadConcurrency(self.workers, len(todo), self._last_flush)
         remaining = iter(todo)
         with ThreadPoolExecutor(max_workers=concurrency.maximum, thread_name_prefix="SkinSync") as pool:
             futures = {}
@@ -511,36 +716,30 @@ class SkinSync:
                         outcome, detail, retried = "failed", str(e), False
                     had_error |= retried or outcome != "ok"
                     done_bytes += size
+                    settled += 1
+                    unreachable = unreachable + 1 if outcome == "unreachable" else 0
                     if outcome == "ok":
                         verified_bytes += size
                         verified_files += 1
                         result.downloaded += 1
-                        try:
-                            stat = local.stat()
-                            state["files"][path] = [sha, stat.st_size, stat.st_mtime_ns]
-                        except OSError:
-                            pass
+                        self._landed(state, path, local, sha)
                     else:
                         result.pending.append(path)
-                        if outcome == "failed":
+                        if outcome in ("failed", "unreachable"):
                             result.failed += 1
                             log.warning(f"[SKINS] Could not download {path}: {detail}")
-                        elif outcome == "throttled" and not result.throttled:
+                            if unreachable == UNREACHABLE_FILES:
+                                self._stop.set()
+                                log.warning("[SKINS] GitHub cannot be reached - "
+                                            "the rest is downloaded at a later start")
+                        elif outcome == "throttled":
                             self._stop.set()
-                            result.throttled = True
-                            log.warning(f"[SKINS] GitHub is throttling the downloads ({detail}) - "
-                                        "the rest is downloaded at a later start")
-                    if time.monotonic() - last_flush >= STATE_FLUSH_S:
-                        self._save_state(state)
-                        last_flush = time.monotonic()
-                    self._emit(
-                        15 + 80 * done_bytes / total_bytes,
-                        f"Downloading skins... {_format_size(done_bytes)} / {_format_size(total_bytes)}",
-                    )
+                            self._say_throttled(detail, result)
+                    self._emit_transfer(done_bytes, total_bytes)
                 previous_limit = concurrency.limit
                 concurrency.observe(
                     time.monotonic(), verified_bytes, verified_files, had_error,
-                    len(todo) - result.downloaded - len(result.pending),
+                    len(todo) - settled,
                 )
                 if concurrency.limit != previous_limit and not self._stop.is_set():
                     log.debug(f"[SKINS] Download concurrency: {previous_limit} → {concurrency.limit}")
@@ -650,7 +849,12 @@ class SkinSync:
         on_disk, empty = self.scan()
         self._remove_stale_temps(on_disk)
         todo, unresolved = self.plan(manifest, state, on_disk)
-        result = self.download(manifest, state, todo)
+        result = SyncResult(complete=False, commit=manifest.commit)
+        left = self.download_batched(state, todo, result)
+        if len(left) > SINGLE_FILES:
+            log.warning(f"[SKINS] {len(left) - SINGLE_FILES} files are left for a later start")
+            result.pending.extend(entry[0] for entry in left[SINGLE_FILES:])
+        self.download(manifest, state, left[:SINGLE_FILES], result)
         if unresolved:
             result.pending.extend(unresolved)
             result.failed += len(unresolved)
