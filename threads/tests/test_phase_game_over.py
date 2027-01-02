@@ -32,6 +32,16 @@ class GameLeftRestoreTests(unittest.TestCase):
                 self.handler.handle_phase_change(phase, "InProgress")
                 self.manager.restore_game_files.assert_called_once()
 
+    def test_the_loaded_game_gets_its_own_files_back_on_in_progress(self):
+        """Once the game runs with the skin loaded, its files go back while it
+        still runs, so the anti-cheat's in-match check sees the game's own files"""
+        self.handler.handle_phase_change("GameStart", "FINALIZATION")
+        self.manager.restore_loaded_game.assert_not_called()
+        self.manager.reset_mock()
+        self.handler.handle_phase_change("InProgress", "GameStart")
+        self.manager.restore_loaded_game.assert_called_once()
+        self.manager.watch_game_exit.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

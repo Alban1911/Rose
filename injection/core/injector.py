@@ -23,7 +23,7 @@ from ..config.config_manager import ConfigManager
 from ..game.game_detector import GameDetector
 from ..mods.zip_resolver import ZipResolver
 from ..mods.mod_manager import ModManager
-from .backend import WadAlignBackend
+from .backend import LOADED_RESTORE_DELAY_S, WadAlignBackend
 
 log = get_logger()
 
@@ -289,6 +289,13 @@ class SkinInjector:
     def restore_game_files(self):
         """Take any applied skin back out of the game's files (for ChampSelect cleanup)"""
         self.backend.restore()
+
+    def restore_loaded_game(self, delay: Optional[float] = None):
+        """The game finished loading: put its own ``DATA/FINAL`` folder back at
+        its path while it runs, before the anti-cheat's in-match file integrity
+        check sees the shadow overlay."""
+        self.backend.restore_loaded_game(
+            delay=LOADED_RESTORE_DELAY_S if delay is None else delay)
 
     def watch_game_exit(self):
         """The game started: its files are restored as soon as its process exits"""

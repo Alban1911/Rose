@@ -40,7 +40,7 @@ Rose needs Windows 10 or 11 and updates itself.
 
 <br>
 
-Rose loads its plugins into the League client with [Pengu Loader](https://github.com/PenguLoader/PenguLoader). While you choose in champion select, it prepares your selection in the background. Just before the countdown ends, it takes the skin you hover and your custom mods and writes them into the game's own files, which takes about a tenth of a second. When the game closes, it puts the original files back (or at its next start, if it was closed meanwhile). Nothing runs inside the game, and nothing else needs to be installed.
+Rose loads its plugins into the League client with [Pengu Loader](https://github.com/PenguLoader/PenguLoader). While you choose in champion select, it prepares your selection in the background. Just before the countdown ends, it takes the skin you hover and your custom mods and prepares them in shadow copies of the few game archives they change, which takes about a tenth of a second; the game's own archives are never modified. Once the game has loaded them, Rose puts the game's real archives back at their path while the game runs, so Riot Vanguard's in-match file check sees the untouched game files (and at its next start if Rose was closed meanwhile). Nothing runs inside the game, and nothing else needs to be installed.
 
 The moment it takes your selection is the **Injection Threshold** (0.5 seconds before the end by default, 0.35 to 2 in Settings). From then on the **Custom mods** button is greyed out and a change is ignored. See [Architecture](CONTRIBUTING.md#architecture) for the full picture.
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Write a patch into the game's WADs in place, and take it back out
-(WadAlign's tools/swap_wad.py --applied, made safe to run inside Rose).
+"""Write a patch into the game's WADs (or their shadow copies, see shadow.py)
+and take it back out (WadAlign's tools/swap_wad.py --applied, made safe to run
+inside Rose).
 
 While a patch is applied, the original bytes of its slots are kept and
 applied.json says where they go back: the json's presence marks a patch as
@@ -9,13 +10,15 @@ applied (the record). The originals are in <state dir>/originals.pack, where a
 patch built ahead puts them before the threshold (keep_originals: a store of
 slots' bytes by their digest, so the threshold copies nothing), else in
 <state dir>/applied.bin, written with the record. All of it is written and
-flushed to disk before the first byte of a game file changes, so a Rose that
-is killed or crashes leaves what the next restore needs (Rose restores at its
-next start). The record is only dropped once nothing of the patch is left in
-the game's files, or when it cannot be read at all (the build then refuses a
-game file that still holds a patch: see build.GameFilesPatched).
+flushed to disk before the first byte of a game file (or shadow copy) changes,
+so a Rose that is killed or crashes leaves what the next restore needs (Rose
+restores at its next start). The record is only dropped once nothing of the
+patch is left in the WADs it was written to, or when it cannot be read at all
+(the build then refuses a game file that still holds a patch: see
+build.GameFilesPatched). A record whose WAD rows name a shadow copy restores
+that copy; the game's own WAD was never modified.
 
-The game's files themselves are not flushed to disk when a patch is written
+The WAD files themselves are not flushed to disk when a patch is written
 (they are when it is taken out): the game reads what was written either way,
 and after a power cut the record and the originals, which are on disk, put
 back whatever the slots then hold.
@@ -278,11 +281,15 @@ def _keep_times(path: str, times_ns) -> None:
 class PatchStore:
     """The patch applied to the game's WADs, if any, and its originals."""
 
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, shadow=None):
         self.state_dir = Path(state_dir)
         self._json = self.state_dir / STATE_JSON
         self._bin = self.state_dir / STATE_BIN
         self.pack = OriginalsPack(self.state_dir / STATE_PACK)
+        # When given, the patch is written into shadow copies of the game's
+        # WADs and DATA/FINAL is pointed at them while the game loads, so the
+        # game's own files are never modified (see shadow.py).
+        self.shadow = shadow
         # A patch is applied, taken out, or has its originals kept, one at a
         # time: the pack is never started over under a patch that relies on it
         self._lock = threading.RLock()
@@ -333,12 +340,25 @@ class PatchStore:
         if self.applied():
             raise PatchError("a patch is already applied: restore it first")
 
+        shadow = self.shadow
+        targets: Optional[dict] = None
+        if shadow is not None:
+            from .shadow import ShadowError
+
+            try:
+                targets = shadow.prepare(patch, cancelled)
+            except ShadowError as e:
+                if str(e) == "cancelled":
+                    raise PatchError("cancelled: the game started, or the injection was stopped") from e
+                raise PatchError(f"cannot prepare the shadow WADs: {e}") from e
+
         recorded = False
         try:
             # Each WAD is opened once, for the checks and for the write: a WAD
             # another program holds is found before anything is recorded
             with contextlib.ExitStack() as opened:
-                files, state_wads, originals = self._checked(patch, opened, lock_timeout, cancelled)
+                files, state_wads, originals = self._checked(
+                    patch, opened, lock_timeout, cancelled, targets)
                 try:
                     self.state_dir.mkdir(parents=True, exist_ok=True)
                     _write_durably(self._bin, originals)
@@ -367,7 +387,20 @@ class PatchStore:
                     # are on disk, put back whatever the slots hold after a
                     # power cut (see restore)
                     f.close()
-                    _keep_times(w.game, sw["times_ns"])  # once closed: closing sets the time
+                    # The shadow copy keeps its times; the game's own WAD is
+                    # never touched
+                    _keep_times(sw.get("shadow") or w.game, sw["times_ns"])
+                if shadow is not None:
+                    if cancelled and cancelled():
+                        raise PatchError("cancelled: the game started, or the injection was stopped")
+                    from .shadow import ShadowError
+
+                    try:
+                        shadow.activate(patch, targets or {}, cancelled)
+                    except ShadowError as e:
+                        if str(e) == "cancelled":
+                            raise PatchError("cancelled: the game started, or the injection was stopped") from e
+                        raise PatchError(f"cannot show the shadow WADs: {e}") from e
             for w in patch.wads:
                 for s in w.slots:
                     s.orig = None  # saved: nothing holds them in memory
@@ -388,19 +421,37 @@ class PatchStore:
             raise
 
     def _checked(self, patch: Patch, opened: contextlib.ExitStack, lock_timeout: float,
-                 cancelled: Optional[Callable[[], bool]]):
+                 cancelled: Optional[Callable[[], bool]], targets: Optional[dict] = None):
         """The patch's WADs, open for writing (closed by *opened*), once each
         is the version the patch was built for and each slot holds the game's
         own bytes; the record's rows, and the originals no build kept ahead.
 
-        Raises PatchError: nothing was written."""
+        With *targets*, the WADs are the shadow copies the patch is written
+        into, and each record row names its copy.  Raises PatchError: nothing
+        was written."""
         files, state_wads, originals = [], [], bytearray()
         final_dir = Path(patch.final_dir) if patch.final_dir else None
         self.pack.refresh()  # what is kept ahead, as the file is now
         for w in patch.wads:
             name = os.path.basename(w.game)
+            target = targets.get(w.game) if targets else None
+            path = target or w.game
             try:
-                f = _open_rw(w.game, lock_timeout, cancelled)
+                if target is not None:
+                    # The game's own file must still be the version the copy
+                    # (and the patch) was made for: a game update or repair
+                    # since the copy was prepared leaves the copy stale.
+                    with open(w.game, "rb") as orig:
+                        if (os.fstat(orig.fileno()).st_size != w.size
+                                or _sha256(b"".join(head_and_toc_of(orig, name))) != w.toc_sha256):
+                            raise PatchError(
+                                f"{name} is not the version the patch was built for (did the game update?)")
+                        for s in w.slots:
+                            orig.seek(s.off)
+                            if content_digest(orig.read(s.csz)) != s.orig_digest:
+                                raise PatchError(
+                                    f"{name}: the slot at {s.off} no longer holds the game's own bytes")
+                f = _open_rw(path, lock_timeout, cancelled)
                 opened.callback(f.close)
                 st = os.fstat(f.fileno())
                 if st.st_size != w.size or _sha256(b"".join(head_and_toc_of(f, name))) != w.toc_sha256:
@@ -427,6 +478,8 @@ class PatchStore:
                 raise PatchError(f"cannot read {name}: {e}") from e
             row = {"game": w.game, "size": w.size, "toc_sha256": w.toc_sha256,
                    "times_ns": [st.st_atime_ns, st.st_mtime_ns], "slots": rows}
+            if target is not None:
+                row["shadow"] = str(target)
             if final_dir is not None:
                 try:
                     row["rel"] = Path(w.game).relative_to(final_dir).as_posix()
@@ -458,7 +511,7 @@ class PatchStore:
 
     def restore(self, *, lock_timeout: float = 10.0,
                 cancelled: Optional[Callable[[], bool]] = None,
-                final_dir: Optional[Path] = None) -> bool:
+                final_dir: Optional[Path] = None, quiet: bool = False) -> bool:
         """Put back the original bytes of the applied patch's slots.
 
         True when nothing of the patch is left in the game's WADs. False when a
@@ -466,15 +519,25 @@ class PatchStore:
         not readable right now): it and the WADs written before it stay in the
         record for a later restore. *final_dir* is the game's current
         DATA/FINAL, where a WAD is looked for when its recorded folder is gone.
+        *quiet* keeps the expected retries of a restore (a WAD the game holds)
+        from filling the log; a lost record is still reported.
 
         Raises PatchRecordLost when the record cannot be used at all (it is
         dropped then: the game's files need a repair if it changed them).
         """
         with self._lock:
-            return self._restore(lock_timeout, cancelled, final_dir)
+            try:
+                result = self._restore(lock_timeout, cancelled, final_dir, quiet)
+            finally:
+                if self.shadow is not None:
+                    try:
+                        self.shadow.detach()
+                    except Exception as e:  # noqa: BLE001 - the next start recovers it
+                        log.debug(f"[WADALIGN] Could not put the game's DATA/FINAL back: {e}")
+            return result
 
     def _restore(self, lock_timeout: float, cancelled: Optional[Callable[[], bool]],
-                 final_dir: Optional[Path]) -> bool:
+                 final_dir: Optional[Path], quiet: bool = False) -> bool:
         if not self.applied():
             return True
         try:
@@ -490,7 +553,8 @@ class PatchStore:
             raise PatchRecordLost(f"the record of the applied patch cannot be read ({e})") from e
         except OSError as e:
             # Most often an antivirus scanning it: the record stays for later
-            log.warning(f"[WADALIGN] The record of the applied patch cannot be read right now: {e}")
+            (log.debug if quiet else log.warning)(
+                f"[WADALIGN] The record of the applied patch cannot be read right now: {e}")
             return False
         if not isinstance(state, dict) or not isinstance(state.get("wads"), list):
             self.discard()
@@ -523,12 +587,21 @@ class PatchStore:
             w = wads[i]
             name = os.path.basename(w.get("game", "?"))
             try:
-                game = self._locate(w, state, final_dir)
-                if game is None:
-                    raise PatchError(f"its folder is not there ({os.path.dirname(w['game'])})")
-                if not os.path.exists(game):
-                    log.info(f"[WADALIGN] {name} is gone (game update or repair): nothing to restore")
-                    continue
+                shadow = w.get("shadow")
+                if shadow:
+                    # A shadow copy is restored in place; the game's own WAD
+                    # was never modified
+                    game = shadow
+                    if not os.path.isfile(game):
+                        log.info(f"[WADALIGN] {name}'s shadow copy is gone: nothing to restore")
+                        continue
+                else:
+                    game = self._locate(w, state, final_dir)
+                    if game is None:
+                        raise PatchError(f"its folder is not there ({os.path.dirname(w['game'])})")
+                    if not os.path.exists(game):
+                        log.info(f"[WADALIGN] {name} is gone (game update or repair): nothing to restore")
+                        continue
                 if os.path.getsize(game) != w["size"] or _toc_id(game) != w["toc_sha256"]:
                     log.info(f"[WADALIGN] {name} is another version now (game update or repair): nothing to restore")
                     continue
@@ -562,7 +635,7 @@ class PatchStore:
                 _keep_times(game, w.get("times_ns"))
                 log.debug(f"[WADALIGN] Restored {name} ({put_back} slot(s))")
             except (PatchError, OSError, ValueError, KeyError, TypeError, struct.error) as e:
-                log.warning(f"[WADALIGN] Could not restore {name} yet: {e}")
+                (log.debug if quiet else log.warning)(f"[WADALIGN] Could not restore {name} yet: {e}")
                 state["wads"] = wads[:i + 1]
                 try:
                     _write_durably(self._json, json.dumps(state, indent=2).encode("utf-8"))
@@ -574,7 +647,7 @@ class PatchStore:
         return True
 
     def discard(self) -> None:
-        """Forget the applied patch (once nothing of it is left in the game's files).
+        """Forget the applied patch (once nothing of it is left in the WADs it was written to).
 
         The json goes first: without it, nothing counts as applied."""
         for p in (self._json, self._bin):

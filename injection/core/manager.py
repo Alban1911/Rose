@@ -131,9 +131,31 @@ class InjectionManager:
         injection at the threshold only writes it."""
         if not self._initialized or self.injector is None:
             return
+        # The host WADs (Global and the map's) are the big ones a patch changes:
+        # start copying them as soon as the map is known / the countdown begins,
+        # so the threshold does not have to.
+        if not _changed or "current_map_id" in _changed:
+            self.injector.backend.prefetch_hosts()
+        if getattr(self.shared_state, "is_swiftplay_mode", False):
+            # Swiftplay picks two champions in the lobby and has no single
+            # locked champion: its patch is prepared from the extracted mods
+            # (prepare_swiftplay_mods), not from a hovered skin.
+            return
         # The mods every game shares: built for every map now, in the background
         self.injector.backend.plan_base(lambda map_id: selected_mod_paths(self.shared_state, map_id))
         self.injector.backend.prepare(self._selection_packages)
+
+    def prepare_swiftplay_mods(self, mod_names: List[str]) -> None:
+        """Build ahead the patch for the mods extracted for a Swiftplay game:
+        both champions picked in the lobby. The game takes one of them; the
+        patch holds both, so the injection at game start only writes it."""
+        if not self._initialized or self.injector is None:
+            return
+        mods_dir = Path(self.injector.mods_dir)
+        packages = [mods_dir / name for name in mod_names]
+        if not packages:
+            return
+        self.injector.backend.prepare(lambda: list(packages))
 
     def _selection_packages(self) -> List[Path]:
         """The packages the threshold applies in the usual case: the selected
@@ -145,6 +167,11 @@ class InjectionManager:
         paths: List[Path] = []
         skin_id = getattr(state, "last_hovered_skin_id", None)
         champion_id = getattr(state, "locked_champ_id", None) or getattr(state, "hovered_champ_id", None)
+        if skin_id and int(skin_id) >= 1000:
+            # A skin ID starts with its champion's ID (157055 -> 157): use that
+            # rather than a locked champion that can still be the previous one
+            # during a champion exchange.
+            champion_id = int(skin_id) // 1000 or champion_id
         if (skin_id and champion_id and not is_default_skin(skin_id)
                 and skin_id not in (getattr(state, "owned_skin_ids", None) or set())
                 and not is_classic_game_mode(getattr(state, "current_game_mode", None))):
@@ -468,6 +495,16 @@ class InjectionManager:
             self.injector.watch_game_exit()
         except Exception as e:  # noqa: BLE001 - the next lobby restores them then
             log.warning(f"[INJECT] Could not watch the game for its exit: {e}")
+
+    def restore_loaded_game(self):
+        """The game finished loading: put its own DATA/FINAL folder back while
+        it runs, so Riot Vanguard's in-match file check sees the game's own files."""
+        if not self._initialized:
+            return
+        try:
+            self.injector.restore_loaded_game()
+        except Exception as e:  # noqa: BLE001 - the exit restore still takes them out
+            log.warning(f"[INJECT] Could not restore the game's files while it runs: {e}")
 
     def restore_game_files(self):
         """Take any applied skin back out of the game's files, on a background

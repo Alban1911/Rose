@@ -143,7 +143,7 @@ flowchart LR
 
     Plugins <-->|"WebSocket, localhost"| Bridge
     ChampSelect <-->|"LCU API"| Client
-    Injection -->|"writes before the game,<br/>restores after"| Game["Game files<br/>(DATA/FINAL/*.wad.client)"]
+    Injection -->|"shadows before the game,<br/>restores paths once loaded"| Game["Game files<br/>(DATA/FINAL/*.wad.client)"]
     Party <-->|"WSS"| Relay["Party relay<br/>(Cloudflare Worker)"]
 ```
 
@@ -151,7 +151,7 @@ Rose has three parts:
 
 | Part | Where | Role |
 | --- | --- | --- |
-| Python backend | repository root | The tray app: follows champion select, decides what to inject, writes the skin into the game's files |
+| Python backend | repository root | The tray app: follows champion select, decides what to inject, writes the skin into shadow WAD copies |
 | Client plugins | `Pengu Loader/plugins/` | Rose's menus inside the League client |
 | Party relay | `relay-worker/` | Shares skin picks between friends |
 
@@ -162,14 +162,14 @@ Rose has three parts:
 1. **Update check**: looks for a newer GitHub release, downloads its update package, and hands it to a Windows helper that stages it beside the installation (`<install>.update`) before switching. The notes of the running version's release are shown in Settings (**Patch notes**, `utils/core/release_notes.py`).
 2. **Skin sync**: syncs the skin library from the [LeagueSkins](https://github.com/Alban1911/LeagueSkins) manifest, downloading only the files that differ.
 
-The app (`main/`) then requires administrator rights, takes a single-instance lock, puts back the game files a killed or crashed Rose left patched (after the game, if one runs), indexes the game's files for this game version, starts the tray icon, activates Pengu Loader, and starts its threads. It talks to:
+The app (`main/`) then requires administrator rights, takes a single-instance lock, puts `DATA/FINAL` and the game files a killed or crashed Rose left patched back (after the game, if one runs), indexes the game's files for this game version, starts the tray icon, activates Pengu Loader, and starts its threads. It talks to:
 
 - **the League client** through the LCU API: REST calls, and the client's WebSocket for events. Credentials come from the client's lockfile, or from `LeagueClientUx.exe`'s command line when a regional client leaves it empty (`lcu/core/lockfile.py`). Rose waits for the lockfile with a folder change notification instead of a timer.
 - **the plugins** through a WebSocket server on localhost (`pengu/core/websocket_server.py`), plus an HTTP handler for skin previews and assets. Only loopback origins are accepted (`utils/core/security.py`).
-- **the game's files**, which it patches around each game (below).
+- **the game's files**, which it runs from a shadow overlay around each game (below).
 - **the party relay**, when Party Mode is on.
 
-Rose's data lives in `%LOCALAPPDATA%\Rose` (`utils/core/paths.py`): the skin library (`skins/`), the custom mods (`mods/`), the injection's kept placements and applied patch (`wadalign/`), state, logs, and the last skin and mods used.
+Rose's data lives in `%LOCALAPPDATA%\Rose` (`utils/core/paths.py`): the skin library (`skins/`), the custom mods (`mods/`), the injection's kept placements and applied patch (`wadalign/`), state, logs, and the last skin and mods used. The shadow copies of patched game WADs live in `<League>\.rose_shadow` (`injection/wadalign/shadow.py`), on the game's volume.
 
 ## Client plugins
 
@@ -196,23 +196,24 @@ The Python `ui/` package is headless: it keeps chroma, random and historic state
 
 ## Injection
 
-Rose applies a skin or a mod by writing it into the game's own archives on disk, the WADs in `DATA/FINAL`, just before the game starts, and puts the original bytes back when the game closes. Nothing runs inside the game, and nothing else needs to be installed.
+Rose applies a skin or a mod without modifying the game's own archives. Just before the game starts, it writes the patch into shadow copies of the WADs in `DATA/FINAL` that it changes, and points `DATA/FINAL` at a hard-linked shadow tree through a directory junction (`shadow.py`). Once the game has loaded its assets, it removes the junction and puts the game's own `DATA/FINAL` folder back at its path, so Riot Vanguard's in-match file check sees the game's own WADs; the game's already-open handles keep reading the shadow copies. The patch is taken back out of the shadow copies when the game closes. Nothing runs inside the game, and nothing else needs to be installed.
 
 **The patch.** `injection/wadalign/` turns packages into one patch of the game's WADs (`build.py`). A package is one of Rose's skins (a `.fantome` whose champion WAD holds the skin as skin 0) or a custom mod of any kind (`.fantome`, `.zip`, `.modpkg`): a skin, a map, a font, an announcer, interface, effects, sounds (`mods.py` holds their rules). Nothing in an archive's table of contents changes: each changed slot gets new bytes with the slot's exact compressed size, uncompressed size and XXH3_64 checksum, so every archive's header and table of contents stay byte for byte the game's. A file that does not fit its own slot goes into a slot the game leaves unused (in `Global.wad.client`, among the champion's other skins, or lent by another archive the game has open), and the BINs that name it are re-pointed; a texture the game would not take in place is converted (`textures.py`). Several packages share one patch. A part that fits nowhere is left out, and the user is told when the mod is added.
 
 **Kept placements.** Placing a package takes seconds: hundreds of files to fit and BINs to re-point. `plans.py` keeps the result in `%LOCALAPPDATA%\Rose\wadalign\plans` (2 GiB at most, the oldest go first): the bytes the package writes and the slots it takes. A build reuses any kept placement whose slots are free, which takes about a tenth of a second. A package keeps several placements, its own and those made around other packages, so selecting or deselecting a mod places nothing again. A placement stays valid for the game version it was made on, while every slot it writes is the slot it was made on: a small patch of the game that leaves those slots alone changes nothing, and a slot it only moved is found again. A mod without a valid placement **needs a refresh**: it cannot be selected until the user refreshes it (Settings, **Manage custom mods**). Rose places nothing at startup.
 
-**Writing and restoring.** `patch.py` writes the patch in place. Before the first byte of a game file changes, the original bytes of every slot it touches are on disk in `%LOCALAPPDATA%\Rose\wadalign` (`originals.pack`, filled while the patch is built ahead, and `applied.bin`), and `applied.json` records the patch: its presence marks a patch as applied. Nothing is written unless every slot still holds the game's own bytes. Since a slot keeps its checksum, the original bytes always fit back. A WAD that a game update or a repair replaced holds nothing of Rose's anymore, and is skipped.
+**Writing and restoring.** `patch.py` writes the patch into shadow copies, never into the game's own files, when `shadow.py` is enabled. The copies of the WADs a patch changes live in `<League>\.rose_shadow\copies`, on the game's volume so the shadow tree can hard-link them (and link the unmodified WADs to the game's own files). They are kept between games and reused while they still match the game's WAD (size, header and table of contents, and the slots' original digests); the oldest are removed once they exceed 6 GiB. Before the first byte of a slot changes, the original bytes of every slot it touches are on disk in `%LOCALAPPDATA%\Rose\wadalign` (`originals.pack`, filled while the patch is built ahead, and `applied.bin`), and `applied.json` records the patch, including each shadow copy: its presence marks a patch as applied. Nothing is written unless every slot still holds the game's own bytes and the game's WAD is still the version the patch was built for. Since a slot keeps its checksum, the original bytes always fit back. A WAD that a game update or a repair replaced has its copy made again, or is skipped on restore: there is nothing of Rose's left in the game's own file.
 
 **When.** `injection/core/backend.py` drives it:
 
 - When a mod is added or refreshed, it is placed and the placement kept; a champion's mod is also placed around the mods selected for every game (map, font, announcer...).
-- In champion select, each time the selection changes, the patch is built ahead in the background, and nothing is written. Before a build that has to place a package anew, two smaller patches are made ready from kept placements: the skin alone, and the skin with every other mod that fits beside it.
-- At the injection threshold, it restores anything left from an earlier game and writes the patch built ahead, in about a tenth of a second. When the selection changed too late to be built, it writes what is ready (the skin first) rather than start a build that would end after the game started. Nothing is written once the game runs.
-- When the game process exits, whatever ends it (its end, a crash, Alt+F4), and when Rose quits, it writes the original bytes back. It waits for the process with an OS wait, not polling.
-- At startup, a Rose that was killed or crashed has its patch restored before anything else touches the game.
+- In champion select, each time the selection changes, the patch is built ahead in the background, and the WADs it changes are copied to the shadow cache in the background. Nothing is written to the game's files. Before a build that has to place a package anew, two smaller patches are made ready from kept placements: the skin alone, and the skin with every other mod that fits beside it.
+- At the injection threshold, it restores anything left from an earlier game, writes the patch built ahead into its shadow copies and points `DATA/FINAL` at the shadow tree through a directory junction, in about a tenth of a second once the copies are ready. When the selection changed too late to be built, it writes what is ready (the skin first) rather than start a build that would end after the game started. Nothing is applied once the game runs.
+- Once the game has loaded its skin and mods (on `InProgress`, after a delay for the loading screen), it removes the junction and puts the game's own `DATA/FINAL` folder back while the game still runs, retrying if the path cannot be put back yet, so Riot Vanguard's in-match file check sees the game's own files. The game's open handles keep reading the shadow copies.
+- When the game process exits, whatever ends it (its end, a crash, Alt+F4), it takes the patch back out of the shadow copies and removes the shadow tree. It waits for the process with an OS wait, not polling.
+- When Rose quits while the game runs, it puts the game's own `DATA/FINAL` folder back at once; the patch is taken out of the shadow copies when the game exits or at the next start. At startup, a Rose that was killed or crashed puts `DATA/FINAL` back first if it was left pointing at the shadow tree, then restores any patch still in the shadow copies (after the game, if one runs) before anything else touches the game.
 
-One lock serializes everything that writes the game's files. When a restore can't be done (the saved record is lost, or the game's files still hold an old patch), Troubleshooting asks the user to repair the game from the Riot Client.
+One lock serializes everything that writes the game's files, the shadow copies or the `DATA/FINAL` junction. When a restore can't be done (the saved record is lost, or a game file still holds a patch from an earlier Rose), Troubleshooting asks the user to repair the game from the Riot Client.
 
 Friends' skins in Party Mode are part of the same patch: the selection built ahead holds them after our own, and is built again when a friend changes skin.
 
@@ -221,9 +222,10 @@ Friends' skins in Party Mode are part of the same patch: the selection built ahe
 1. **Champion select.** `threads/` follows the gameflow phase and the client's events. `ROSE-SkinMonitor` reports the hovered skin name, and `pengu/processing/` maps it to a skin ID. Chroma, form, custom mod and party selections arrive through the same bridge. The custom mods selected in the last game are selected again.
 2. **Owned skins are skipped.** If the client lets you select the skin, Rose doesn't inject anything for it.
 3. **Building ahead.** From the start of champion select, the backend builds the patch of the selected mods in the background. Once the champion is locked, `injection/core/` resolves the chosen skin from the library and the patch is built with it, again each time the selection changes.
-4. **Injection threshold.** `threads/utilities/loadout_ticker.py` follows the loadout countdown. At the threshold (0.5 seconds before the end by default, 0.35 to 2 in Settings), `threads/handlers/injection_trigger.py` forces the base skin through the LCU and takes the selection, and the backend writes the patch into the game's WADs before the client starts the game. The plugins are told: the Custom mods button and the open wheel are greyed out, and later changes are ignored.
-5. **The game** loads the skin and the mods from its own files: nothing runs inside it.
-6. **After the game.** Rose writes the original bytes back the moment the game process exits. If Rose was closed meanwhile, it does so at its next start.
+4. **Injection threshold.** `threads/utilities/loadout_ticker.py` follows the loadout countdown. At the threshold (0.5 seconds before the end by default, 0.35 to 2 in Settings), `threads/handlers/injection_trigger.py` forces the base skin through the LCU and takes the selection, and the backend writes the patch into the shadow copies and points `DATA/FINAL` at the shadow tree before the client starts the game. The plugins are told: the Custom mods button and the open wheel are greyed out, and later changes are ignored.
+5. **The game** loads the skin and the mods from its WADs through the shadow tree: nothing runs inside it.
+6. **Once loaded.** Rose removes the junction and puts the game's own `DATA/FINAL` folder back while the game runs, before the anti-cheat's in-match file check. The game's open handles keep reading the shadow copies; if the path cannot be put back yet Rose keeps retrying, with the game's exit as the last fallback.
+7. **After the game.** Rose takes the patch back out of the shadow copies and removes the shadow tree the moment the game process exits. If Rose was closed meanwhile, it does so at its next start.
 
 ## Party Mode
 
@@ -246,8 +248,8 @@ The STUN and UDP modules in `party/network/` are left from an earlier peer-to-pe
 | `lcu/` | League Client API: lockfile, connection, skin scraping, game mode, Swiftplay |
 | `threads/` | Phase, champion, lobby and countdown threads, the injection trigger, and the restore when a game is left |
 | `pengu/` | WebSocket and HTTP server for the plugins, message routing, skin name mapping |
-| `injection/core/` | Injection manager, injector, and the backend that builds the patch ahead, writes it at the threshold and restores the game's files |
-| `injection/wadalign/` | Builds a patch of the game's WADs from skins and mods (`build.py`, `mods.py`), keeps each package's placement (`plans.py`), writes the patch in place and takes it back out (`patch.py`) |
+| `injection/core/` | Injection manager, injector, and the backend that builds the patch ahead, writes it into the shadow copies at the threshold, puts `DATA/FINAL` back and restores the copies |
+| `injection/wadalign/` | Builds a patch of the game's WADs from skins and mods (`build.py`, `mods.py`), keeps each package's placement (`plans.py`), writes the patch into shadow copies and takes it back out (`patch.py`, `shadow.py`) |
 | `injection/mods/` | Custom mod storage, manifests, `.fantome` packing |
 | `injection/game/` | Game process detection, and when a game is over |
 | `party/` | Party Mode: relay client, tokens, lobby matching, skin collection |

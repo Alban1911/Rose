@@ -151,6 +151,37 @@ class SwiftplayHistoricTests(unittest.TestCase):
         self.assertEqual(injector._apply.call_args.args[0], [archive.name])
         self.mocks["write_historic_entry"].assert_called_once_with(ANIVIA, 34062)
 
+    def test_extracting_skins_prepares_the_patch_ahead(self):
+        self.tracking.update({ANIVIA: 34062, 1: 1001})
+        self.handler.injection_manager = MagicMock()
+        injector = self.handler.injection_manager.injector
+        with TemporaryDirectory() as folder:
+            first = Path(folder) / "anivia.fantome"
+            second = Path(folder) / "other.fantome"
+            first.touch()
+            second.touch()
+            injector._resolve_zip.side_effect = [first, second]
+            injector._link_archive.side_effect = [first, second]
+            self.handler.trigger_swiftplay_injection()
+        self.handler.injection_manager.prepare_swiftplay_mods.assert_called_once_with(
+            [first.name, second.name])
+
+    def test_the_lobby_map_is_read_from_the_lobby_config(self):
+        self.lcu.get.side_effect = lambda url: (
+            {"gameConfig": {"mapId": 11}} if url == "/lol-lobby/v2/lobby" else {})
+        self.assertEqual(self.handler._lobby_map_id(), 11)
+
+    def test_the_swiftplay_lobby_sets_its_map_for_the_build_ahead(self):
+        self.lcu.get.side_effect = lambda url: (
+            {"gameConfig": {"mapId": 11}} if url == "/lol-lobby/v2/lobby" else {})
+        with patch.object(self.handler, "_check_swiftplay_champion_selection"), \
+                patch.object(self.handler, "_cleanup_click_catchers_for_swiftplay"), \
+                patch.object(self.handler, "_start_swiftplay_matchmaking_monitoring"), \
+                patch("ui.core.user_interface.get_user_interface"):
+            self.handler.handle_swiftplay_lobby(detected_mode="SWIFTPLAY", detected_queue=480)
+        self.assertTrue(self.handler.state.is_swiftplay_mode)
+        self.assertEqual(self.handler.state.current_map_id, 11)
+
     def test_returning_to_lobby_discards_preparation_even_without_a_search_state_update(self):
         state = self.handler.state
         state.is_swiftplay_mode = True
