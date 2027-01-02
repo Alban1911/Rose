@@ -170,6 +170,33 @@ class ApplyTests(BackendCase):
         builder.assert_not_called()
 
 
+class HostPrefetchTests(BackendCase):
+    def test_the_big_host_wads_are_copied_ahead_for_the_current_map(self):
+        final = self.root / "Game" / "DATA" / "FINAL"
+        (final / "Maps" / "Shipping").mkdir(parents=True)
+        (final / "Global.wad.client").write_bytes(b"global")
+        (final / "Maps" / "Shipping" / "Map11.wad.client").write_bytes(b"map")
+        self.game_running([])
+        done = threading.Event()
+        seen = []
+
+        def prefetch(paths):
+            seen.extend(Path(p) for p in paths)
+            done.set()
+
+        with patch.object(self.backend.shadow, "prefetch_paths", side_effect=prefetch):
+            self.backend.prefetch_hosts()
+            self.assertTrue(done.wait(5))
+        self.assertEqual(seen, [final / "Global.wad.client",
+                                final / "Maps" / "Shipping" / "Map11.wad.client"])
+
+    def test_no_host_wad_is_copied_while_the_game_runs(self):
+        self.game_running([4242])
+        with patch.object(self.backend.shadow, "prefetch_paths") as prefetch:
+            self.backend.prefetch_hosts()
+        prefetch.assert_not_called()
+
+
 class RestoreTests(BackendCase):
     def test_restore_is_immediate_without_a_game(self):
         self.game_running([])
@@ -750,6 +777,102 @@ class WatchGameTests(BackendCase):
         self.assertEqual(len(self.watched()), 1)
 
 
+class LoadedRestoreTests(BackendCase):
+    """Once the game has loaded the skin, the game's own files go back while
+    it still runs, before Riot Vanguard checks them during the match."""
+
+    def setUp(self):
+        super().setUp()
+        self.backend.store.applied.return_value = True
+
+    def test_without_a_game_the_files_are_restored_at_once(self):
+        self.game_running([])
+        self.assertTrue(self.backend.restore_loaded_game())
+        self.backend.store.restore.assert_called_once()
+
+    def test_a_running_game_that_lets_go_gets_its_files_back_at_once(self):
+        self.game_running([4242])
+        self.assertTrue(self.backend.restore_loaded_game())
+        self.backend.store.restore.assert_called_once()
+        self.assertEqual(self.backend.store.restore.call_args.kwargs["lock_timeout"], 0.0)
+        self.assertIsNone(self.backend._loaded_watch)
+
+    def test_files_the_game_holds_are_retried_while_it_runs(self):
+        self.game_running([4242])
+        done = threading.Event()
+        calls = []
+
+        def restore(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return False  # the game still holds its WADs
+            done.set()
+            return True
+
+        self.backend.store.restore.side_effect = restore
+        with patch.object(backend_module, "LOADED_RESTORE_RETRY_S", 0.01):
+            self.assertFalse(self.backend.restore_loaded_game())
+            watch = self.backend._loaded_watch
+            self.assertTrue(done.wait(5))
+            watch.join(5)
+        self.assertFalse(watch.is_alive())
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1].get("quiet"))
+
+    def test_the_loading_screen_is_waited_out_before_restoring(self):
+        self.game_running([4242])
+        done = threading.Event()
+        self.backend.store.restore.side_effect = lambda **_: done.set() or True
+        with patch.object(backend_module, "LOADED_RESTORE_RETRY_S", 0.01):
+            self.assertFalse(self.backend.restore_loaded_game(delay=0.05))
+            watch = self.backend._loaded_watch
+            self.backend.store.restore.assert_not_called()
+            self.assertTrue(done.wait(5))
+            watch.join(5)
+        self.assertFalse(watch.is_alive())
+        self.backend.store.restore.assert_called_once()
+
+    def test_closing_rose_stops_the_loaded_retries(self):
+        self.game_running([4242])
+        self.backend.store.restore.return_value = False
+        with patch.object(backend_module, "LOADED_RESTORE_RETRY_S", 0.01):
+            self.backend.restore_loaded_game()
+            watch = self.backend._loaded_watch
+            self.backend.shutdown()
+            watch.join(5)
+        self.assertFalse(watch.is_alive())
+
+    def test_the_loading_screen_is_not_cut_short_without_a_game_process_yet(self):
+        """InProgress can arrive before the game process exists: the patch must
+        not be taken out before the game has had time to load it (issue #654)."""
+        self.game_running([])
+        done = threading.Event()
+        self.backend.store.restore.side_effect = lambda **_: done.set() or True
+        self.assertFalse(self.backend.restore_loaded_game(delay=0.05))
+        watch = self.backend._loaded_watch
+        self.backend.store.restore.assert_not_called()
+        self.assertTrue(done.wait(5))
+        watch.join(5)
+        self.assertFalse(watch.is_alive())
+
+    def test_the_game_watched_at_start_is_restored_after_its_loading_screen(self):
+        """The current game was just added to the games seen by watch_game: it
+        is not a leftover from an earlier game, so it keeps its skin while it loads."""
+        self.game_running([4242])
+        done = threading.Event()
+        self.backend.store.restore.side_effect = lambda **_: done.set() or True
+        with patch.object(backend_module, "_restore_after_exit"), \
+                patch.object(backend_module, "_process_id", side_effect=lambda pid: (pid, 100.0)):
+            self.backend.watch_game()
+        self.assertFalse(self.backend.restore_loaded_game(delay=0.05))
+        watch = self.backend._loaded_watch
+        self.backend.store.restore.assert_not_called()
+        self.assertTrue(done.wait(5))
+        watch.join(5)
+        self.assertFalse(watch.is_alive())
+        self.assertTrue(self.backend.store.restore.call_args.kwargs.get("quiet"))
+
+
 class NeedsRefreshTests(BackendCase):
     """Nothing is prepared at startup: a stored mod whose kept placement is not
     for this game version is told as needing a refresh, which the user asks for."""
@@ -1006,3 +1129,22 @@ class SelectionTests(unittest.TestCase):
         shared.last_hovered_skin_id = 1001  # unchanged: no new build
         shared.phase = "InProgress"  # not a selection
         manager.injector.backend.prepare.assert_called_once()
+
+    def test_a_skins_own_champion_is_used_to_resolve_it_during_an_exchange(self):
+        manager, _ = self.manager(phase="ChampSelect", locked_champ_id=35, last_hovered_skin_id=157055)
+        manager._selection_packages()
+        manager.injector._resolve_zip.assert_called_once_with("skin_157055", champion_id=157)
+
+    def test_swiftplay_prepares_the_extracted_mods_not_one_hovered_skin(self):
+        manager, _ = self.manager(phase="ChampSelect", is_swiftplay_mode=True,
+                                  locked_champ_id=35, last_hovered_skin_id=157055)
+        manager.injector.mods_dir = Path("mods")
+        manager.prepare_selection("last_hovered_skin_id")
+        manager.injector._resolve_zip.assert_not_called()
+        manager.injector.backend.prepare.assert_not_called()
+
+        manager.prepare_swiftplay_mods(["35023", "157055"])
+        prepare = manager.injector.backend.prepare
+        self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(prepare.call_args.args[0](),
+                         [Path("mods/35023"), Path("mods/157055")])

@@ -56,6 +56,10 @@ class PhaseHandler:
                 # The game's files are restored the moment its process exits,
                 # whatever ends it: its end, a crash, Alt+F4
                 self.injection_manager.watch_game_exit()
+                if phase == "InProgress":
+                    # The game runs with the skin loaded: put its own files back
+                    # while it runs, before Vanguard's file check sees them
+                    self.injection_manager.restore_loaded_game()
             elif phase in _GAME_LEFT_PHASES:
                 # Should the watch have missed it: the game was left (its end,
                 # or the client offering to reconnect): restored now, or as a

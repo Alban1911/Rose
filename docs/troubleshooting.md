@@ -48,7 +48,7 @@ On a slower PC, raise the Injection Threshold in Settings.
 
 ## The game's files need a repair
 
-Rose puts the game's original files back when the game closes, or at its next start if it was closed meanwhile. If that could not be done (its saved record was lost, for example after a disk cleanup), the Troubleshooting panel says the game's files need a repair, and Rose applies nothing until they are repaired: in the Riot Client, open League's settings and choose **Repair**.
+Rose does not modify the game's own WADs: it runs the game against shadow copies and puts the real `DATA/FINAL` folder back at its path once the game has loaded them (while it still runs), when the game closes, or at its next start if Rose was closed meanwhile. If an earlier Rose left a game file patched and its saved record was lost (for example after a disk cleanup), the Troubleshooting panel says the game's files need a repair, and Rose applies nothing until they are repaired: in the Riot Client, open League's settings and choose **Repair**.
 
 ## Rose won't start after an interrupted update
 

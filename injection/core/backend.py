@@ -5,17 +5,26 @@
 The skins the injection prepared (archives linked into the mods folder) are
 aligned into the game's WAD archives on disk (injection.wadalign): each changed
 slot keeps its exact size and checksum, so every archive's header and table of
-contents stay the game's. The patch is written just before the game starts and
-taken back out after it:
+contents stay the game's.  The patch is written into shadow copies of the WADs
+(root: injection.wadalign.shadow), never into the game's own files:
 
 - apply_mods, at the injection threshold: restores anything left from an
-  earlier game, builds the patch from the game's own files, writes it, unless
-  the game already runs (or starts meanwhile: the patch is then taken back out);
+  earlier game, builds the patch from the game's own files, writes it into the
+  shadow copies and points DATA/FINAL at the shadow tree through a junction,
+  unless the game already runs (or starts meanwhile: the patch is then taken
+  back out);
+- restore_loaded_game, once the game has loaded its assets (InProgress, after
+  the loading screen): puts the game's own DATA/FINAL folder back at its path,
+  so Riot Vanguard's in-match file check sees the game's own WADs.  The game's
+  open handles keep reading the shadow copies; a path that cannot be put back
+  yet is retried while the game runs;
 - restore (champion select left, a new queue, back to the lobby, the game over,
-  Rose closing): writes the original bytes back. While the game still runs (it
-  holds the files), the restore waits for the game process to exit, an OS wait;
+  Rose closing): takes the patch back out of the shadow copies.  While the game
+  still runs, the restore waits for the game process to exit, an OS wait, as a
+  last fallback;
 - recover_at_startup: what a Rose that was killed or crashed left applied goes
-  back before anything else touches the game (after the game, if one runs).
+  back, and DATA/FINAL is put back first if it was left pointing at the shadow
+  tree, before anything else touches the game (after the game, if one runs).
 
 One lock (_FILES_LOCK) serializes everything that writes the game's files.
 """
@@ -42,6 +51,7 @@ from utils.core.paths import get_user_data_dir
 
 from ..wadalign.build import BuildCancelled, GameFilesPatched, Patch, PatchBuilder, shared_game_index
 from ..wadalign.patch import PatchError, PatchRecordLost, PatchStore, WadLocked
+from ..wadalign.shadow import ShadowOverlay
 from ..wadalign.wad import cached_toc
 
 log = get_logger()
@@ -406,20 +416,77 @@ def _report_repair(error: Exception) -> None:
     )
 
 
-def _restore(store: PatchStore, final_dir: Optional[Path] = None) -> bool:
+def _restore(store: PatchStore, final_dir: Optional[Path] = None, lock_timeout: float = 10.0,
+             quiet: bool = False) -> bool:
     """Restore under the files lock; never raises. True when nothing is left applied."""
     with _FILES_LOCK:
         try:
-            if store.restore(final_dir=final_dir):
+            if store.restore(lock_timeout=lock_timeout, final_dir=final_dir, quiet=quiet):
                 return True
-            log.warning("[BACKEND] Some game files could not be restored yet: retried at the next restore")
+            if not quiet:
+                log.warning("[BACKEND] Some game files could not be restored yet: retried at the next restore")
         except PatchRecordLost as e:
             log.error(f"[BACKEND] Could not restore the game's files: {e}")
             _report_repair(e)
             return True  # nothing left to restore from
+        except WadLocked as e:
+            if not quiet:
+                log.warning(f"[BACKEND] Some game files could not be restored yet: {e}")
         except Exception as e:  # noqa: BLE001 - the record stays for the next restore
             log.error(f"[BACKEND] Restoring the game's files failed: {e}", exc_info=True)
         return False
+
+
+# How long after entering InProgress the game has finished loading its assets
+# (InProgress covers the loading screen too). Long enough for a slow load, and
+# well before Riot Vanguard's file check a few minutes into the match
+LOADED_RESTORE_DELAY_S = 60.0
+# How often a restore is retried while the game runs and holds its files open
+LOADED_RESTORE_RETRY_S = 2.0
+
+
+def _restore_after_load(store: PatchStore, final_dir: Optional[Path], stop: threading.Event,
+                        delay: float = 0.0) -> None:
+    """Retry putting the game's own files back while the game runs (it may hold
+    them open at first). The restore still waits for the game to exit if it
+    never becomes possible meanwhile."""
+    if delay > 0 and stop.wait(delay):
+        return
+    while not stop.is_set():
+        if not store.applied():
+            return
+        running = _game_pids()
+        if running is None:
+            return  # no process list: never write the files while a game may run
+        if running == []:
+            if _restore(store, final_dir):
+                log.info("[BACKEND] The game's files are back to their own")
+            return
+        if _restore(store, final_dir, lock_timeout=0.25, quiet=True):
+            log.info("[BACKEND] The game's files are back to their own (while the game runs)")
+            return
+        if stop.wait(LOADED_RESTORE_RETRY_S):
+            return
+
+
+def _detach_after_load(shadow: ShadowOverlay, stop: threading.Event, delay: float = 0.0) -> None:
+    """Put the game's own DATA/FINAL folder back after its loading screen.
+
+    The game's already-open WAD handles keep reading the shadow copies; Riot
+    Vanguard's in-match file check then sees the game's own files.  A folder
+    that cannot be put back yet is retried while the game runs."""
+    if delay > 0 and stop.wait(delay):
+        return
+    while not stop.is_set():
+        if not shadow.has_marker():
+            return
+        was_active = shadow.active()
+        if shadow.detach():
+            if was_active:
+                log.info("[BACKEND] DATA/FINAL is the game's own folder again (while the game runs)")
+            return
+        if stop.wait(LOADED_RESTORE_RETRY_S):
+            return
 
 
 def _restore_after_exit(store: PatchStore, pids: List[int], final_dir: Optional[Path] = None,
@@ -460,17 +527,22 @@ def _packages(mods_dir: Path, mod_names: List[str]) -> List[Path]:
 
 
 class WadAlignBackend:
-    """Applies prepared skins by patching the game's WADs in place."""
+    """Applies prepared skins through a shadow overlay of the game's WADs."""
 
     def __init__(self, game_dir: Optional[Path] = None,
                  map_id_source: Optional[Callable[[], Optional[int]]] = None):
         self.game_dir = Path(game_dir) if game_dir else None
         self.map_id_source = map_id_source or (lambda: None)
-        self.store = PatchStore(state_dir())
+        self.shadow = ShadowOverlay(state_dir(), self.final_dir) if self.final_dir is not None else None
+        self.store = PatchStore(state_dir(), shadow=self.shadow)
         self.last_injection_timing: Optional[dict] = None
         self._closing = False
         self._exit_watch: Optional[threading.Thread] = None
         self._exit_watch_pids: List[int] = []  # the game processes it waits for
+        # The restore made once the game finished loading its assets, while it
+        # still runs (the anti-cheat checks the files during the match)
+        self._loaded_watch: Optional[threading.Thread] = None
+        self._loaded_watch_stop = threading.Event()
         # The game processes of the games Rose applied a patch to: one still
         # running at a later champion select's threshold is a leftover (it
         # never exited), not that game
@@ -517,7 +589,35 @@ class WadAlignBackend:
             cached_toc(str(self.final_dir / "Global.wad.client"))
         except (OSError, ValueError) as e:
             log.debug(f"[BACKEND] Could not read Global.wad.client's table yet: {e}")
+        self.prefetch_hosts()
         self.warm_index()
+
+    def prefetch_hosts(self, map_id: Optional[int] = None) -> None:
+        """Start copying the host WADs (Global and this game's map) in the
+        background, so they are ready before a skin is chosen.  They are the
+        biggest WADs a patch changes (Map11 alone is ~2.5 GB) and copying them
+        at the injection threshold takes longer than the game lets us; the
+        copies are kept between games and only copied again after a game
+        update (shadow.py)."""
+        if self.final_dir is None or self.shadow is None or self._closing:
+            return
+        if self.store.applied() or _game_may_run():
+            return
+
+        def run() -> None:
+            try:
+                if self.final_dir is None or self.shadow is None or self._closing:
+                    return
+                if self.store.applied() or _game_may_run():
+                    return
+                wanted = map_id or self.map_id_source() or 11
+                paths = [self.final_dir / "Global.wad.client",
+                         self.final_dir / "Maps" / "Shipping" / f"Map{wanted}.wad.client"]
+                self.shadow.prefetch_paths(paths)
+            except Exception as e:  # noqa: BLE001 - the threshold copies what is missing
+                log.debug(f"[BACKEND] Could not copy the host WADs ahead: {e}")
+
+        threading.Thread(target=run, daemon=True, name="WadAlignPrefetchHosts").start()
 
     def warm_index(self) -> None:
         """Index, in the background, the objects of the game WADs not indexed for
@@ -858,8 +958,19 @@ class WadAlignBackend:
                 return
             finally:
                 self._preparing_key = None
+        self._prefetch_shadow(patch)
         log.info(f"[BACKEND] Built ahead: {', '.join(packages[i].name for i in placed)} "
                  f"in {time.perf_counter() - t0:.2f}s")
+
+    def _prefetch_shadow(self, patch: Patch) -> None:
+        """Copy the WADs a patch changes while the champion select goes on, so
+        the threshold only writes into the copies."""
+        if self.shadow is None or self._closing or self._prepare_cancel.is_set():
+            return
+        try:
+            self.shadow.prefetch(patch.wads)
+        except Exception as e:  # noqa: BLE001 - the threshold copies them if needed
+            log.debug(f"[BACKEND] Could not copy the shadow WADs ahead: {e}")
 
     def plan(self, packages: List[Path]) -> None:
         """Place each package alone in the background and keep the placement
@@ -1093,6 +1204,7 @@ class WadAlignBackend:
             patch = alone.patch()
             self.store.keep_originals(patch)
             self._keep_ready_part(_Prepared(skin_key, patch, placed, held))
+            self._prefetch_shadow(patch)
         if not ready(floor_key):
             beside = builder()
             placed, held = add_kept(beside, packages)
@@ -1100,6 +1212,7 @@ class WadAlignBackend:
                 patch = beside.patch()
                 self.store.keep_originals(patch)
                 self._keep_ready_part(_Prepared(floor_key, patch, placed, held))
+                self._prefetch_shadow(patch)
 
     def _best_ready_part(self, packages: List[Path]) -> Tuple[Optional[_Prepared], List[Tuple], Dict]:
         """The best patch built ahead that holds only packages of *packages*
@@ -1150,10 +1263,76 @@ class WadAlignBackend:
 
     # -- restore
 
+    def _stop_loaded_watch(self) -> None:
+        """Stop retrying a loaded game's restore (it is being restored another way)."""
+        self._loaded_watch_stop.set()
+
+    def restore_loaded_game(self, delay: float = 0.0) -> bool:
+        """The game finished loading its assets: put the game's own DATA/FINAL
+        folder back at its path while it still runs.
+
+        Riot Vanguard checks the game's files during a match and flags any WAD
+        modified on disk; the skin has already been loaded by then.  The game's
+        open handles keep reading the shadow copies, while Vanguard looking
+        at the game's paths sees the game's own WADs.  *delay* seconds are
+        waited first (the loading screen, for a call on InProgress).  True when
+        DATA/FINAL is the game's own folder again.  When it cannot be put back
+        yet it is retried while the game runs, and still left for later.
+        """
+        with _FILES_LOCK:
+            if self._closing:
+                return True
+            managed = self.shadow is not None and self.shadow.has_marker()
+            if not self.store.applied() and not managed:
+                return True
+            if self._loaded_watch is not None and self._loaded_watch.is_alive():
+                return False
+            if managed:
+                if delay <= 0:
+                    was_active = self.shadow.active()
+                    if self.shadow.detach():
+                        if was_active:
+                            log.info("[BACKEND] DATA/FINAL is the game's own folder again")
+                        return True
+                self._loaded_watch_stop = threading.Event()
+                self._loaded_watch = threading.Thread(
+                    target=_detach_after_load,
+                    args=(self.shadow, self._loaded_watch_stop, delay),
+                    daemon=True, name="WadAlignDetachLoadedGame")
+                self._loaded_watch.start()
+                return False
+            # A patch from before the shadow overlay (or no shadow configured):
+            # put the original bytes back while the game runs, if it lets go
+            if delay <= 0:
+                pids = _game_pids()
+                if pids is None:
+                    return False  # no process list: never write the files while a game may run
+                if pids == []:
+                    if _restore(self.store, self.final_dir):
+                        log.info("[BACKEND] The game's files are back to their own")
+                        self.warm_index()
+                        return True
+                    return False
+                log.info("[BACKEND] The game has loaded: putting the game's own files back while it runs")
+                if _restore(self.store, self.final_dir, lock_timeout=0.0, quiet=True):
+                    log.info("[BACKEND] The game's files are back to their own")
+                    self.warm_index()
+                    return True
+            self._loaded_watch_stop = threading.Event()
+            self._loaded_watch = threading.Thread(
+                target=_restore_after_load,
+                args=(self.store, self.final_dir, self._loaded_watch_stop, delay),
+                daemon=True, name="WadAlignRestoreLoadedGame")
+            self._loaded_watch.start()
+            return False
+
     def restore(self) -> None:
         """Take the applied patch back out, now or once the game process exits."""
         with _FILES_LOCK:
+            self._stop_loaded_watch()
             if not self.store.applied():
+                if self.shadow is not None and self.shadow.has_marker():
+                    self.shadow.detach()  # put DATA/FINAL back if a marker was left
                 return
             pids = _game_pids()
             if not pids:  # none, or no process list: a held file is kept for later
@@ -1179,6 +1358,12 @@ class WadAlignBackend:
         with _FILES_LOCK:
             if not self.store.applied():
                 return
+            running = _game_pids()
+            if running is None:
+                return
+            if (running and self._exit_watch is not None and self._exit_watch.is_alive()
+                    and set(running) <= set(self._exit_watch_pids)):
+                return  # this game is watched already
             leftovers = self.leftover_games()
             pids = _game_pids(leftovers)
             if not pids:
@@ -1186,6 +1371,7 @@ class WadAlignBackend:
             if (self._exit_watch is not None and self._exit_watch.is_alive()
                     and set(self._exit_watch_pids) & set(pids)):
                 return  # this game is watched already
+            self._stop_loaded_watch()
             ids = [i for i in map(_process_id, pids) if i is not None]
             self._games_seen.update(ids)
             log.info("[BACKEND] The game runs: its files are restored when it exits")
@@ -1237,12 +1423,21 @@ class WadAlignBackend:
         """Rose is closing: nothing more is applied, and what is applied goes back
         now unless the game holds the files (the next start does it then)."""
         self._closing = True
+        self._stop_loaded_watch()
         with self._prepare_wake:
             self._prepare_wake.notify_all()
         with _FILES_LOCK:
             if self.store.applied() and not _game_may_run():
                 if _restore(self.store, self.final_dir):
                     log.info("[BACKEND] The game's files are back to their own")
+            # Even with the game still running: DATA/FINAL must show the game's
+            # own WADs for Vanguard. The open handles keep the shadow copies.
+            if self.shadow is not None and self.shadow.has_marker():
+                try:
+                    if self.shadow.detach():
+                        log.info("[BACKEND] DATA/FINAL is the game's own folder again")
+                except Exception as e:  # noqa: BLE001 - the next start recovers it
+                    log.debug(f"[BACKEND] Could not put DATA/FINAL back at shutdown: {e}")
 
     @staticmethod
     def recover_at_startup() -> None:
@@ -1251,7 +1446,10 @@ class WadAlignBackend:
         try:
             # Builds kept a cache of aligned chunks here before: it is not used anymore
             shutil.rmtree(state_dir() / "cache", ignore_errors=True)
-            store = PatchStore(state_dir())
+            # Put the game's own DATA/FINAL back first: a crash may have left
+            # the junction to the shadow tree in place
+            overlay = ShadowOverlay.recover(state_dir())
+            store = PatchStore(state_dir(), shadow=overlay)
             if not store.applied():
                 return
             skins = ", ".join(store.applied_skins()) or "skins"

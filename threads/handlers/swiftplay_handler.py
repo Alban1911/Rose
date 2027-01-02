@@ -153,10 +153,17 @@ class SwiftplayHandler:
                         game_mode = queue.get("gameMode")
                         map_id = queue.get("mapId")
 
+            if map_id is None:
+                map_id = self._lobby_map_id()
+            if map_id is None:
+                # Swiftplay/Quickplay are Summoner's Rift: the patch built ahead
+                # must be keyed to the same map the injection will use at start.
+                map_id = self.state.current_map_id or 11
+
             # Store in shared state
             self.state.current_game_mode = game_mode
-            self.state.current_map_id = map_id
             self.state.is_swiftplay_mode = True
+            self.state.current_map_id = map_id
             self._last_swiftplay_champ_check = 0.0
 
             # Ensure UIA thread can reconnect for Swiftplay lobby monitoring
@@ -313,6 +320,25 @@ class SwiftplayHandler:
         except Exception as e:
             log.debug(f"[phase] Error syncing tracking with lobby: {e}")
     
+    def _lobby_map_id(self) -> Optional[int]:
+        """The map of the current Swiftplay lobby, from the client (11: Summoner's Rift)."""
+        try:
+            session = self.lcu.get("/lol-gameflow/v1/session")
+            if isinstance(session, dict):
+                queue = (session.get("gameData") or {}).get("queue") or {}
+                map_id = queue.get("mapId")
+                if map_id:
+                    return int(map_id)
+            lobby = self.lcu.get("/lol-lobby/v2/lobby")
+            if isinstance(lobby, dict):
+                game_config = lobby.get("gameConfig") or {}
+                map_id = game_config.get("mapId") or lobby.get("mapId")
+                if map_id:
+                    return int(map_id)
+        except Exception as e:
+            log.debug(f"[phase] Could not read the Swiftplay lobby's map: {e}")
+        return None
+
     def mark_champion_changed(self, champion_id: int, skin_id: Optional[int] = None):
         """Mark a champion as explicitly changed by the user since last injection."""
         self._user_changed_since_inject.add(champion_id)
@@ -609,6 +635,15 @@ class SwiftplayHandler:
                 self._last_prepared_tracking = prepared_tracking
                 self._injection_triggered = True
                 self._user_changed_since_inject.clear()
+                if getattr(self.state, "current_map_id", None) is None:
+                    self.state.current_map_id = 11
+                # Build the patch for both champions now, while the queue runs:
+                # the game starts right after champion select, too soon for a
+                # build at the injection threshold.
+                try:
+                    self.injection_manager.prepare_swiftplay_mods(extracted_mods)
+                except Exception as e:
+                    log.debug(f"[phase] Could not prepare the Swiftplay patch ahead: {e}")
                 log.info(f"[phase] Extracted {len(extracted_mods)} skin(s) - will inject on GameStart: {', '.join(extracted_mods)}")
 
             except Exception as e:
@@ -643,6 +678,8 @@ class SwiftplayHandler:
                     log.error("[phase] Injector not initialized")
                     return
 
+                if getattr(self.state, "current_map_id", None) is None:
+                    self.state.current_map_id = 11
                 log.info(f"[phase] Applying injection for {len(extracted_mods)} mod(s): {', '.join(extracted_mods)}")
 
                 try:
